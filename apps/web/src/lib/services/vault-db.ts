@@ -99,6 +99,39 @@ export async function saveValidatedVaultSnapshot(
   return true;
 }
 
+export type VaultSnapshotResource = "cipher" | "folder" | "send";
+
+export async function updateVaultSnapshotResource(
+  accountId: string,
+  resource: VaultSnapshotResource,
+  action: "upsert" | "delete",
+  id: string,
+  value?: CipherResponse | FolderResponse | Record<string, unknown>,
+): Promise<boolean> {
+  return db.transaction("rw", db.vaultByAccount, async () => {
+    const snapshot = await db.vaultByAccount.get(accountId);
+    if (!snapshot) return false;
+    const key =
+      resource === "cipher"
+        ? "ciphers"
+        : resource === "folder"
+          ? "folders"
+          : "sends";
+    const current = snapshot[key] as Array<{ id?: string }>;
+    const next = current.filter((item) => item.id !== id);
+    if (action === "upsert") {
+      if (!value || value.id !== id) return false;
+      next.push(value);
+    }
+    await db.vaultByAccount.put({
+      ...snapshot,
+      [key]: next,
+      syncedAt: Date.now(),
+    });
+    return true;
+  });
+}
+
 export async function loadVaultSnapshot(): Promise<VaultSnapshot | undefined> {
   const active = await db.meta.get("activeAccountId");
   return active ? db.vaultByAccount.get(active.value) : undefined;

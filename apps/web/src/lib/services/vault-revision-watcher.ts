@@ -10,7 +10,8 @@ export class VaultRevisionWatcher {
   readonly #intervalMs: number;
   #lastRevision: number | null = null;
   #timer: ReturnType<typeof setInterval> | null = null;
-  #checking = false;
+  #pending: Promise<boolean> | null = null;
+  #needsReconciliation = false;
   #stopped = true;
 
   constructor(options: VaultRevisionWatcherOptions) {
@@ -19,22 +20,50 @@ export class VaultRevisionWatcher {
     this.#intervalMs = options.intervalMs ?? 30_000;
   }
 
-  async check(): Promise<void> {
-    if (this.#checking) return;
-    this.#checking = true;
+  check(): Promise<boolean> {
+    if (!this.#pending) {
+      this.#pending = this.#check().finally(() => {
+        this.#pending = null;
+      });
+    }
+    return this.#pending;
+  }
+
+  async reconcile(fullSyncRevision: number | null = null): Promise<boolean> {
+    // A poll that started before the socket opened cannot establish its baseline.
+    if (this.#pending) await this.#pending;
+    if (fullSyncRevision === null) this.#needsReconciliation = true;
+    else this.#lastRevision = fullSyncRevision;
+    return this.check();
+  }
+
+  async #check(): Promise<boolean> {
     try {
       const revision = await this.#readRevision();
-      if (!Number.isFinite(revision)) return;
-      if (this.#lastRevision === null) this.#lastRevision = revision;
-      else if (revision !== this.#lastRevision) {
-        this.#lastRevision = revision;
+      if (!Number.isFinite(revision)) return false;
+      if (
+        this.#needsReconciliation ||
+        (this.#lastRevision !== null && revision !== this.#lastRevision)
+      ) {
+        this.#needsReconciliation = true;
         await this.#onRevision(revision);
       }
+      this.observeBaseline(revision);
+      this.#needsReconciliation = false;
+      return true;
     } catch {
-      // Network failures are expected while offline; the next interval retries.
-    } finally {
-      this.#checking = false;
+      return false;
     }
+  }
+
+  observe(revision: number): void {
+    if (!this.#needsReconciliation) this.observeBaseline(revision);
+  }
+
+  private observeBaseline(revision: number): void {
+    if (!Number.isFinite(revision)) return;
+    if (this.#lastRevision === null || revision > this.#lastRevision)
+      this.#lastRevision = revision;
   }
 
   start(): void {

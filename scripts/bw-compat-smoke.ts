@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { strFromU8, unzipSync } from "fflate";
 
 const server = process.env.BW_SERVER;
 const email = process.env.BW_EMAIL;
@@ -440,6 +441,27 @@ try {
       Buffer.from(attachmentBytes),
     ),
     "Attachment bytes did not round-trip",
+  );
+  const zipPath = join(verificationDirectory, "vault-export.zip");
+  await bw(["export", "--format", "zip", "--output", zipPath], {
+    session: verificationSession,
+    appDataDirectory: verificationDirectory,
+  });
+  const archive = unzipSync(new Uint8Array(await readFile(zipPath)));
+  const { items } = JSON.parse(strFromU8(archive["data.json"])) as {
+    items: BwItem[];
+  };
+  assert(
+    items.some((item) => item.id === loginItem.id),
+    "ZIP omitted test item",
+  );
+  const exportedAttachment = Object.entries(archive).find(([name]) =>
+    name.endsWith("/encrypted-smoke-attachment.bin"),
+  )?.[1];
+  assert(
+    exportedAttachment &&
+      Buffer.from(exportedAttachment).equals(attachmentBytes),
+    "Attachment bytes did not round-trip through Bitwarden ZIP export",
   );
   await bw(["delete", "attachment", attachment.id, "--itemid", loginItem.id], {
     session,

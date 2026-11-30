@@ -9,6 +9,7 @@
   import { decryptOwnedSend, type DecryptedSend } from "#lib/services/send-crypto.ts";
   import { saveOwnedSend } from "#lib/services/send-actions.ts";
   import { createSendEditorDraft, sendToEditorDraft } from "#lib/services/send-editor.ts";
+  import { buildSendShareUrl } from "#lib/services/send-link.ts";
   import { Button } from "#lib/components/ui/button/index.js";
   import * as Alert from "#lib/components/ui/alert/index.js";
   import * as AlertDialog from "#lib/components/ui/alert-dialog/index.js";
@@ -202,8 +203,7 @@
   }
 
   function copyShareLink(send: DecryptedSend) {
-    const origin = window.location.origin;
-    const link = `${origin}/sends/${send.accessId}#${send.shareKey}`;
+    const link = buildSendShareUrl(window.location.origin, send.accessId, send.shareKey);
     navigator.clipboard.writeText(link);
     copiedId = send.id;
     setTimeout(() => {

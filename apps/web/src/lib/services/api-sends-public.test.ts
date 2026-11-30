@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { accessSendPublicApi, requestSendFileDownloadApi } from "./api-sends";
+import {
+  accessSendPublicApi,
+  requestSendFileDownloadApi,
+  SendPasswordChallenge,
+} from "./api-sends";
+import { buildSendShareUrl, parseSendShareFragment } from "./send-link";
 
 const publicSend = {
   id: "send-id",
@@ -51,24 +56,61 @@ describe("current Send access protocol", () => {
     ]);
   });
 
-  it("maps token password challenges to the public page password state", async () => {
+  it.each(["password_hash_b64_required", "password_hash_b64_invalid"])(
+    "maps %s to the public page password state",
+    async (code) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>().mockResolvedValue(
+          Response.json(
+            {
+              error: "invalid_grant",
+              error_description: "Password required.",
+              send_access_error_type: code,
+            },
+            { status: 400 },
+          ),
+        ),
+      );
+
+      await expect(accessSendPublicApi("access-id")).rejects.toBeInstanceOf(
+        SendPasswordChallenge,
+      );
+    },
+  );
+
+  it("reports an expired or unavailable Send without a password challenge", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn<typeof fetch>().mockResolvedValue(
-        Response.json(
-          {
-            error: "invalid_grant",
-            error_description: "Password required.",
-            send_access_error_type: "password_hash_b64_required",
-          },
-          { status: 400 },
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          Response.json(
+            { send_access_error_type: "send_id_invalid" },
+            { status: 400 },
+          ),
         ),
-      ),
     );
-
     await expect(accessSendPublicApi("access-id")).rejects.toMatchObject({
-      status: 401,
-      message: "Password required.",
+      name: "ApiError",
+      status: 400,
+    });
+  });
+
+  it("generates an official Send URL with the ID and key only in the fragment", () => {
+    const url = new URL(
+      buildSendShareUrl("https://vault.example.test", "access-id", "share_key"),
+    );
+    expect(url.pathname).toBe("/");
+    expect(url.hash).toBe("#/send/access-id/share_key");
+    expect(parseSendShareFragment(url.hash)).toEqual({
+      accessId: "access-id",
+      shareKey: "share_key",
+    });
+    expect(parseSendShareFragment("#settings")).toBeNull();
+    expect(parseSendShareFragment("#/send/../secret")).toEqual({
+      accessId: "",
+      shareKey: "",
     });
   });
 

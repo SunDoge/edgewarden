@@ -22,10 +22,24 @@ import {
 import type { VaultCipher } from "./vault-types";
 import { errorDetail } from "./error-message";
 import {
+  applyVaultResourceUpdate,
   getOrganizationKey,
   syncVaultData,
   vault,
 } from "#lib/stores/vault.svelte.ts";
+
+async function refreshCipher(id: string, action: "upsert" | "delete") {
+  try {
+    await applyVaultResourceUpdate({
+      resource: "cipher",
+      action,
+      id,
+      revisionDate: Math.floor(Date.now() / 1000),
+    });
+  } catch {
+    await syncVaultData();
+  }
+}
 
 interface VaultItemManagerState {
   selected: VaultCipher | null;
@@ -109,7 +123,7 @@ export function createVaultItemManager(options: {
     state.isEditing = false;
     state.selected = null;
     try {
-      await syncVaultData();
+      await refreshCipher(saved.id, "upsert");
     } catch {
       // The mutation acknowledgement remains authoritative when refresh fails.
     }
@@ -130,13 +144,14 @@ export function createVaultItemManager(options: {
     if (!state.selected) return;
     state.busy = true;
     try {
-      if (state.selected.deletedDate)
-        await hardDeleteCipherApi(state.selected.id);
+      const permanently = Boolean(state.selected.deletedDate);
+      const id = state.selected.id;
+      if (permanently) await hardDeleteCipherApi(state.selected.id);
       else await deleteCipherApi(state.selected.id);
       state.deleteDialogOpen = false;
       state.selected = null;
       state.isEditing = false;
-      await syncVaultData();
+      await refreshCipher(id, permanently ? "delete" : "upsert");
     } catch (caught) {
       toast.error(m.ui_unable_to_delete_value({ value0: errorDetail(caught) }));
     } finally {
@@ -153,8 +168,9 @@ export function createVaultItemManager(options: {
     state.busy = true;
     try {
       await restoreCipherApi(state.selected.id);
+      const id = state.selected.id;
       state.selected = null;
-      await syncVaultData();
+      await refreshCipher(id, "upsert");
     } catch (caught) {
       toast.error(
         m.ui_unable_to_restore_value({ value0: errorDetail(caught) }),
@@ -172,11 +188,12 @@ export function createVaultItemManager(options: {
     }
     state.busy = true;
     try {
+      const id = state.selected.id;
       if (state.selected.archivedDate)
         await unarchiveCipherApi(state.selected.id);
       else await archiveCipherApi(state.selected.id);
       state.selected = null;
-      await syncVaultData();
+      await refreshCipher(id, "upsert");
     } catch (caught) {
       toast.error(
         m.ui_unable_to_change_archive_state_value({
@@ -198,7 +215,7 @@ export function createVaultItemManager(options: {
         { favorite: !item.favorite },
         resolveOwnerKey,
       );
-      await syncVaultData();
+      await refreshCipher(item.id, "upsert");
       state.selected =
         vault.ciphers.find((cipher) => cipher.id === item.id) ?? null;
     } catch (caught) {
@@ -225,7 +242,7 @@ export function createVaultItemManager(options: {
     state.busy = true;
     try {
       const created = await cloneVaultCipherToPersonal(item, personalKeys);
-      await syncVaultData();
+      await refreshCipher(created.id, "upsert");
       state.selected =
         vault.ciphers.find((cipher) => cipher.id === created.id) ?? null;
       toast.success(

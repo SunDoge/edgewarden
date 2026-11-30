@@ -404,7 +404,12 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
     assert.ok(syncBody.userDecryption.masterPasswordUnlock);
     const revision = await client.api.accounts["revision-date"].$get();
     assert.equal(revision.status, 200);
-    assert.equal(typeof (await revision.json()), "number");
+    const accountRevision = await revision.json();
+    assert.equal(typeof accountRevision, "number");
+    assert.equal(
+      sync.headers.get("X-Edgewarden-Vault-Revision"),
+      String(accountRevision),
+    );
     const syncWithoutDomains = await client.api.sync.$get({
       query: { excludeDomains: "true" },
     });
@@ -1334,7 +1339,7 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
       .bind(EMAIL)
       .first<{ count: number }>();
 
-    const imported = await request("/api/ciphers/import", {
+    const imported = await request("/api/ciphers/import?returnCipherMap=1", {
       method: "POST",
       headers: auth,
       body: JSON.stringify({
@@ -1344,6 +1349,11 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
       }),
     });
     assert.equal(imported.status, 200, await imported.clone().text());
+    const { cipherMap } = await imported.json<{
+      cipherMap: Array<{ index: number; id: string }>;
+    }>();
+    assert.equal(cipherMap.length, 1);
+    assert.equal(cipherMap[0].index, 0);
     const after = await context.database
       .prepare(
         "SELECT COUNT(*) AS count FROM folders WHERE user_id = (SELECT id FROM users WHERE email = ?)",
@@ -1353,8 +1363,8 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
     assert.equal(after?.count, before?.count);
     assert.equal(
       await context.database
-        .prepare("SELECT folder_id FROM ciphers WHERE name = ?")
-        .bind("encrypted-imported-item")
+        .prepare("SELECT folder_id FROM ciphers WHERE id = ? AND name = ?")
+        .bind(cipherMap[0].id, "encrypted-imported-item")
         .first<{ folder_id: string }>()
         .then((row) => row?.folder_id),
       folderId,

@@ -2,8 +2,11 @@
   import * as m from "#lib/paraglide/messages.js";
 
   import { onMount } from "svelte";
-  import { page } from "$app/state";
-  import { accessSendPublicApi, requestSendFileDownloadApi } from "#lib/services/api-sends.ts";
+  import {
+    accessSendPublicApi,
+    requestSendFileDownloadApi,
+    SendPasswordChallenge,
+  } from "#lib/services/api-sends.ts";
   import { decryptBwFileData } from "#lib/services/crypto.ts";
   import {
     decodeSendShareKey,
@@ -12,7 +15,6 @@
     type DecryptedPublicSend,
     type SendKeys,
   } from "#lib/services/send-crypto.ts";
-  import { ApiError } from "#lib/services/rpc.ts";
   import * as Alert from "#lib/components/ui/alert/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import * as Card from "#lib/components/ui/card/index.js";
@@ -34,8 +36,7 @@
     LockOpen,
   } from "@lucide/svelte";
 
-  // Params
-  const accessId = page.params.id || "";
+  let { accessId, shareKey }: { accessId: string; shareKey: string } = $props();
 
   // Cryptographic states
   let sendEncKey = $state<Uint8Array | null>(null);
@@ -58,9 +59,7 @@
   let copied = $state(false);
 
   onMount(async () => {
-    // Parse Send Key from URL hash
-    const hash = window.location.hash.slice(1);
-    if (!hash) {
+    if (!accessId || !shareKey) {
       error =
         m.ui_invalid_link_the_decryption_key_is_missing_copy_the_entire_link_including_the_ch();
       loading = false;
@@ -68,7 +67,7 @@
     }
 
     try {
-      sendKeys = await decodeSendShareKey(hash);
+      sendKeys = await decodeSendShareKey(shareKey);
       sendEncKey = sendKeys.enc;
       sendMacKey = sendKeys.mac;
     } catch (e) {
@@ -102,12 +101,13 @@
         decryptedFileSizeName = decrypted.file?.sizeName || m.ui_unknown_size();
       }
     } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
+      if (caught instanceof SendPasswordChallenge) {
         passwordRequired = true;
         if (accessPassword) {
           error = m.ui_incorrect_password_please_try_again();
         }
       } else {
+        passwordRequired = false;
         error =
           (caught instanceof Error ? caught.message : "") ||
           m.ui_unable_to_retrieve_this_send_it_may_have_expired_been_disabled_or_no_longer_exis();

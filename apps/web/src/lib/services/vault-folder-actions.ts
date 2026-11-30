@@ -28,8 +28,8 @@ export async function saveVaultFolder({
   if (!encKey || !macKey)
     throw new Error(m.ui_keys_are_not_ready_unlock_your_vault_again());
   const encryptedName = await encryptStr(normalizedName, encKey, macKey);
-  if (mode === "create") await createFolderApi({ name: encryptedName });
-  else if (folderId) await updateFolderApi(folderId, { name: encryptedName });
+  if (mode === "create") return createFolderApi({ name: encryptedName });
+  else if (folderId) return updateFolderApi(folderId, { name: encryptedName });
   else throw new Error(m.ui_the_folder_to_rename_could_not_be_found());
 }
 

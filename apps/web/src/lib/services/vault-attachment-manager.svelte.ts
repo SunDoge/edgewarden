@@ -7,6 +7,7 @@ import {
 } from "./vault-attachments";
 import type { VaultAttachment, VaultCipher } from "./vault-types";
 import {
+  applyVaultResourceUpdate,
   getOrganizationKey,
   syncVaultData,
   vault,
@@ -21,7 +22,16 @@ export function createVaultAttachmentManager(options: {
   let busy = $state<string | null>(null);
 
   async function refresh(id: string) {
-    await syncVaultData();
+    try {
+      await applyVaultResourceUpdate({
+        resource: "cipher",
+        action: "upsert",
+        id,
+        revisionDate: Math.floor(Date.now() / 1000),
+      });
+    } catch {
+      await syncVaultData();
+    }
     options.select(vault.ciphers.find((cipher) => cipher.id === id) ?? null);
   }
 

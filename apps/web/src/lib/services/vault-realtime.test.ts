@@ -19,6 +19,7 @@ describe("vault realtime client", () => {
     const socket = new FakeSocket();
     const onRevision = vi.fn();
     const onAuthRequest = vi.fn();
+    const onResource = vi.fn();
     const createSocket = vi.fn(
       (_url: string) => socket as unknown as WebSocket,
     );
@@ -27,6 +28,7 @@ describe("vault realtime client", () => {
       getTicket: async () => "short-lived-ticket",
       onRevision,
       onAuthRequest,
+      onResource,
       createSocket,
     });
     client.start();
@@ -42,10 +44,87 @@ describe("vault realtime client", () => {
       requestDeviceIdentifier: "requesting-device",
     });
     socket.message({ type: "unrelated", revisionDate: 5678 });
+    socket.message({
+      type: "vault-resource",
+      resource: "cipher",
+      action: "upsert",
+      id: "cipher-id",
+      revisionDate: 1235,
+      accountRevision: 1_235_000,
+    });
+    await vi.waitFor(() => expect(onResource).toHaveBeenCalledOnce());
     expect(onRevision).toHaveBeenCalledExactlyOnceWith(1234);
     expect(onAuthRequest).toHaveBeenCalledExactlyOnceWith("request-id");
+    expect(onResource).toHaveBeenCalledExactlyOnceWith({
+      type: "vault-resource",
+      resource: "cipher",
+      action: "upsert",
+      id: "cipher-id",
+      revisionDate: 1235,
+      accountRevision: 1_235_000,
+    });
     client.stop();
     expect(socket.closed).toBe(true);
+  });
+
+  it("reconciles after reconnect before applying a newer resource event", async () => {
+    const first = new FakeSocket();
+    const second = new FakeSocket();
+    const createSocket = vi
+      .fn()
+      .mockReturnValueOnce(first)
+      .mockReturnValueOnce(second);
+    const calls: string[] = [];
+    let finishReconciliation = () => {};
+    const reconciliation = new Promise<void>((resolve) => {
+      finishReconciliation = resolve;
+    });
+    const onOpen = vi.fn(async () => {
+      if (createSocket.mock.calls.length === 2) {
+        await reconciliation;
+        calls.push("recovered missed change A");
+      }
+    });
+    const onResource = vi.fn(() => {
+      calls.push("applied change B");
+    });
+    const client = new VaultRealtimeClient({
+      origin: "https://vault.example.test",
+      getTicket: async () => "ticket",
+      onOpen,
+      onRevision: vi.fn(),
+      onResource,
+      createSocket,
+      reconnectDelayMs: 0,
+    });
+    try {
+      client.start();
+      await vi.waitFor(() => expect(createSocket).toHaveBeenCalledOnce());
+      first.dispatchEvent(new Event("open"));
+      await vi.waitFor(() => expect(onOpen).toHaveBeenCalledOnce());
+      first.close();
+      await vi.waitFor(() => expect(createSocket).toHaveBeenCalledTimes(2));
+      second.dispatchEvent(new Event("open"));
+      second.message({
+        type: "vault-resource",
+        resource: "cipher",
+        action: "upsert",
+        id: "B",
+        revisionDate: 12,
+      });
+      await vi.waitFor(() => expect(onOpen).toHaveBeenCalledTimes(2));
+      expect(onResource).not.toHaveBeenCalled();
+      finishReconciliation();
+      await vi.waitFor(() =>
+        expect(calls).toEqual([
+          "recovered missed change A",
+          "applied change B",
+        ]),
+      );
+    } finally {
+      finishReconciliation();
+      client.stop();
+    }
   });
 
   it("reconnects after a connection failure and stops retrying after disposal", async () => {

@@ -1,5 +1,13 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
+  "ui_zip_supported_import_formats": "Supports Bitwarden JSON, CSV, and ZIP with attachments.",
+  "ui_zip_with_attachments": "Bitwarden ZIP (with attachments)",
+  "ui_zip_attachment_count": "Attachments: {count}",
+  "ui_zip_skipped_items_skip_attachments": "Attachments on skipped items will also be skipped.",
+  "ui_zip_uploading_attachments": "Encrypting and uploading attachments",
+  "ui_zip_retry_attachments": "Vault items were imported. Keep this page open and resume the remaining attachments. {error}",
+  "ui_zip_resume_import": "Resume import",
+  "ui_zip_unencrypted_warning": "This ZIP contains unencrypted personal vault data and attachments. Store it securely and delete it when you no longer need it.",
   "app_name": "Edgewarden",
   "domains_save_and_apply": "Save and apply",
   "domains_explanation": "Equivalent domains share autofill suggestions. For example, you can group {first} and {second} as equivalent domains.",
