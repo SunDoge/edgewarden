@@ -6,6 +6,20 @@ export interface VaultChangeMessage {
   userId: string;
 }
 
+export type VaultResourceKind = "cipher" | "folder" | "send";
+export type VaultResourceAction = "upsert" | "delete";
+
+export interface VaultResourceMessage {
+  type: "vault-resource";
+  resource: VaultResourceKind;
+  action: VaultResourceAction;
+  id: string;
+  revisionDate: number;
+  /** Personal account watermark in the same units as /api/accounts/revision-date. */
+  accountRevision?: number;
+  userId: string;
+}
+
 export interface AuthRequestMessage {
   type: "auth-request";
   authRequestId: string;
@@ -13,7 +27,10 @@ export interface AuthRequestMessage {
   requestDeviceIdentifier: string;
 }
 
-export type RealtimeMessage = VaultChangeMessage | AuthRequestMessage;
+export type RealtimeMessage =
+  | VaultChangeMessage
+  | VaultResourceMessage
+  | AuthRequestMessage;
 
 export interface RealtimePublishResult {
   delivered: number;
@@ -24,17 +41,28 @@ export async function publishVaultChange(
   env: CloudflareBindings,
   userIds: Iterable<string>,
   revisionDate = Math.floor(Date.now() / 1000),
+  resourceChange?: Omit<
+    VaultResourceMessage,
+    "type" | "revisionDate" | "userId"
+  >,
 ): Promise<RealtimePublishResult> {
   const recipients = [...new Set(userIds)];
   return publishRealtimeMessages(
     env,
     recipients.map((userId) => ({
       recipient: userId,
-      message: {
-        type: "vault-revision",
-        revisionDate,
-        userId,
-      } satisfies VaultChangeMessage,
+      message: resourceChange
+        ? ({
+            type: "vault-resource",
+            ...resourceChange,
+            revisionDate,
+            userId,
+          } satisfies VaultResourceMessage)
+        : ({
+            type: "vault-revision",
+            revisionDate,
+            userId,
+          } satisfies VaultChangeMessage),
     })),
   );
 }
@@ -99,6 +127,11 @@ export async function publishMutationVaultChange(
   env: CloudflareBindings,
   userId: string,
   organizationId: string | null,
+  resourceChange?: Omit<
+    VaultResourceMessage,
+    "type" | "revisionDate" | "userId"
+  >,
+  revisionDate = Math.floor(Date.now() / 1000),
 ): Promise<RealtimePublishResult> {
   const audience = new Set<string>([userId]);
   if (organizationId) {
@@ -118,5 +151,5 @@ export async function publishMutationVaultChange(
       await db.destroy();
     }
   }
-  return publishVaultChange(env, audience);
+  return publishVaultChange(env, audience, revisionDate, resourceChange);
 }

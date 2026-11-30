@@ -6,6 +6,7 @@ import {
   loadVaultSnapshot,
   saveVaultSnapshot,
   saveValidatedVaultSnapshot,
+  updateVaultSnapshotResource,
 } from "./vault-db";
 
 function snapshot(accountId: string) {
@@ -82,5 +83,32 @@ describe("encrypted vault cache", () => {
     expect((await loadVaultSnapshot())?.ciphers[0]?.name).toBe(
       "2.encrypted-cipher-name",
     );
+  });
+
+  it("updates one encrypted resource without replacing the rest of the snapshot", async () => {
+    await saveVaultSnapshot(snapshot("account"));
+    expect(
+      await updateVaultSnapshotResource(
+        "account",
+        "cipher",
+        "upsert",
+        "account-cipher",
+        { id: "account-cipher", name: "2.updated-name" } as any,
+      ),
+    ).toBe(true);
+    expect((await loadVaultSnapshot())?.ciphers[0]?.name).toBe(
+      "2.updated-name",
+    );
+    expect((await loadVaultSnapshot())?.folders).toHaveLength(1);
+
+    expect(
+      await updateVaultSnapshotResource(
+        "account",
+        "send",
+        "delete",
+        "account-send",
+      ),
+    ).toBe(true);
+    expect((await loadVaultSnapshot())?.sends).toEqual([]);
   });
 });

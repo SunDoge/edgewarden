@@ -11,6 +11,7 @@
   import { Check, Copy, ExternalLink, File as FileIcon, FileText, Trash2 } from "@lucide/svelte";
   import { match } from "ts-pattern";
   import type { DecryptedSend } from "#lib/services/send-crypto.ts";
+  import { buildSendShareUrl } from "#lib/services/send-link.ts";
 
   let {
     send,
@@ -33,13 +34,10 @@
       .otherwise(() => ({ label: m.ui_secure_sharing(), icon: FileText })),
   );
   let TypeIcon = $derived(sendType.icon);
+  let shareUrl = $derived(buildSendShareUrl(window.location.origin, send.accessId, send.shareKey));
 
   function openShareLink() {
-    window.open(
-      `${window.location.origin}/sends/${send.accessId}#${send.shareKey}`,
-      "_blank",
-      "noopener,noreferrer",
-    );
+    window.open(shareUrl, "_blank", "noopener,noreferrer");
   }
 </script>
 
@@ -65,7 +63,7 @@
         <Input
           id="send-share-link"
           readonly
-          value={`${window.location.origin}/sends/${send.accessId}#${send.shareKey}`}
+          value={shareUrl}
           class="font-mono text-xs"
         />
         <Button

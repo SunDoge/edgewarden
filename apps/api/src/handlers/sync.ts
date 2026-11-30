@@ -505,7 +505,7 @@ export const sync = factory.createHandlers(async (c) => {
   const userId = c.get("user").id;
   const excludeDomains = c.req.query("excludeDomains") === "true";
   try {
-    const payload = await readAtStableRevision({
+    const snapshot = await readAtStableRevision({
       readRevision: () => {
         const stage =
           telemetry.revisionReads % 2 === 0
@@ -516,9 +516,12 @@ export const sync = factory.createHandlers(async (c) => {
           getRevisionValue(db, userId),
         );
       },
-      read: () => buildSyncPayload(c, excludeDomains, telemetry),
+      read: async (revision) => ({
+        revision,
+        payload: await buildSyncPayload(c, excludeDomains, telemetry),
+      }),
     });
-    if (!payload) {
+    if (!snapshot) {
       console.warn(
         JSON.stringify({
           event: "sync.unstable_revision",
@@ -540,7 +543,9 @@ export const sync = factory.createHandlers(async (c) => {
     }
     const responseStartedAt = performance.now();
     telemetry.currentStage = "response";
-    const response = c.json(payload);
+    const response = c.json(snapshot.payload, 200, {
+      "X-Edgewarden-Vault-Revision": String(snapshot.revision * 1000),
+    });
     telemetry.durationsMs.response = Number(
       (performance.now() - responseStartedAt).toFixed(1),
     );

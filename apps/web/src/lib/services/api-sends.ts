@@ -19,6 +19,12 @@ export async function fetchSendsApi(): Promise<{ data: OwnedSend[] }> {
   const response = await rpc.api.sends.$get();
   return (await rpcJson(response)) as { data: OwnedSend[] };
 }
+
+export async function fetchSendApi(id: string): Promise<OwnedSend> {
+  return rpcJson(
+    await rpc.api.sends[":id"].$get({ param: { id } }),
+  ) as Promise<OwnedSend>;
+}
 /**
  * 11. Create a send
  */
@@ -70,6 +76,13 @@ export async function removeSendPasswordApi(id: string) {
   return (await rpcJson(response)) as OwnedSend;
 }
 
+export class SendPasswordChallenge extends ApiError {
+  constructor(message: string, payload: unknown) {
+    super(message, 401, payload);
+    this.name = "SendPasswordChallenge";
+  }
+}
+
 /**
  * 16. Access a send publicly
  */
@@ -96,10 +109,20 @@ export async function accessSendPublicApi(
     send_access_error_type?: string;
   } | null;
   if (!tokenResponse.ok || !tokenPayload?.access_token) {
-    const passwordFailure = Boolean(tokenPayload?.send_access_error_type);
+    const code = tokenPayload?.send_access_error_type;
+    const message =
+      tokenPayload?.error_description || m.ui_unable_to_verify_send_access();
+    if (
+      code === "password_hash_b64_required" ||
+      code === "password_hash_b64_invalid"
+    ) {
+      throw new SendPasswordChallenge(message, tokenPayload);
+    }
     throw new ApiError(
-      tokenPayload?.error_description || m.ui_unable_to_verify_send_access(),
-      passwordFailure ? 401 : tokenResponse.status,
+      code === "send_id_invalid"
+        ? m.ui_unable_to_retrieve_this_send_it_may_have_expired_been_disabled_or_no_longer_exis()
+        : message,
+      tokenResponse.status,
       tokenPayload,
     );
   }

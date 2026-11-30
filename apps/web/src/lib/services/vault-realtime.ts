@@ -1,16 +1,28 @@
 export interface VaultRealtimeClientOptions {
   getTicket: () => Promise<string>;
+  onOpen?: () => Promise<void> | void;
   onRevision: (revision: number) => Promise<void> | void;
   onAuthRequest?: (authRequestId: string) => Promise<void> | void;
+  onResource?: (change: VaultResourceChange) => Promise<void> | void;
   origin?: string;
   createSocket?: (url: string) => WebSocket;
   reconnectDelayMs?: number;
 }
 
+export interface VaultResourceChange {
+  resource: "cipher" | "folder" | "send";
+  action: "upsert" | "delete";
+  id: string;
+  revisionDate: number;
+  accountRevision?: number;
+}
+
 export class VaultRealtimeClient {
   readonly #getTicket: () => Promise<string>;
+  readonly #onOpen: () => Promise<void> | void;
   readonly #onRevision: (revision: number) => Promise<void> | void;
   readonly #onAuthRequest: (authRequestId: string) => Promise<void> | void;
+  readonly #onResource: (change: VaultResourceChange) => Promise<void> | void;
   readonly #origin: string;
   readonly #createSocket: (url: string) => WebSocket;
   readonly #reconnectDelayMs: number;
@@ -18,11 +30,14 @@ export class VaultRealtimeClient {
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   #stopped = true;
   #connecting = false;
+  #vaultEvents = Promise.resolve();
 
   constructor(options: VaultRealtimeClientOptions) {
     this.#getTicket = options.getTicket;
+    this.#onOpen = options.onOpen ?? (() => undefined);
     this.#onRevision = options.onRevision;
     this.#onAuthRequest = options.onAuthRequest ?? (() => undefined);
+    this.#onResource = options.onResource ?? (() => undefined);
     this.#origin = options.origin ?? window.location.origin;
     this.#createSocket = options.createSocket ?? ((url) => new WebSocket(url));
     this.#reconnectDelayMs = options.reconnectDelayMs ?? 5_000;
@@ -53,14 +68,28 @@ export class VaultRealtimeClient {
       url.searchParams.set("ticket", ticket);
       const socket = this.#createSocket(url.toString());
       this.#socket = socket;
+      socket.addEventListener("open", () => {
+        this.#enqueueVaultEvent(socket, this.#onOpen);
+      });
       socket.addEventListener("message", (event) => {
+        if (this.#socket !== socket || this.#stopped) return;
         const raw = String(event.data);
         const revision = safeParseJsonWithSchema(
           raw,
           VaultRevisionMessageSchema,
         );
         if (revision) {
-          void this.#onRevision(revision.revisionDate);
+          this.#enqueueVaultEvent(socket, () =>
+            this.#onRevision(revision.revisionDate),
+          );
+          return;
+        }
+        const resource = safeParseJsonWithSchema(
+          raw,
+          VaultResourceMessageSchema,
+        );
+        if (resource) {
+          this.#enqueueVaultEvent(socket, () => this.#onResource(resource));
           return;
         }
         const authRequest = safeParseJsonWithSchema(
@@ -79,6 +108,14 @@ export class VaultRealtimeClient {
     } finally {
       this.#connecting = false;
     }
+  }
+
+  #enqueueVaultEvent(socket: WebSocket, run: () => Promise<void> | void): void {
+    this.#vaultEvents = this.#vaultEvents
+      .then(() => {
+        if (this.#socket === socket && !this.#stopped) return run();
+      })
+      .catch((error) => console.warn("Vault realtime callback failed", error));
   }
 
   #scheduleReconnect(): void {
@@ -102,4 +139,13 @@ const AuthRequestMessageSchema = v.object({
   authRequestId: v.pipe(v.string(), v.nonEmpty()),
   userId: v.pipe(v.string(), v.nonEmpty()),
   requestDeviceIdentifier: v.pipe(v.string(), v.nonEmpty()),
+});
+
+const VaultResourceMessageSchema = v.object({
+  type: v.literal("vault-resource"),
+  resource: v.picklist(["cipher", "folder", "send"]),
+  action: v.picklist(["upsert", "delete"]),
+  id: v.pipe(v.string(), v.nonEmpty()),
+  revisionDate: v.pipe(v.number(), v.finite()),
+  accountRevision: v.optional(v.pipe(v.number(), v.finite())),
 });

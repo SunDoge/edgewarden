@@ -1,5 +1,13 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
+  "ui_zip_supported_import_formats": "支持 Bitwarden JSON、CSV 和带附件的 ZIP。",
+  "ui_zip_with_attachments": "Bitwarden ZIP（含附件）",
+  "ui_zip_attachment_count": "附件：{count}",
+  "ui_zip_skipped_items_skip_attachments": "跳过条目时，也会跳过该条目的附件。",
+  "ui_zip_uploading_attachments": "正在加密并上传附件",
+  "ui_zip_retry_attachments": "条目已导入。请保留此页面并继续导入剩余附件。{error}",
+  "ui_zip_resume_import": "继续导入",
+  "ui_zip_unencrypted_warning": "此 ZIP 包含未加密的个人保险库数据和附件。请妥善保管，并在用完后删除。",
   "app_name": "Edgewarden",
   "domains_save_and_apply": "保存并应用",
   "domains_explanation": "等效域名共享自动填充建议。例如，可以将 {first} 和 {second} 设为等效域名。",

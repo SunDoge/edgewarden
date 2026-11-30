@@ -15,9 +15,25 @@ type UpdateCipherPayload = InferRequestType<
   (typeof rpc.api.ciphers)[":id"]["$put"]
 >["json"];
 
-export async function syncVault(): Promise<SyncResponse> {
+export async function syncVault(): Promise<{
+  data: SyncResponse;
+  revision: number | null;
+}> {
   const response = await rpc.api.sync.$get();
-  return rpcJson(response as unknown as { json(): Promise<SyncResponse> });
+  const header = response.headers.get("X-Edgewarden-Vault-Revision");
+  const revision = header === null ? NaN : Number(header);
+  return {
+    data: await rpcJson(
+      response as unknown as { json(): Promise<SyncResponse> },
+    ),
+    revision: Number.isSafeInteger(revision) && revision >= 0 ? revision : null,
+  };
+}
+
+export async function fetchCipherApi(id: string): Promise<CipherResponse> {
+  return rpcJson(
+    await rpc.api.ciphers[":id"].$get({ param: { id } }),
+  ) as unknown as Promise<CipherResponse>;
 }
 
 export async function fetchRevisionDateApi(): Promise<number> {

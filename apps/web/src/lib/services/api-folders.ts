@@ -1,5 +1,5 @@
 import type { InferRequestType } from "hono/client";
-import { rpc, rpcJson, rpcVoid } from "./rpc";
+import { authenticatedApiFetch, rpc, rpcJson, rpcVoid } from "./rpc";
 
 type ImportCiphersPayload = InferRequestType<
   typeof rpc.api.ciphers.import.$post
@@ -14,6 +14,16 @@ export async function importCiphersApi(
   rpcVoid(await rpc.api.ciphers.import.$post({ json: payload }));
 }
 
+export async function importCiphersWithIdsApi(
+  payload: ImportCiphersPayload,
+): Promise<{ cipherMap: Array<{ index: number; id: string }> }> {
+  return authenticatedApiFetch("/api/ciphers/import?returnCipherMap=1", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  }).then(rpcJson);
+}
+
 /**
  * Create an individual folder (client-side encrypted name)
  */
@@ -22,6 +32,12 @@ export async function createFolderApi(payload: {
 }): Promise<FolderResponse> {
   const response = await rpc.api.folders.$post({ json: payload });
   return (await rpcJson(response)) as FolderResponse;
+}
+
+export async function fetchFolderApi(id: string): Promise<FolderResponse> {
+  return rpcJson(
+    await rpc.api.folders[":id"].$get({ param: { id } }),
+  ) as Promise<FolderResponse>;
 }
 
 /**

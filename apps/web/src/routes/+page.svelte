@@ -8,14 +8,16 @@
   import { Button } from "#lib/components/ui/button/index.js";
   import LandingPage from "#lib/components/LandingPage.svelte";
   import { loadLandingSettings } from "#lib/services/landing.ts";
+  import { parseSendShareFragment } from "#lib/services/send-link.ts";
   import { m } from "#lib/paraglide/messages.js";
 
   let landing = $state<{ enabled: boolean; demo: boolean } | null>(null);
+  let sendLink = $state.raw<ReturnType<typeof parseSendShareFragment>>(null);
   onMount(() => {
-    const controller = new AbortController();
-    async function initialize() {
-      const settings = await loadLandingSettings(controller.signal);
-      if (controller.signal.aborted) return;
+    let controller: AbortController | undefined;
+    async function initialize(signal: AbortSignal) {
+      const settings = await loadLandingSettings(signal);
+      if (signal.aborted) return;
       landing = settings;
       // An enabled landing page is public and must not refresh a session or
       // redirect returning Demo visitors before they choose to enter the vault.
@@ -25,15 +27,35 @@
       } catch {
         // Login stays reachable when a stale session cannot be restored.
       }
-      if (!controller.signal.aborted)
+      if (!signal.aborted)
         await goto(isLoggedIn() ? "/vault" : "/login", { replace: true });
     }
-    void initialize();
-    return () => controller.abort();
+    function updateEntry() {
+      sendLink = parseSendShareFragment(window.location.hash);
+      if (sendLink) {
+        controller?.abort();
+        controller = undefined;
+      } else if (!controller) {
+        controller = new AbortController();
+        void initialize(controller.signal);
+      }
+    }
+    updateEntry();
+    window.addEventListener("hashchange", updateEntry);
+    return () => {
+      controller?.abort();
+      window.removeEventListener("hashchange", updateEntry);
+    };
   });
 </script>
 
-{#if landing?.enabled}
+{#if sendLink}
+  {#key sendLink}
+    {#await import("#lib/components/sends/PublicSend.svelte") then { default: PublicSend }}
+      <PublicSend {...sendLink} />
+    {/await}
+  {/key}
+{:else if landing?.enabled}
   <LandingPage demo={landing.demo} />
 {:else}
   <div class="flex min-h-screen flex-col items-center justify-center gap-4 bg-muted/30">

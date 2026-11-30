@@ -8,7 +8,11 @@ import {
 } from "./vault-folder-actions";
 import type { VaultFolder } from "./vault-types";
 import { errorDetail } from "./error-message";
-import { syncVaultData, vault } from "#lib/stores/vault.svelte.ts";
+import {
+  applyVaultResourceUpdate,
+  syncVaultData,
+  vault,
+} from "#lib/stores/vault.svelte.ts";
 
 export function createVaultFolderManager(activeFolder: {
   get(): string | null;
@@ -80,14 +84,25 @@ export function createVaultFolderManager(activeFolder: {
       if (!dialogName.trim()) return;
       dialogLoading = true;
       try {
-        await saveVaultFolder({
+        const saved = await saveVaultFolder({
           mode: dialogMode,
           name: dialogName,
           folderId: target?.id,
           encKey: vault.symEncKey,
           macKey: vault.symMacKey,
         });
-        await syncVaultData();
+        if (saved) {
+          try {
+            await applyVaultResourceUpdate({
+              resource: "folder",
+              action: "upsert",
+              id: saved.id,
+              revisionDate: Math.floor(Date.now() / 1000),
+            });
+          } catch {
+            await syncVaultData();
+          }
+        }
         dialogOpen = false;
       } catch (caught) {
         toast.error(

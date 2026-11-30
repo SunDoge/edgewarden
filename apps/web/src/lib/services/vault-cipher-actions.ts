@@ -220,7 +220,7 @@ export async function updateEncryptedVaultCipher(
     ownerKey.encKey,
     ownerKey.macKey,
   );
-  await updateCipherApi(item.id, encrypted);
+  return updateCipherApi(item.id, encrypted);
 }
 
 const bulkPersonalActions = {

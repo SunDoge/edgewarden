@@ -30,6 +30,11 @@ import {
 } from "../services/db/batch";
 import * as ciphersDb from "../services/db/ciphers";
 import { textColumnInJson } from "../services/db/json-array";
+import {
+  logPushRelayFailure,
+  publishPushVaultChange,
+} from "../services/push-relay";
+import { publishMutationVaultChange } from "../services/realtime";
 import type { DB } from "../types/db";
 import {
   buildDirectUploadUrl,
@@ -259,6 +264,7 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
     cipher.id,
     claims.attachmentId,
   );
+  const publicationTimestamp = Math.max(timestamp, cipher.updated_at + 1);
   try {
     await putBlobObject(c.env, objectKey, upload.body, {
       size: upload.size,
@@ -268,7 +274,6 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
         attachmentId: claims.attachmentId,
       },
     });
-    const ts = Math.max(timestamp, cipher.updated_at + 1);
     await executeBatch(c.get("dbDialect"), [
       publishPendingAttachmentQuery(c.get("db"), {
         attachmentId: claims.attachmentId,
@@ -278,7 +283,7 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
         fileSize: claims.fileSize,
         sizeName: sizeName(claims.fileSize),
         storageKey: objectKey,
-        timestamp: ts,
+        timestamp: publicationTimestamp,
         authorizationTime: timestamp,
       }),
       completePendingAttachmentUploadQuery(
@@ -291,9 +296,14 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
         cipher.id,
         claims.attachmentId,
         objectKey,
-        ts,
+        publicationTimestamp,
       ),
-      attachmentRevisionQuery(c.get("db"), claims.attachmentId, objectKey, ts),
+      attachmentRevisionQuery(
+        c.get("db"),
+        claims.attachmentId,
+        objectKey,
+        publicationTimestamp,
+      ),
     ]);
   } catch (error) {
     await discardUnpublishedBlob(c.env, objectKey).catch(() => undefined);
@@ -308,6 +318,28 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
     if (!published)
       return errorResponse("Attachment upload is no longer available", 409);
   }
+  c.executionCtx.waitUntil(
+    Promise.all([
+      publishMutationVaultChange(
+        c.env,
+        claims.userId,
+        cipher.org_id,
+        {
+          resource: "cipher",
+          action: "upsert",
+          id: cipher.id,
+        },
+        publicationTimestamp,
+      ).catch((error) => logPushRelayFailure("realtime.publish.failed", error)),
+      publishPushVaultChange(
+        c.env,
+        claims.userId,
+        cipher.org_id,
+        c.req.header("X-Device-Identifier") ?? null,
+        publicationTimestamp,
+      ).catch((error) => logPushRelayFailure("push.publish.failed", error)),
+    ]),
+  );
   return new Response(null, { status: 201 });
 });
 

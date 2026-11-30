@@ -4,7 +4,13 @@
   import { page } from "$app/state";
   import { createRealtimeTicketApi, fetchRevisionDateApi } from "#lib/services/api-vault.ts";
   import { isLoggedIn } from "#lib/services/api-auth.ts";
-  import { ensureVaultData, syncVaultData, vault } from "#lib/stores/vault.svelte.ts";
+  import {
+    applyVaultResourceUpdate,
+    ensureVaultData,
+    getFullSyncRevision,
+    reconcileVaultData,
+    vault,
+  } from "#lib/stores/vault.svelte.ts";
   import { lock, logout } from "#lib/stores/vault.svelte.ts";
   import { VaultRevisionWatcher } from "#lib/services/vault-revision-watcher.ts";
   import { VaultRealtimeClient } from "#lib/services/vault-realtime.ts";
@@ -70,18 +76,39 @@
 
   $effect(() => {
     if (!ready || !vault.isUnlocked) return;
+    let realtimeCaughtUp = false;
     const watcher = new VaultRevisionWatcher({
       readRevision: fetchRevisionDateApi,
       onRevision: async () => {
         authRequestRefreshVersion += 1;
-        if (!vault.isSyncing && vault.isUnlocked) await syncVaultData();
+        if (!vault.isUnlocked) throw new Error("Vault is locked");
+        await reconcileVaultData();
+        if (vault.status !== "idle") throw new Error("Vault sync is incomplete");
       },
     });
+    const reconcile = async () => {
+      realtimeCaughtUp = await watcher.reconcile();
+    };
     const realtime = new VaultRealtimeClient({
       getTicket: async () => (await createRealtimeTicketApi()).token,
-      onRevision: async () => {
+      onOpen: async () => {
+        realtimeCaughtUp = await watcher.reconcile(await getFullSyncRevision());
+      },
+      onRevision: reconcile,
+      onResource: async (change) => {
         authRequestRefreshVersion += 1;
-        if (!vault.isSyncing && vault.isUnlocked) await syncVaultData();
+        if (!vault.isUnlocked) return;
+        if (!realtimeCaughtUp) {
+          await reconcile();
+          return;
+        }
+        try {
+          await applyVaultResourceUpdate(change);
+          if (change.accountRevision !== undefined) watcher.observe(change.accountRevision);
+        } catch (error) {
+          console.warn("Incremental vault update failed; falling back to sync", error);
+          await reconcile();
+        }
       },
       onAuthRequest: () => {
         authRequestRefreshVersion += 1;

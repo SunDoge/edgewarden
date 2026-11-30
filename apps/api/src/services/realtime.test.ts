@@ -63,6 +63,40 @@ test("reports rejected and non-successful realtime deliveries", async () => {
   }
 });
 
+test("publishes resource changes to native clients", async () => {
+  const deliveries: unknown[] = [];
+  const env = {
+    REALTIME: {
+      getByName() {
+        return {
+          async fetch(_url: string, init: RequestInit) {
+            deliveries.push(JSON.parse(String(init.body)));
+            return new Response(null, { status: 204 });
+          },
+        };
+      },
+    },
+  } as unknown as CloudflareBindings;
+
+  await publishVaultChange(env, ["user-a"], 1235, {
+    resource: "cipher",
+    action: "upsert",
+    id: "cipher-id",
+    accountRevision: 1_235_000,
+  });
+  assert.deepEqual(deliveries, [
+    {
+      type: "vault-resource",
+      resource: "cipher",
+      action: "upsert",
+      id: "cipher-id",
+      revisionDate: 1235,
+      accountRevision: 1_235_000,
+      userId: "user-a",
+    },
+  ]);
+});
+
 test("publishes a new auth request event to the user's realtime channel", async () => {
   const deliveries: Array<{ userId: string; body: unknown }> = [];
   const env = {

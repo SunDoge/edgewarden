@@ -28,13 +28,13 @@ export async function getRevisionValue(
 
 export async function readAtStableRevision<T>(args: {
   readRevision: () => Promise<number>;
-  read: () => Promise<T>;
+  read: (revision: number) => Promise<T>;
   maxAttempts?: number;
 }): Promise<T | null> {
   const maxAttempts = args.maxAttempts ?? 3;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const before = await args.readRevision();
-    const value = await args.read();
+    const value = await args.read(before);
     if ((await args.readRevision()) === before) return value;
   }
   return null;

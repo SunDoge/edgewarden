@@ -20,6 +20,14 @@ type RealtimeMessage =
       authRequestId: string;
       userId: string;
       requestDeviceIdentifier: string;
+    }
+  | {
+      type: "vault-resource";
+      resource: "cipher" | "folder" | "send";
+      action: "upsert" | "delete";
+      id: string;
+      revisionDate: number;
+      userId?: string;
     };
 
 type SocketAttachment =
@@ -53,7 +61,13 @@ export class VaultRealtime extends DurableObject<CloudflareBindings> {
         Boolean(message.authRequestId) &&
         Boolean(message.userId) &&
         Boolean(message.requestDeviceIdentifier);
-      if (!validVaultRevision && !validAuthRequest) {
+      const validVaultResource =
+        message.type === "vault-resource" &&
+        ["cipher", "folder", "send"].includes(message.resource) &&
+        ["upsert", "delete"].includes(message.action) &&
+        Boolean(message.id) &&
+        Number.isFinite(message.revisionDate);
+      if (!validVaultRevision && !validVaultResource && !validAuthRequest) {
         return new Response("Invalid realtime message", { status: 400 });
       }
       const encoded = JSON.stringify(message);
@@ -63,7 +77,10 @@ export class VaultRealtime extends DurableObject<CloudflareBindings> {
         try {
           if (attachment?.client === "signalr") {
             if (!attachment.handshakeComplete) continue;
-            if (message.type === "vault-revision") {
+            if (
+              message.type === "vault-revision" ||
+              message.type === "vault-resource"
+            ) {
               socket.send(
                 encodeSignalRInvocation(
                   attachment.protocol,

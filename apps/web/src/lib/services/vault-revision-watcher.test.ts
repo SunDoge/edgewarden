@@ -33,4 +33,43 @@ describe("vault revision watcher", () => {
     await watcher.check();
     expect(changed).toHaveBeenCalledOnce();
   });
+
+  it("accepts realtime revisions without repeating a polling refresh", async () => {
+    const changed = vi.fn();
+    const watcher = new VaultRevisionWatcher({
+      readRevision: async () => 11,
+      onRevision: changed,
+    });
+    watcher.observe(11);
+    await watcher.check();
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("retries a failed reconnect sync even after observing a newer event", async () => {
+    const changed = vi.fn().mockRejectedValueOnce(new Error("offline"));
+    const watcher = new VaultRevisionWatcher({
+      readRevision: async () => 12,
+      onRevision: changed,
+    });
+    expect(await watcher.reconcile()).toBe(false);
+    watcher.observe(12);
+    expect(await watcher.check()).toBe(true);
+    expect(await watcher.check()).toBe(true);
+    expect(changed.mock.calls).toEqual([[12], [12]]);
+  });
+
+  it("checks the last full snapshot on open without downloading it again if current", async () => {
+    let accountRevision = 10;
+    const changed = vi.fn();
+    const watcher = new VaultRevisionWatcher({
+      readRevision: async () => accountRevision,
+      onRevision: changed,
+    });
+    expect(await watcher.reconcile(10)).toBe(true);
+    expect(changed).not.toHaveBeenCalled();
+    accountRevision = 12;
+    watcher.observe(12);
+    expect(await watcher.reconcile(10)).toBe(true);
+    expect(changed).toHaveBeenCalledExactlyOnceWith(12);
+  });
 });

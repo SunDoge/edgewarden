@@ -13,12 +13,16 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("$app/navigation", () => ({ goto: mocks.goto }));
 vi.mock("#lib/services/api-auth.ts", () => ({ isLoggedIn: mocks.loggedIn }));
-vi.mock("#lib/services/rpc.ts", () => ({ restoreWebSession: mocks.restore }));
+vi.mock("#lib/services/rpc.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("#lib/services/rpc.ts")>()),
+  restoreWebSession: mocks.restore,
+}));
 vi.mock("#lib/services/landing.ts", () => ({
   loadLandingSettings: mocks.settings,
 }));
 
 beforeEach(() => {
+  history.replaceState({}, "", "/");
   vi.resetAllMocks();
   vi.stubGlobal("localStorage", { getItem: () => null, setItem: vi.fn() });
   vi.stubGlobal("matchMedia", () => ({
@@ -28,6 +32,15 @@ beforeEach(() => {
   }));
   changeLocale("en");
   mocks.settings.mockResolvedValue({ enabled: true, demo: true });
+});
+
+test("shows a Send link error for an incomplete official fragment", async () => {
+  history.replaceState({}, "", "/#/send/access-id/");
+  renderComponent(Page, {});
+  expect(await screen.findByText(/Unable to open Send/i)).toBeVisible();
+  expect(mocks.goto).not.toHaveBeenCalled();
+  expect(mocks.settings).not.toHaveBeenCalled();
+  expect(mocks.restore).not.toHaveBeenCalled();
 });
 afterEach(() => vi.unstubAllGlobals());
 
