@@ -49,10 +49,10 @@
     }
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.8",
+    "@biomejs/biome": "2.6.9",
     "prettier": "^3.10.1",
     "prettier-plugin-svelte": "^4.2.0",
-    "wrangler": "^4.165.0"
+    "wrangler": "^4.168.0"
   },
   "dependencies": {
     "fflate": "^0.8.3"
