@@ -16,6 +16,8 @@ const metadataPath = resolve(
 );
 
 type DomainRule = { type: number; domains: string[]; excluded: false };
+// Bitwarden Server #8404 intentionally reduced the default list to 22 groups.
+const MIN_UPSTREAM_RULES = 22;
 
 export function parseBitwardenDomainRules(
   enumSource: string,
@@ -49,7 +51,14 @@ export function parseBitwardenDomainRules(
       throw new Error(`${match[1]} has fewer than two domains`);
     rules.push({ type, domains, excluded: false });
   }
-  if (rules.length < 50)
+  const declarations = [...storeSource.matchAll(/\bGlobalDomains\.Add\s*\(/g)];
+  if (rules.length !== declarations.length)
+    throw new Error(
+      `Parsed ${rules.length} of ${declarations.length} domain rules`,
+    );
+  if (new Set(rules.map(({ type }) => type)).size !== rules.length)
+    throw new Error("Duplicate global domain rule types");
+  if (rules.length < MIN_UPSTREAM_RULES)
     throw new Error(
       `Refusing suspicious result with only ${rules.length} rules`,
     );

@@ -7,6 +7,8 @@ overrides:
   # vulnerable ranges so future upstream major versions remain unconstrained.
   # GHSA-xjj6-f33q-929c: Miniflare/Wrangler still accept the patched 7.x.
   "undici@>=7.0.0 <7.30.1": 7.30.1
+  # GHSA-37g9-w4hg-h9qr: patched WebSocket dependency used by Miniflare.
+  "ws@>=8.0.0 <8.23.0": 8.23.0
   # GHSA-mrhx-c7xc-m3w5: development-only consumers allow patched Zod 4.x.
   "zod@>=4.0.0 <4.6.6": 4.6.6
   "devalue@>=5.1.0 <5.9.3": 5.9.3
