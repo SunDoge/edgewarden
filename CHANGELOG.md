@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.10.0](https://github.com/SunDoge/edgewarden/compare/v0.9.0...v0.10.0) (2026-11-30)
+
+
+### Features
+
+* **vault:** add incremental sync, attachment ZIPs, and official Send links ([1d4426e](https://github.com/SunDoge/edgewarden/commit/1d4426ed3972a8a5306c2bb494086574c99f102c))
+* **vault:** add incremental sync, attachment ZIPs, and official Send… ([c4dccbe](https://github.com/SunDoge/edgewarden/commit/c4dccbe6fbc0b537f6e91715ddc557a7eb0c865d))
+
 ## [0.9.0](https://github.com/SunDoge/edgewarden/compare/v0.8.0...v0.9.0) (2026-11-28)
 
 
