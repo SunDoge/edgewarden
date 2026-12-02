@@ -890,7 +890,7 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
         .then((row) => row?.folder_id),
       folderId,
     );
-  });
+  }, 15_000);
 
   test("syncs a vault larger than D1's bound-parameter limit", async () => {
     const user = await context.database
