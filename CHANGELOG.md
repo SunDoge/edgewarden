@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.10.1](https://github.com/SunDoge/edgewarden/compare/v0.10.0...v0.10.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **ci:** stabilize API tests and update dependency and domain checks ([9cd910a](https://github.com/SunDoge/edgewarden/commit/9cd910a08d0bf75bdaad5350807e5335a64df7ba))
+* **ci:** stabilize API tests and update dependency and domain checks ([f815f92](https://github.com/SunDoge/edgewarden/commit/f815f92ebe5a99d4744a475e22c4928f0f83f84b))
+
 ## [0.10.0](https://github.com/SunDoge/edgewarden/compare/v0.9.0...v0.10.0) (2026-11-30)
 
 
