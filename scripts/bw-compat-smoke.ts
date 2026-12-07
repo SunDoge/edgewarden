@@ -857,6 +857,47 @@ async function verifyOrganization(
       apiSession(memberEmail),
     ]);
     const memberPath = `/api/organizations/${orgId}/users/${member.id}`;
+    const membership = await request(memberPath, { headers: ownerHeaders });
+    assertEqual(
+      membership.status,
+      200,
+      "Read collection grants before changing role",
+    );
+    const { collections } = (await membership.json()) as {
+      collections: (typeof grant)[];
+    };
+    const setRole = async (type: 1 | 2) => {
+      const response = await request(memberPath, {
+        method: "PUT",
+        headers: { ...ownerHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ type, accessAll: false, collections }),
+      });
+      assertEqual(
+        response.status,
+        200,
+        "Change role without granting collection access",
+      );
+      await response.body?.cancel();
+    };
+    await setRole(1);
+    await memberSync();
+    const catalog = await json<{ id: string; name: string }[]>(
+      ["list", "org-collections", ...orgArg],
+      memberOptions,
+    );
+    assert(
+      catalog.some(
+        ({ id, name }) => id === privateCollection.id && name === "Owner only",
+      ),
+      "Restricted administrator could not list an unassigned collection",
+    );
+    assertEqual(
+      (await listMemberItems()).map(({ id }) => id).join(","),
+      visibleItem,
+      "Restricted administrator retained only assigned vault items",
+    );
+    await setRole(2);
+    await memberSync();
     async function changeMembership(method: "PUT" | "DELETE", suffix: string) {
       const response = await request(`${memberPath}${suffix}`, {
         method,

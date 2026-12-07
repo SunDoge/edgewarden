@@ -313,6 +313,9 @@ Basic organization support includes:
   organization page or through the official API. The last active owner must
   transfer ownership or delete the organization first.
 - Creating, renaming, and deleting collections.
+  Owners and administrators can list all collection names in organization
+  management. Their personal vault still shows only the collections granted to
+  them. Sync and collection lists report the same effective vault permissions.
 - Granting a member access to selected collections, including read-only and
   hide-passwords permissions. Official clients can view and edit these
   assignments from the collection editor. Hide-passwords is a client display

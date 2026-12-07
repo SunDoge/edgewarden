@@ -222,18 +222,19 @@ export const createOrganization = factory.createHandlers(
       .selectAll()
       .where("id", "=", orgId)
       .executeTakeFirstOrThrow();
-    return c.json(organizationAdminToResponse(org), 201);
+    return c.json(organizationAdminToResponse(org, true), 201);
   },
 );
 
 export const getOrganization = factory.createHandlers(async (c) => {
+  const member = c.get("orgMember");
   const org = await c
     .get("db")
     .selectFrom("organizations")
     .selectAll()
-    .where("id", "=", c.get("orgMember").org_id)
+    .where("id", "=", member.org_id)
     .executeTakeFirstOrThrow();
-  return c.json(organizationAdminToResponse(org));
+  return c.json(organizationAdminToResponse(org, member.access_all === 1));
 });
 
 export const updateOrganization = factory.createHandlers(
@@ -286,7 +287,7 @@ export const updateOrganization = factory.createHandlers(
       .selectAll()
       .where("id", "=", member.org_id)
       .executeTakeFirstOrThrow();
-    return c.json(organizationAdminToResponse(org));
+    return c.json(organizationAdminToResponse(org, member.access_all === 1));
   },
 );
 

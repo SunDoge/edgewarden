@@ -18,39 +18,14 @@ import { confirmedOrganizationMemberships } from "../services/ciphers/access";
 import { conditionalCollectionRevisionQuery } from "../services/db/batch";
 import type { EdgewardenBatchQuery } from "../services/db/d1-dialect";
 import { textColumnInJson } from "../services/db/json-array";
+import {
+  collectionDetailsToResponse,
+  collectionToResponse,
+} from "../services/organizations/collection-presentation";
 import type { Collections, DB, OrgMembers } from "../types/db";
 import { errorResponse } from "../utils/response";
-import { now, toIso } from "../utils/time";
+import { now } from "../utils/time";
 import { canManageRole } from "./organization-members";
-
-function collectionResponse(
-  collection: {
-    id: string;
-    org_id: string;
-    name: string;
-    external_id?: string | null;
-    created_at: number;
-    updated_at: number;
-  },
-  readOnly = false,
-  hidePasswords = false,
-  manage = false,
-) {
-  return {
-    id: collection.id,
-    organizationId: collection.org_id,
-    name: collection.name,
-    externalId: collection.external_id ?? null,
-    type: 0,
-    defaultUserCollectionEmail: null,
-    readOnly,
-    hidePasswords,
-    manage,
-    creationDate: toIso(collection.created_at),
-    revisionDate: toIso(collection.updated_at),
-    object: "collectionDetails",
-  };
-}
 
 interface CollectionGrant {
   id: string;
@@ -98,18 +73,14 @@ function canManageCollections(actor: Selectable<OrgMembers>) {
 }
 
 function collectionAccessDetails(
-  collection: Parameters<typeof collectionResponse>[0],
+  collection: Parameters<typeof collectionToResponse>[0],
   actor: Selectable<OrgMembers>,
   grants: Awaited<ReturnType<ReturnType<typeof collectionGrants>["execute"]>>,
 ) {
   const direct = grants.find(({ id }) => id === actor.id);
   return {
-    ...collectionResponse(
-      collection,
-      !actor.access_all && Boolean(direct?.read_only),
-      !actor.access_all && Boolean(direct?.hide_passwords),
-      canManageCollections(actor),
-    ),
+    ...collectionDetailsToResponse(collection, actor, direct),
+    manage: canManageCollections(actor),
     assigned: Boolean(direct),
     unmanaged: !grants.some(
       (grant) => grant.status === "confirmed" && grant.manage === 1,
@@ -259,50 +230,8 @@ async function planCollectionGrants(
   };
 }
 
-export const listCollections = factory.createHandlers(async (c) => {
-  const member = c.get("orgMember");
-  let query = c
-    .get("db")
-    .selectFrom("collections as collection")
-    .leftJoin("collection_members as access", (join) =>
-      join
-        .onRef("access.collection_id", "=", "collection.id")
-        .on("access.org_member_id", "=", member.id),
-    )
-    .select([
-      "collection.id",
-      "collection.org_id",
-      "collection.name",
-      "collection.external_id",
-      "collection.created_at",
-      "collection.updated_at",
-      "access.read_only",
-      "access.hide_passwords",
-      "access.manage",
-    ])
-    .where("collection.org_id", "=", member.org_id);
-  if (!member.access_all)
-    query = query.where("access.org_member_id", "=", member.id);
-  const rows = await query.execute();
-  return c.json({
-    data: rows.map((row) =>
-      collectionResponse(
-        row,
-        Boolean(row.read_only),
-        Boolean(row.hide_passwords),
-        Boolean(row.manage),
-      ),
-    ),
-    object: "list",
-    continuationToken: null,
-  });
-});
-
-export const listUserCollections = factory.createHandlers(async (c) => {
-  const rows = await confirmedOrganizationMemberships(
-    c.get("db"),
-    c.get("user"),
-  )
+function collectionRows(c: Context<HonoEnv>) {
+  return confirmedOrganizationMemberships(c.get("db"), c.get("user"))
     .innerJoin(
       "collections as collection",
       "collection.org_id",
@@ -323,24 +252,45 @@ export const listUserCollections = factory.createHandlers(async (c) => {
       "collection.updated_at",
       "access.read_only",
       "access.hide_passwords",
-      "access.manage",
-    ])
+      "access.org_member_id",
+      "member.role",
+      "member.access_all",
+    ]);
+}
+
+export const listCollections = factory.createHandlers(async (c) => {
+  const rows = await collectionRows(c)
+    .where("member.org_id", "=", c.get("orgMember").org_id)
     .where((eb) =>
       eb.or([
         eb("member.access_all", "=", 1),
-        eb("access.org_member_id", "=", eb.ref("member.id")),
+        eb("access.org_member_id", "is not", null),
+        eb("member.role", "in", ["owner", "admin"]),
       ]),
     )
     .execute();
   return c.json({
     data: rows.map((row) =>
-      collectionResponse(
-        row,
-        Boolean(row.read_only),
-        Boolean(row.hide_passwords),
-        Boolean(row.manage),
-      ),
+      row.access_all || row.org_member_id
+        ? collectionDetailsToResponse(row, row, row)
+        : collectionToResponse(row),
     ),
+    object: "list",
+    continuationToken: null,
+  });
+});
+
+export const listUserCollections = factory.createHandlers(async (c) => {
+  const rows = await collectionRows(c)
+    .where((eb) =>
+      eb.or([
+        eb("member.access_all", "=", 1),
+        eb("access.org_member_id", "is not", null),
+      ]),
+    )
+    .execute();
+  return c.json({
+    data: rows.map((row) => collectionDetailsToResponse(row, row, row)),
     object: "list",
     continuationToken: null,
   });
@@ -358,7 +308,7 @@ export const getCollection = factory.createHandlers(async (c) => {
       .executeTakeFirst())
   )
     return errorResponse("Collection not found", 404);
-  return c.json({ ...collectionResponse(collection), object: "collection" });
+  return c.json(collectionToResponse(collection));
 });
 
 export const getCollectionDetails = factory.createHandlers(async (c) => {

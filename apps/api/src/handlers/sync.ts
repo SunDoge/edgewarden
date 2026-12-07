@@ -19,6 +19,7 @@ import {
   buildDomainsResponse,
   parseStoredDomainSettings,
 } from "../services/domain-rules";
+import { collectionDetailsToResponse } from "../services/organizations/collection-presentation";
 import {
   organizationRoleType,
   profileOrganizationToResponse,
@@ -126,7 +127,6 @@ async function buildSyncPayload(
       "access.collection_id",
       "access.read_only",
       "access.hide_passwords",
-      "access.manage",
     ])
     .where("member.user_id", "=", userId)
     .where("member.status", "=", "confirmed")
@@ -226,6 +226,9 @@ async function buildSyncPayload(
   );
   const sends = core.sends.rows;
   const organizationRows = core.organizations.rows;
+  const membershipsByOrganization = new Map(
+    organizationRows.map((row) => [row.org_id, row]),
+  );
   const organizationIds = organizationRows.map((row) => row.org_id);
   const allAccessOrgIds = organizationRows
     .filter((row) => row.access_all === 1)
@@ -423,21 +426,14 @@ async function buildSyncPayload(
     profile,
     folders: folders.map(folderToResponse),
     collections: visibleCollections.map((collection) => {
-      const access = restrictedAccessByCollection.get(collection.id);
-      return {
-        id: collection.id,
-        organizationId: collection.org_id,
-        name: collection.name,
-        externalId: collection.external_id,
-        type: 0,
-        defaultUserCollectionEmail: null,
-        readOnly: Boolean(access?.read_only),
-        hidePasswords: Boolean(access?.hide_passwords),
-        manage: Boolean(access?.manage),
-        creationDate: toIso(collection.created_at),
-        revisionDate: toIso(collection.updated_at),
-        object: "collectionDetails",
-      };
+      const membership = membershipsByOrganization.get(collection.org_id);
+      if (!membership)
+        throw new Error("Missing membership for a synced collection");
+      return collectionDetailsToResponse(
+        collection,
+        membership,
+        restrictedAccessByCollection.get(collection.id),
+      );
     }),
     ciphers: allCiphers.map((cipher) => {
       const collectionIds =

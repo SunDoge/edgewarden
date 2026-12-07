@@ -44,7 +44,10 @@ checks that a previously issued attachment download link stops working when the
 item is moved to a collection the member cannot access.
 
 The local CLI probe also checks that a read-only member can archive a shared
-item in their own vault without changing the owner's view. It revokes,
+item in their own vault without changing the owner's view. Temporarily making
+that member an administrator exposes unassigned collection names in the
+organization catalog while keeping the member's item access scoped to their
+existing grants. The probe then revokes,
 restores, and removes the membership through the documented server endpoints.
 Both revocation and removal must hide the shared item on the next sync and
 block an already issued download link while leaving the member's personal

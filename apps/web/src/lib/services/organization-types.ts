@@ -6,7 +6,10 @@ import type {
 export type OrganizationRole = ProfileOrganizationResponse["role"];
 export type OrganizationSummary = ProfileOrganizationResponse;
 
-export interface OrganizationCollection extends CollectionResponse {
+export interface OrganizationCollection
+  extends Omit<CollectionResponse, "readOnly" | "hidePasswords"> {
+  readOnly?: boolean;
+  hidePasswords?: boolean;
   manage?: boolean;
 }
 

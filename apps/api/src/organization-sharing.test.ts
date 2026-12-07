@@ -462,6 +462,98 @@ test("bulk lifecycle operations include writable shared items and return restore
   expect(retained?.purge_after).toBe(retained?.deleted_at);
 });
 
+test("separates organization collection administration from personal vault access", async () => {
+  const actor = h.authenticated(manager.accessToken);
+  const catalog = `/api/organizations/${org}/collections`;
+  const list = async (path: string) =>
+    (
+      await expectJson<{ data: { id: string; manage?: boolean }[] }>(
+        await actor.request(path),
+      )
+    ).data;
+  const sync = async () =>
+    expectJson<{
+      profile: {
+        organizations: { allowAdminAccessToAllCollectionItems: boolean }[];
+      };
+      collections: { id: string; manage: boolean }[];
+    }>(await actor.request("/api/sync"));
+
+  // A stored per-collection Manage bit is not an effective grant in Edgewarden.
+  await run(
+    "UPDATE collection_members SET manage = 1 WHERE org_member_id = ?",
+    managerMember,
+  );
+  expect((await list(catalog)).map(({ id }) => id)).toEqual([allowed]);
+  expect((await sync()).collections).toMatchObject([
+    { id: allowed, manage: false },
+  ]);
+  const hiddenCipher = crypto.randomUUID();
+  await run(
+    "INSERT INTO ciphers (id,org_id,type,name,data,created_at,updated_at) VALUES (?,?,1,'hidden-item','{}',1,1)",
+    hiddenCipher,
+    org,
+  );
+  await run(
+    "INSERT INTO cipher_collections (cipher_id,collection_id,org_id) VALUES (?,?,?)",
+    hiddenCipher,
+    hidden,
+    org,
+  );
+  await run(
+    "UPDATE org_members SET role = 'admin' WHERE id = ?",
+    managerMember,
+  );
+
+  const adminCatalog = await list(catalog);
+  expect(adminCatalog).toHaveLength(2);
+  expect(adminCatalog.find(({ id }) => id === hidden)).toMatchObject({
+    object: "collection",
+  });
+  expect(adminCatalog.find(({ id }) => id === hidden)).not.toHaveProperty(
+    "manage",
+  );
+  expect(await list("/api/collections")).toMatchObject([
+    { id: allowed, readOnly: true, hidePasswords: true, manage: false },
+  ]);
+  const restrictedSync = await sync();
+  expect(
+    restrictedSync.profile.organizations[0]
+      .allowAdminAccessToAllCollectionItems,
+  ).toBe(false);
+  expect(restrictedSync.collections).toMatchObject([
+    { id: allowed, manage: false },
+  ]);
+  expect((await actor.request(`/api/ciphers/${hiddenCipher}`)).status).toBe(
+    404,
+  );
+  expect(
+    await expectJson(await actor.request(`${catalog}/${hidden}/details`)),
+  ).toMatchObject({ id: hidden, manage: true });
+
+  await run(
+    "UPDATE org_members SET role = 'manager', access_all = 1 WHERE id = ?",
+    managerMember,
+  );
+  const writableCollections = [allowed, hidden].map((id) =>
+    expect.objectContaining({
+      id,
+      readOnly: false,
+      hidePasswords: false,
+      manage: true,
+    }),
+  );
+  expect(await list(catalog)).toEqual(
+    expect.arrayContaining(writableCollections),
+  );
+  expect(await list("/api/collections")).toEqual(
+    expect.arrayContaining(writableCollections),
+  );
+  expect((await sync()).collections).toEqual(
+    expect.arrayContaining(writableCollections),
+  );
+});
+
 test("collection lists and attachment access follow organization deletion", async () => {
   const ownerClient = h.authenticated(owner.accessToken);
   const memberClient = h.authenticated(manager.accessToken);
