@@ -22,6 +22,7 @@ import {
   auditEventInsertQuery,
   auditRequestMetadata,
 } from "../../services/audit";
+import { sessionIdentityQuery } from "../../services/auth";
 import {
   conditionalAccountPasskeyInsertQuery,
   conditionalWebauthnChallengeConsumptionQuery,
@@ -169,6 +170,7 @@ export const createAccountPasskey = factory.createHandlers(
       registrationResponse.response.transports,
     );
     const credentialId = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
 
     const credential = {
       id: credentialId,
@@ -200,6 +202,7 @@ export const createAccountPasskey = factory.createHandlers(
         MAX_ACCOUNT_PASSKEYS,
         challengeHash,
         ts,
+        sql<boolean>`EXISTS ${session}`,
       ),
       conditionalWebauthnChallengeConsumptionQuery(db, {
         challengeHash,
@@ -265,6 +268,8 @@ export const updateAccountPasskeyEncryption = factory.createHandlers(
       return errorResponse("Encrypted passkey key set is required", 400);
     }
 
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+    const activeSession = sql<boolean>`EXISTS ${session}`;
     let assertion: Awaited<ReturnType<typeof assertAccountPasskeyCredential>>;
     try {
       assertion = await assertAccountPasskeyCredential(
@@ -277,6 +282,7 @@ export const updateAccountPasskeyEncryption = factory.createHandlers(
           deviceResponse: body.deviceResponse,
           scope: "UpdateKeySet",
           expectedUserId: user.id,
+          requires: activeSession,
         },
       );
     } catch (error: unknown) {
@@ -299,6 +305,7 @@ export const updateAccountPasskeyEncryption = factory.createHandlers(
         prfKeySet.encryptedPrivateKey,
         mutationToken,
         ts,
+        activeSession,
       ),
       conditionalWebauthnEncryptionRevisionQuery(
         db,
@@ -349,14 +356,24 @@ export const deleteAccountPasskey = factory.createHandlers(
       return errorResponse("User verification failed", 400);
     }
 
+    const timestamp = now();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+    const activeSession = sql<boolean>`EXISTS ${session}`;
     const target = db
       .selectFrom("webauthn_credentials")
       .select("id")
       .where("id", "=", id)
       .where("user_id", "=", user.id)
-      .where("purpose", "=", "login");
+      .where("purpose", "=", "login")
+      .where(activeSession);
     const [, , deleted] = await c.get("dbDialect").batch([
-      webauthnCredentialRevisionQuery(db, user.id, id),
+      webauthnCredentialRevisionQuery(
+        db,
+        user.id,
+        id,
+        timestamp,
+        activeSession,
+      ),
       auditEventInsertQuery(
         db,
         {
@@ -369,6 +386,7 @@ export const deleteAccountPasskey = factory.createHandlers(
           metadata: auditRequestMetadata(c.req.raw),
         },
         sql<boolean>`EXISTS ${target}`,
+        timestamp,
       ),
       db.deleteFrom("webauthn_credentials").where("id", "in", target),
     ]);

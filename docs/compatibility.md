@@ -150,9 +150,10 @@ independently of two-step login. A PRF-capable virtual authenticator registers
 a discoverable passkey for a V2 account. The probe then uses a real Chromium
 assertion and the web vault's key code to unlock the same vault key and decrypt
 an existing folder. It checks that the assertion can only be used once and
-that passkey-management responses use one spelling for each field. Adding
-and removing a passkey must preserve existing sessions, and a fresh assertion
-from the removed credential must fail.
+that passkey encryption can be updated with a separate one-time assertion
+from a registered device. Passkey-management responses use one spelling for
+each field. Adding and removing a passkey must preserve existing sessions,
+and a fresh assertion from the removed credential must fail.
 
 To also test rotation, add `--rotate-passkey-account` and set `BW_V2_SDK` as
 described below. The official SDK rotates the V2 key. The probe verifies that

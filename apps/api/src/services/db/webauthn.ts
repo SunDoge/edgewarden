@@ -1,5 +1,11 @@
 import type { D1Dialect } from "./d1-dialect";
-import { type Insertable, type Kysely, type Selectable, sql } from "kysely";
+import {
+  type Expression,
+  type Insertable,
+  type Kysely,
+  type Selectable,
+  sql,
+} from "kysely";
 import type {
   DB,
   WebauthnChallenges,
@@ -246,6 +252,7 @@ export async function claimVerifiedPasskeyAssertion(
     credentialId: string;
     expectedCounter: number;
     newCounter: number;
+    requires?: Expression<boolean>;
   },
 ): Promise<string | null> {
   if (
@@ -275,6 +282,7 @@ export async function claimVerifiedPasskeyAssertion(
 			WHERE user_id = ${args.credentialUserId}
 			  AND credential_id = ${args.credentialId}
 			  AND counter = ${args.expectedCounter}
+			  ${args.requires ? sql`AND ${args.requires}` : sql``}
 			  AND EXISTS (
 			    SELECT 1 FROM webauthn_challenges challenge
 			    WHERE ${challengeEligible}

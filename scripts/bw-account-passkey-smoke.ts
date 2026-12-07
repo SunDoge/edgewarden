@@ -81,11 +81,13 @@ export async function verifyAccountPasskey(
             ...body,
           }),
         });
+      const passwordDeviceId = crypto.randomUUID();
       const loginWithPassword = async () => {
         const response = await login({
           grant_type: "password",
           username: email,
           password: masterPasswordHash,
+          deviceIdentifier: passwordDeviceId,
         });
         assert.equal(response.status, 200, "V2 password sign-in failed");
         return response.json();
@@ -213,6 +215,27 @@ export async function verifyAccountPasskey(
         "Registered passkey has no unlock material",
       );
 
+      const configurationResponse = await jsonRequest(
+        "/api/webauthn/assertion-options",
+        { masterPasswordHash, credentialId: passkey.id },
+        passwordAccessToken,
+      );
+      assert.equal(configurationResponse.status, 200);
+      const configuration = await configurationResponse.json();
+      const configurationAssertion = await getAssertion(configuration.options);
+      const configureBody = {
+        token: configuration.token,
+        deviceResponse: configurationAssertion.credential,
+        ...(await buildAccountPasskeyPrfKeySetFromPrfKey(
+          await prfKey(configurationAssertion.output),
+          vaultKey,
+        )),
+      };
+      const configure = () =>
+        jsonRequest("/api/webauthn", configureBody, passwordAccessToken, "PUT");
+      assert.equal((await configure()).status, 200, "Passkey setup failed");
+      assert.equal((await configure()).status, 400, "Setup assertion replayed");
+
       const passkeyAssertion = async () => {
         const options = await request(
           "/identity/accounts/webauthn/assertion-options",
@@ -268,6 +291,10 @@ export async function verifyAccountPasskey(
       assert.deepEqual(
         list.data.map(({ id }: { id: string }) => id),
         [passkey.id],
+      );
+      assert.equal(
+        list.data[0].encryptedUserKey,
+        configureBody.encryptedUserKey,
       );
       for (const response of [attestation, passkey, list, list.data[0]]) {
         assert(

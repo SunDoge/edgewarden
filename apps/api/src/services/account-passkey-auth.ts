@@ -2,6 +2,7 @@ import {
   generateAuthenticationOptions,
   verifyAuthenticationResponse,
 } from "@simplewebauthn/server";
+import type { Expression } from "kysely";
 import type { D1Dialect } from "./db/d1-dialect";
 import {
   createAccountPasskeyToken,
@@ -75,6 +76,7 @@ export async function assertAccountPasskeyCredential(
     deviceResponse: unknown;
     scope: "Authentication" | "UpdateKeySet";
     expectedUserId?: string | null;
+    requires?: Expression<boolean>;
   },
 ): Promise<{ user: any; credential: any }> {
   const payload = await verifyAccountPasskeyToken(
@@ -166,6 +168,7 @@ export async function assertAccountPasskeyCredential(
       credentialId: credential.credential_id,
       expectedCounter: credential.counter,
       newCounter: verification.authenticationInfo.newCounter,
+      requires: input.requires,
     },
   );
   if (!assertionClaimToken)

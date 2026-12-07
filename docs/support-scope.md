@@ -287,7 +287,8 @@ Core scope includes:
   responding device in the same write that records the decision.
   Account-login passkey management accepts a master password hash or a
   one-time email code. Management challenges expire on account-session
-  revocation or account-key rotation.
+  revocation or account-key rotation. Enrollment, encryption setup, and
+  deletion recheck the requesting device session when writing changes.
   An enrolled PRF passkey can still unlock the vault after an official client
   rotates the existing V2 account key. The old sessions are revoked.
   Adding or deleting a login passkey preserves existing sessions. A deleted

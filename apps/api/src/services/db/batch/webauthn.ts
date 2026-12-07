@@ -14,6 +14,7 @@ export function webauthnCredentialRevisionQuery(
   userId: string,
   credentialId: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
   return sql`
 		INSERT INTO user_revisions (user_id, revision_date)
@@ -21,6 +22,7 @@ export function webauthnCredentialRevisionQuery(
 		FROM webauthn_credentials
 		WHERE id = ${credentialId}
 		  AND user_id = ${userId}
+	  ${requires ? sql`AND ${requires}` : sql``}
 		ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
 			user_revisions.revision_date + 1,
 			excluded.revision_date
@@ -45,6 +47,7 @@ export function conditionalWebauthnEncryptionUpdateQuery(
   encryptedPrivateKey: string,
   mutationToken: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
   return sql`
 		UPDATE webauthn_credentials
@@ -62,6 +65,7 @@ export function conditionalWebauthnEncryptionUpdateQuery(
 		  AND encrypted_private_key IS ${credential.encrypted_private_key}
 		  AND supports_prf = ${credential.supports_prf}
 		  AND mutation_token IS ${credential.mutation_token}
+	  ${requires ? sql`AND ${requires}` : sql``}
 	`.compile(db);
 }
 
@@ -245,6 +249,7 @@ export function conditionalAccountPasskeyInsertQuery(
   maximumCredentials: number,
   challengeHash: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
   return conditionalWebauthnCredentialInsertQuery(
     db,
@@ -267,6 +272,7 @@ export function conditionalAccountPasskeyInsertQuery(
 		      AND used_at IS NULL
 		      AND expires_at > ${timestamp}
 		  )
+	  ${requires ? sql`AND ${requires}` : sql``}
 	`,
   );
 }
