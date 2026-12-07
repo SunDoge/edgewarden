@@ -400,7 +400,7 @@ export const inviteOrganizationMember = factory.createHandlers(
     ]);
     if (inserted.numAffectedRows !== 1n)
       return errorResponse("Member invitation changed or already exists", 409);
-    notifyOrganizationMemberChange(c, target.id);
+    notifyOrganizationMemberChange(c, [target.id]);
     return c.json(
       {
         id: memberId,
@@ -603,7 +603,7 @@ async function saveOrganizationMember(
       return errorResponse("The organization must keep an active owner", 400);
     return errorResponse("Member permissions changed concurrently", 409);
   }
-  notifyOrganizationMemberChange(c, target.user_id);
+  notifyOrganizationMemberChange(c, [target.user_id]);
   if (native) return c.body(null, 200);
   return c.json({
     id: target.id,
@@ -867,10 +867,8 @@ async function changeOrganizationMembers(
         ]
       : []),
   ]);
-  for (const member of changed.rows) {
-    failures.delete(member.id);
-    notifyOrganizationMemberChange(c, member.user_id);
-  }
+  for (const member of changed.rows) failures.delete(member.id);
+  notifyOrganizationMemberChange(c, changed.rows.map(({ user_id }) => user_id));
   if (
     ownerLeaves &&
     failures.get(actor.id)?.status === 409 &&

@@ -17,6 +17,7 @@ import {
   revisionQuery,
 } from "../services/db/batch";
 import { organizationAdminToResponse } from "../services/organizations/admin-presentation";
+import { scheduleOrganizationPushRegistrationSync } from "../services/organizations/notifications";
 import { profileOrganizationToResponse } from "../services/organizations/profile-presentation";
 import type { DB } from "../types/db";
 import { errorResponse } from "../utils/response";
@@ -224,6 +225,7 @@ export const createOrganization = factory.createHandlers(
       .selectAll()
       .where("id", "=", orgId)
       .executeTakeFirstOrThrow();
+    scheduleOrganizationPushRegistrationSync(c, orgId, [user.id]);
     return c.json(organizationAdminToResponse(org, true), 201);
   },
 );
@@ -388,6 +390,8 @@ export const deleteOrganization = factory.createHandlers(
         return errorResponse("Unauthorized", 401);
       if (await activeOrganization.select("id").executeTakeFirst())
         return errorResponse("Organization changed during deletion", 409);
+    } else {
+      scheduleOrganizationPushRegistrationSync(c, orgId);
     }
     return new Response(null, { status: 204 });
   },

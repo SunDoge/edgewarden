@@ -126,6 +126,8 @@ Core scope includes:
   Registration includes only confirmed memberships in active organizations.
   If those memberships change during registration, Edgewarden resends the
   current organization list under the same device registration ID.
+  Creating or deleting an organization and changing a membership refresh the
+  organization's subscriptions on devices already registered with the relay.
 - Official clients can set or reset the account avatar color. It is shared
   across devices through profile sync and included in instance backups.
 - Sign out all sessions from **Settings → Danger zone** or the Bitwarden

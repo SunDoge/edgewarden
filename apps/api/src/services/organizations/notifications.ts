@@ -6,26 +6,48 @@ import {
   logPushRelayFailure,
   publishPushOrganizationKeys,
   publishUserVaultPushes,
+  syncPushOrganizationRegistrations,
 } from "../push-relay";
 import { publishVaultChange } from "../realtime";
 
 /** Call only after committing membership changes, including member removal. */
 export function notifyOrganizationMemberChange(
   c: Context<HonoEnv>,
-  userId: string | null,
+  affectedUsers: readonly (string | null)[],
 ) {
-  if (!userId) return;
+  const userIds = [...new Set(affectedUsers.filter((id) => id !== null))];
+  if (!userIds.length) return;
+  scheduleOrganizationPushRegistrationSync(
+    c,
+    c.get("orgMember").org_id,
+    userIds,
+  );
   // Address the affected account directly: removed members are no longer in
   // organization fan-out, and newly added members may not be registered there yet.
   c.executionCtx.waitUntil(
     Promise.all([
-      publishVaultChange(c.env, [userId]).catch((error) =>
+      publishVaultChange(c.env, userIds).catch((error) =>
         logPushRelayFailure("organization.realtime.failed", error),
       ),
-      publishPushOrganizationKeys(c.env, userId).catch((error) =>
-        logPushRelayFailure("organization.push.failed", error),
+      ...userIds.map((userId) =>
+        publishPushOrganizationKeys(c.env, userId).catch((error) =>
+          logPushRelayFailure("organization.push.failed", error),
+        ),
       ),
     ]),
+  );
+}
+
+export function scheduleOrganizationPushRegistrationSync(
+  c: Context<HonoEnv>,
+  organizationId: string,
+  userIds?: readonly string[],
+) {
+  c.executionCtx.waitUntil(
+    syncPushOrganizationRegistrations(c.env, organizationId, userIds).catch(
+      (error) =>
+        logPushRelayFailure("organization.push-registration.failed", error),
+    ),
   );
 }
 

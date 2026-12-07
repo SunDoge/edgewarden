@@ -1216,6 +1216,7 @@ test("mobile push registration reconciles organization membership changes during
         }
         return new Response(null, { status: 200 });
       case "https://push.bitwarden.com/push/send":
+      case "https://push.bitwarden.com/push/delete-organization":
         return new Response(null, { status: 200 });
       default:
         throw new Error(`Unexpected fetch in push registration test: ${input}`);
@@ -1249,6 +1250,109 @@ test("mobile push registration reconciles organization membership changes during
   } finally {
     resume.resolve();
     await register;
+    Object.assign(bindings, { PUSH_INSTALLATION_ID, PUSH_INSTALLATION_KEY });
+    vi.unstubAllGlobals();
+  }
+});
+
+test("updates registered mobile device subscriptions when organization membership changes", async () => {
+  const registrations = [owner, manager, target].map(() => crypto.randomUUID());
+  for (const [index, account] of [owner, manager, target].entries()) {
+    await run(
+      "UPDATE devices SET push_uuid=?, push_token=? WHERE user_id=?",
+      registrations[index],
+      `fixture-push-token-${index}`,
+      account.userId,
+    );
+  }
+  const bindings = h.bindings as CloudflareBindings & {
+    PUSH_INSTALLATION_ID?: string;
+    PUSH_INSTALLATION_KEY?: string;
+  };
+  const { PUSH_INSTALLATION_ID, PUSH_INSTALLATION_KEY } = bindings;
+  Object.assign(bindings, {
+    PUSH_INSTALLATION_ID: "test-push-installation",
+    PUSH_INSTALLATION_KEY: "test-push-key",
+  });
+  vi.stubGlobal("caches", { default: null });
+  const updates: {
+    path: string;
+    method: string | undefined;
+    organizationId: string;
+    devices: { id: string }[];
+  }[] = [];
+  const restoreStarted = Promise.withResolvers<void>();
+  const finishRestore = Promise.withResolvers<void>();
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+    if (url.hostname === "identity.bitwarden.com") {
+      return Response.json({ access_token: "relay-token", expires_in: 600 });
+    }
+    if (url.pathname === "/push/send") return new Response(null, { status: 200 });
+    const update = {
+      path: url.pathname,
+      method: init?.method,
+      ...JSON.parse(String(init?.body)),
+    };
+    updates.push(update);
+    if (update.path === "/push/add-organization" && update.organizationId === org) {
+      restoreStarted.resolve();
+      await finishRestore.promise;
+    }
+    return new Response(null, { status: 200 });
+  });
+  const client = h.authenticated(owner.accessToken);
+  const organizationPath = `/api/organizations/${org}`;
+  const memberPath = `${organizationPath}/users/${managerMember}`;
+  let restoring: Promise<Response> | undefined;
+  try {
+    expect(
+      (await client.request(`${memberPath}/revoke`, { method: "PUT" })).status,
+    ).toBe(204);
+    restoring = client.json(`${memberPath}/restore/vnext`, {}, { method: "PUT" });
+    await Promise.race([
+      restoreStarted.promise,
+      restoring.then((response) => {
+        throw new Error(`Restore returned ${response.status} before updating the relay`);
+      }),
+    ]);
+    expect((await client.request(memberPath, { method: "DELETE" })).status).toBe(
+      204,
+    );
+    finishRestore.resolve();
+    expect((await restoring).status).toBe(204);
+    expect(
+      (await client.json(
+        organizationPath,
+        { masterPasswordHash: "sharing-password-hash" },
+        { method: "DELETE" },
+      )).status,
+    ).toBe(204);
+    const created = await expectJson<{ id: string }>(
+      await client.json("/api/organizations", {
+        name: "New organization",
+        key: "encrypted-organization-key",
+        collectionName: "encrypted-collection-name",
+      }),
+      201,
+    );
+    const relayUpdate = (action: "add" | "delete", orgId: string, id: string) => ({
+      path: `/push/${action}-organization`,
+      method: "PUT",
+      organizationId: orgId,
+      devices: [{ id }],
+    });
+    expect(updates).toEqual([
+      relayUpdate("delete", org, registrations[1]),
+      relayUpdate("add", org, registrations[1]),
+      relayUpdate("delete", org, registrations[1]),
+      relayUpdate("delete", org, registrations[1]),
+      relayUpdate("delete", org, registrations[0]),
+      relayUpdate("add", created.id, registrations[0]),
+    ]);
+  } finally {
+    finishRestore.resolve();
+    await restoring;
     Object.assign(bindings, { PUSH_INSTALLATION_ID, PUSH_INSTALLATION_KEY });
     vi.unstubAllGlobals();
   }

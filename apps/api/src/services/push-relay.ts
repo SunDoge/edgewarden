@@ -8,6 +8,7 @@ import {
   SIGNALR_SYNC_VAULT,
   vaultResourceNotification,
 } from "./signalr";
+import { textColumnInJson } from "./db/json-array";
 import { loadSystemSetting, saveSystemSetting } from "./system-settings";
 
 type PushRegion = "US" | "EU";
@@ -313,10 +314,10 @@ async function connectPushRelay(
     body:
       | Record<string, unknown>
       | ((config: PushRelayConfig) => Record<string, unknown>),
-    allowMissingRoute = false,
+    { method = "POST", allowMissingRoute = false } = {},
   ) => {
     const response = await fetcher(`${config.relayUrl}${path}`, {
-      method: "POST",
+      method,
       headers: {
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
@@ -360,10 +361,92 @@ export async function unregisterPushDevice(
   if (!send) return false;
   // The current server reads the registration ID from the JSON body. Some
   // relays still expose the older path used by Vaultwarden.
-  if (!(await send("/push/delete", { id: pushUuid }, true))) {
+  if (
+    !(await send("/push/delete", { id: pushUuid }, { allowMissingRoute: true }))
+  ) {
     await send(`/push/delete/${encodeURIComponent(pushUuid)}`, {});
   }
   return true;
+}
+
+export async function syncPushOrganizationRegistrations(
+  env: WorkerBindings,
+  organizationId: string,
+  userIds?: readonly string[],
+): Promise<void> {
+  if (userIds?.length === 0) return;
+  const { db } = await createDatabase(env.DB);
+  try {
+    const query = db
+      .selectFrom("devices as device")
+      .innerJoin("users as account", "account.id", "device.user_id")
+      .innerJoin("organizations as org", (join) =>
+        join.on("org.id", "=", organizationId),
+      )
+      .leftJoin("org_members as member", (join) =>
+        join
+          .onRef("member.org_id", "=", "org.id")
+          .onRef("member.user_id", "=", "device.user_id"),
+      )
+      .select("device.push_uuid as id")
+      .select((eb) =>
+        eb
+          .and([
+            eb("member.status", "=", "confirmed"),
+            eb("org.deletion_requested_at", "is", null),
+            eb("account.status", "=", "active"),
+            eb("account.deletion_requested_at", "is", null),
+          ])
+          .as("subscribed"),
+      )
+      .where("device.push_uuid", "is not", null)
+      .where("device.push_token", "is not", null)
+      .$call((query) =>
+        userIds
+          ? query.where(textColumnInJson("device.user_id", userIds))
+          : query.where("member.id", "is not", null),
+      )
+      .orderBy("device.push_uuid");
+    const readAssignments = async () =>
+      (await query.execute()).flatMap(({ id, subscribed }) =>
+        id ? [{ id, subscribed: Boolean(subscribed) }] : [],
+      );
+    let observed = await readAssignments();
+    let assignments = observed;
+    if (!assignments.length) return;
+    const send = await connectPushRelay(env);
+    if (!send) return;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const groups = Map.groupBy(assignments, ({ subscribed }) => subscribed);
+      const deliveries = await Promise.allSettled(
+        Array.from(groups, ([subscribed, devices]) =>
+          send(
+            subscribed ? "/push/add-organization" : "/push/delete-organization",
+            { organizationId, devices: devices.map(({ id }) => ({ id })) },
+            { method: "PUT" },
+          ),
+        ),
+      );
+      const failure = deliveries.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
+      const current = await readAssignments();
+      const previous = new Map(
+        observed.map(({ id, subscribed }) => [id, subscribed]),
+      );
+      // A delayed Relay response may otherwise overwrite a later membership change.
+      assignments = current.filter(
+        ({ id, subscribed }) => previous.get(id) !== subscribed,
+      );
+      if (!assignments.length) return;
+      observed = current;
+    }
+    throw new Error(
+      "Organization push registrations kept changing during delivery",
+    );
+  } finally {
+    await db.destroy();
+  }
 }
 
 export function publishPushLogout(
@@ -627,7 +710,9 @@ export async function pushDeviceRegistrationFromDatabase(
         current.pushToken === pushToken &&
         current.type === type &&
         current.organizationIds.length === organizationIds.length &&
-        current.organizationIds.every((id, index) => id === organizationIds[index])
+        current.organizationIds.every(
+          (id, index) => id === organizationIds[index],
+        )
       ) {
         return true;
       }

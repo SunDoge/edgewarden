@@ -580,7 +580,7 @@ async function confirmInvitation(
   ]);
   if (confirmed.numAffectedRows !== 1n)
     return errorResponse("The invitation changed. Try again.", 409);
-  notifyOrganizationMemberChange(c, target.user_id);
+  notifyOrganizationMemberChange(c, [target.user_id]);
   if (!isDemoRuntime(c.env)) {
     scheduleTransactionalEmail(c.executionCtx, c.env, () =>
       organizationMembershipEmail(target.email, "confirmed"),
