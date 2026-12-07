@@ -386,14 +386,17 @@ Basic organization support includes:
   Owners and administrators can list all collection names in organization
   management. Their personal vault still shows only the collections granted to
   them. Sync and collection lists report the same effective vault permissions.
+  Collection management reads names and grants together with current device
+  authorization. Writes recheck the requesting device before committing.
 - Granting a member access to selected collections, including read-only and
   hide-passwords permissions. Official clients can view and edit these
   assignments from the collection editor. Hide-passwords is a client display
   permission. Members with access to the collection still receive the encrypted
   item and the organization key, so a compatible official client can autofill
   the credential. Saving a name without assignments
-  preserves existing access. Bulk assignment adds or updates only the
-  members in the request. Bulk deletion is atomic and requires every
+  preserves existing access. Saving with explicit assignments detects
+  concurrent edits made from the member editor. Bulk assignment adds or updates
+  only the members in the request. Bulk deletion is atomic and requires every
   active or recoverable item to retain at least one collection.
 - Sharing organization ciphers through one or more collections.
 - Official-client sync of organizations, collections, permissions, and shared

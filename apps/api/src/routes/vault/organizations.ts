@@ -236,19 +236,16 @@ export const organizationCollectionRoutes = new Hono<HonoEnv>()
   .get(
     "/api/organizations/:orgId/collections/:collectionId",
     requireOrgMember,
-    requireCollection,
     ...getCollection,
   )
   .get(
     "/api/organizations/:orgId/collections/:collectionId/details",
     requireOrgMember,
-    requireCollection,
     ...getCollectionDetails,
   )
   .get(
     "/api/organizations/:orgId/collections/:collectionId/users",
     requireOrgMember,
-    requireCollection,
     ...listCollectionUsers,
   )
   .post(

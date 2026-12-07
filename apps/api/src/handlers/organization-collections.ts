@@ -14,6 +14,7 @@ import {
   UpdateCollectionSchema,
 } from "../schemas/organizations";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
+import { sessionIdentityQuery } from "../services/auth";
 import { confirmedOrganizationMemberships } from "../services/ciphers/access";
 import { conditionalCollectionRevisionQuery } from "../services/db/batch";
 import type { EdgewardenBatchQuery } from "../services/db/d1-dialect";
@@ -25,7 +26,10 @@ import {
 import type { Collections, DB, OrgMembers } from "../types/db";
 import { errorResponse } from "../utils/response";
 import { now } from "../utils/time";
-import { canManageRole } from "./organization-members";
+import {
+  canManageRole,
+  confirmedOrganizationActor,
+} from "./organization-members";
 
 interface CollectionGrant {
   id: string;
@@ -91,20 +95,12 @@ function collectionAccessDetails(
   };
 }
 
-function currentCollectionManager(
-  db: Kysely<DB>,
-  actor: Selectable<OrgMembers>,
-) {
-  return db
-    .selectFrom("org_members as member")
-    .innerJoin("organizations as org", "org.id", "member.org_id")
-    .select("member.id")
-    .where("member.id", "=", actor.id)
-    .where("member.org_id", "=", actor.org_id)
-    .where("member.role", "=", actor.role)
-    .where("member.access_all", "=", actor.access_all)
-    .where("member.status", "=", "confirmed")
-    .where("org.deletion_requested_at", "is", null);
+function currentCollectionManager(c: Context<HonoEnv>) {
+  return confirmedOrganizationActor(c).where(
+    "current_actor.access_all",
+    "=",
+    c.get("orgMember").access_all,
+  );
 }
 
 async function collectionGrantTargetGuard(
@@ -185,7 +181,6 @@ async function planCollectionGrants(
       );
     },
   );
-  if (!changed.length) return unchanged;
   const targets = await collectionGrantTargetGuard(db, actor, changed);
   if ("error" in targets) return targets;
 
@@ -206,6 +201,8 @@ async function planCollectionGrants(
     )
     AND ${targets.guard}
   `;
+  if (!changed.length) return { guard, queries: [] };
+
   const committed = db
     .selectFrom("collections")
     .select("id")
@@ -231,7 +228,10 @@ async function planCollectionGrants(
 }
 
 function collectionRows(c: Context<HonoEnv>) {
-  return confirmedOrganizationMemberships(c.get("db"), c.get("user"))
+  const db = c.get("db");
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+  return confirmedOrganizationMemberships(db, c.get("user"))
+    .where(({ exists }) => exists(session))
     .innerJoin(
       "collections as collection",
       "collection.org_id",
@@ -258,8 +258,8 @@ function collectionRows(c: Context<HonoEnv>) {
     ]);
 }
 
-export const listCollections = factory.createHandlers(async (c) => {
-  const rows = await collectionRows(c)
+function organizationCollectionRows(c: Context<HonoEnv>) {
+  return collectionRows(c)
     .where("member.org_id", "=", c.get("orgMember").org_id)
     .where((eb) =>
       eb.or([
@@ -267,8 +267,11 @@ export const listCollections = factory.createHandlers(async (c) => {
         eb("access.org_member_id", "is not", null),
         eb("member.role", "in", ["owner", "admin"]),
       ]),
-    )
-    .execute();
+    );
+}
+
+export const listCollections = factory.createHandlers(async (c) => {
+  const rows = await organizationCollectionRows(c).execute();
   return c.json({
     data: rows.map((row) =>
       row.access_all || row.org_member_id
@@ -297,44 +300,59 @@ export const listUserCollections = factory.createHandlers(async (c) => {
 });
 
 export const getCollection = factory.createHandlers(async (c) => {
-  const collection = c.get("collection");
-  const member = c.get("orgMember");
-  if (
-    !member.access_all &&
-    !canManageCollections(member) &&
-    !(await collectionGrants(c.get("db"), collection.org_id)
-      .where("grant.collection_id", "=", collection.id)
-      .where("member.id", "=", member.id)
-      .executeTakeFirst())
-  )
-    return errorResponse("Collection not found", 404);
-  return c.json(collectionToResponse(collection));
+  const row = await organizationCollectionRows(c)
+    .where("collection.id", "=", c.req.param("collectionId") ?? "")
+    .executeTakeFirst();
+  return row
+    ? c.json(collectionToResponse(row))
+    : errorResponse("Collection not found", 404);
 });
 
+async function collectionManagementSnapshot(
+  c: Context<HonoEnv>,
+  collectionId?: string,
+) {
+  const db = c.get("db");
+  const orgId = c.get("orgMember").org_id;
+  const authorized = currentCollectionManager(c);
+  const selected = db
+    .selectFrom("collections")
+    .where("org_id", "=", orgId)
+    .$if(collectionId !== undefined, (query) =>
+      query.where("id", "=", collectionId ?? ""),
+    )
+    .where(({ exists }) => exists(authorized));
+  const [collections, grants] = await c
+    .get("dbDialect")
+    .batch([
+      selected.selectAll(),
+      collectionGrants(db, orgId).where(
+        "grant.collection_id",
+        "in",
+        selected.select("id"),
+      ),
+    ]);
+  return { collections: collections.rows, grants: grants.rows };
+}
+
 export const getCollectionDetails = factory.createHandlers(async (c) => {
-  const collection = c.get("collection");
   const actor = c.get("orgMember");
   if (!canManageCollections(actor))
     return errorResponse("Collection not found", 404);
-  const grants = await collectionGrants(c.get("db"), collection.org_id)
-    .where("grant.collection_id", "=", collection.id)
-    .execute();
-  return c.json(collectionAccessDetails(collection, actor, grants));
+  const {
+    collections: [collection],
+    grants,
+  } = await collectionManagementSnapshot(c, c.req.param("collectionId") ?? "");
+  return collection
+    ? c.json(collectionAccessDetails(collection, actor, grants))
+    : errorResponse("Collection not found", 404);
 });
 
 export const listCollectionDetails = factory.createHandlers(async (c) => {
   const actor = c.get("orgMember");
   if (!canManageCollections(actor))
     return c.json({ data: [], object: "list", continuationToken: null });
-  const db = c.get("db");
-  const [collections, grants] = await Promise.all([
-    db
-      .selectFrom("collections")
-      .selectAll()
-      .where("org_id", "=", actor.org_id)
-      .execute(),
-    collectionGrants(db, actor.org_id).execute(),
-  ]);
+  const { collections, grants } = await collectionManagementSnapshot(c);
   const byCollection = Map.groupBy(
     grants,
     ({ collection_id }) => collection_id,
@@ -353,13 +371,15 @@ export const listCollectionDetails = factory.createHandlers(async (c) => {
 });
 
 export const listCollectionUsers = factory.createHandlers(async (c) => {
-  const collection = c.get("collection");
   if (!canManageCollections(c.get("orgMember")))
     return errorResponse("Collection not found", 404);
-  const grants = await collectionGrants(c.get("db"), collection.org_id)
-    .where("grant.collection_id", "=", collection.id)
-    .execute();
-  return c.json(grants.map(toCollectionGrant));
+  const { collections, grants } = await collectionManagementSnapshot(
+    c,
+    c.req.param("collectionId") ?? "",
+  );
+  return collections.length
+    ? c.json(grants.map(toCollectionGrant))
+    : errorResponse("Collection not found", 404);
 });
 
 export const createCollection = factory.createHandlers(
@@ -411,7 +431,7 @@ export const createCollection = factory.createHandlers(
               sql<number>`${collection.created_at}`.as("created_at"),
               sql<number>`${collection.updated_at}`.as("updated_at"),
             ])
-            .where(({ exists }) => exists(currentCollectionManager(db, actor)))
+            .where(({ exists }) => exists(currentCollectionManager(c)))
             .where(access.guard),
         ),
       ...access.queries,
@@ -464,7 +484,7 @@ export const updateCollection = factory.createHandlers(
         })
         .where("id", "=", collection.id)
         .where(sql<boolean>`mutation_token IS ${collection.mutation_token}`)
-        .where(({ exists }) => exists(currentCollectionManager(db, actor)))
+        .where(({ exists }) => exists(currentCollectionManager(c)))
         .where(access.guard),
       ...access.queries,
       conditionalCollectionRevisionQuery(db, collection.id, mutationToken, ts),
@@ -493,11 +513,12 @@ function selectCollections(db: Kysely<DB>, orgId: string, ids: string[]) {
 }
 
 function claimCollectionSet(
-  db: Kysely<DB>,
-  actor: Selectable<OrgMembers>,
+  c: Context<HonoEnv>,
   collections: CollectionSelection[],
   mutationToken: string,
 ) {
+  const db = c.get("db");
+  const actor = c.get("orgMember");
   return db
     .updateTable("collections")
     .set({ mutation_token: mutationToken })
@@ -508,7 +529,7 @@ function claimCollectionSet(
         collections.map(({ id }) => id),
       ),
     )
-    .where(({ exists }) => exists(currentCollectionManager(db, actor)))
+    .where(({ exists }) => exists(currentCollectionManager(c)))
     .where(sql<boolean>`(
       SELECT COUNT(*)
       FROM collections current
@@ -545,7 +566,7 @@ export const bulkCollectionAccess = factory.createHandlers(
     const mutationToken = crypto.randomUUID();
     const ts = now();
     const [claimed] = await c.get("dbDialect").batch([
-      claimCollectionSet(db, actor, collections, mutationToken)
+      claimCollectionSet(c, collections, mutationToken)
         .set({ updated_at: sql<number>`MAX(updated_at + 1, ${ts})` })
         .where(targetGuard.guard),
       // Bulk assignment is additive. Only the members in the request receive
@@ -586,8 +607,7 @@ async function deleteCollectionSet(
   const mutationToken = crypto.randomUUID();
   const [claimed, , , deleted] = await c.get("dbDialect").batch([
     claimCollectionSet(
-      db,
-      actor,
+      c,
       collections,
       mutationToken,
     ).where(sql<boolean>`NOT EXISTS (

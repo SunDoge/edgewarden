@@ -1247,6 +1247,139 @@ test("the official member list includes collection grants only when requested", 
   expect(detail.collections).toMatchObject([{ id: allowed }]);
 });
 
+test.each(["create", "update", "grant", "delete", "bulk delete"] as const)(
+  "collection %s rechecks the requesting device before committing",
+  async (operation) => {
+    const path = `/api/organizations/${org}/collections`;
+    const client = h.authenticated(owner.accessToken);
+    const grant = { id: managerMember, readOnly: false, hidePasswords: false };
+    const writes = {
+      create: () =>
+        client.json(path, { name: "new-collection", users: [grant] }),
+      update: () =>
+        client.json(
+          `${path}/${allowed}`,
+          { name: "new-name", users: [grant] },
+          { method: "PUT" },
+        ),
+      grant: () =>
+        client.json(`${path}/bulk-access`, {
+          collectionIds: [allowed, hidden],
+          users: [grant],
+        }),
+      delete: () => client.request(`${path}/${hidden}`, { method: "DELETE" }),
+      "bulk delete": () =>
+        client.json(path, { ids: [hidden] }, { method: "DELETE" }),
+    };
+    const snapshot = () =>
+      h.database
+        .batch([
+          h.database
+            .prepare("SELECT * FROM collections WHERE org_id=? ORDER BY id")
+            .bind(org),
+          h.database
+            .prepare(
+              "SELECT * FROM collection_members WHERE org_id=? ORDER BY collection_id, org_member_id",
+            )
+            .bind(org),
+          h.database
+            .prepare(
+              "SELECT * FROM user_revisions WHERE user_id IN (?,?) ORDER BY user_id",
+            )
+            .bind(owner.userId, manager.userId),
+        ])
+        .then((results) => results.map(({ results }) => results));
+    const before = await snapshot();
+    const executeBatch = D1Dialect.prototype.batch;
+    const revoke = vi
+      .spyOn(D1Dialect.prototype, "batch")
+      .mockImplementationOnce(async function (this: D1Dialect, queries) {
+        await run("DELETE FROM devices WHERE user_id=?", owner.userId);
+        return executeBatch.call(this, queries);
+      });
+    const response = await writes[operation]();
+    expect(revoke).toHaveBeenCalled();
+    expect(response.status, await response.text()).toBe(409);
+    expect(await snapshot()).toEqual(before);
+  },
+);
+
+test("an explicit collection save detects a grant changed by the member editor", async () => {
+  const client = h.authenticated(owner.accessToken);
+  const executeBatch = D1Dialect.prototype.batch;
+  const updateGrant = vi
+    .spyOn(D1Dialect.prototype, "batch")
+    .mockImplementationOnce(async function (this: D1Dialect, queries) {
+      await run(
+        "UPDATE collection_members SET read_only=0 WHERE collection_id=? AND org_member_id=?",
+        allowed,
+        managerMember,
+      );
+      return executeBatch.call(this, queries);
+    });
+  const path = `/api/organizations/${org}/collections/${allowed}`;
+  const update = await client.json(
+    path,
+    {
+      name: "collection-with-stale-grants",
+      users: [
+        {
+          id: managerMember,
+          readOnly: true,
+          hidePasswords: true,
+          manage: false,
+        },
+      ],
+    },
+    { method: "PUT" },
+  );
+  expect(updateGrant).toHaveBeenCalled();
+  expect(update.status, await update.text()).toBe(409);
+  expect(
+    await expectJson<{ name: string }>(await client.request(path)),
+  ).toMatchObject({
+    name: "encrypted-name",
+  });
+  expect(await expectJson(await client.request(`${path}/users`))).toMatchObject(
+    [{ id: managerMember, readOnly: false }],
+  );
+});
+
+test("collection details read names and grants with current device authorization", async () => {
+  const client = h.authenticated(owner.accessToken);
+  const executeBatch = D1Dialect.prototype.batch;
+  const duringRead = vi
+    .spyOn(D1Dialect.prototype, "batch")
+    .mockImplementationOnce(async function (this: D1Dialect, queries) {
+      await h.database.batch([
+        h.database
+          .prepare("UPDATE collections SET name=? WHERE id=?")
+          .bind("renamed-collection", allowed),
+        h.database
+          .prepare(
+            "UPDATE collection_members SET read_only=0 WHERE collection_id=?",
+          )
+          .bind(allowed),
+      ]);
+      return executeBatch.call(this, queries);
+    });
+  const path = `/api/organizations/${org}/collections/${allowed}`;
+  const details = await expectJson(await client.request(`${path}/details`));
+  expect(duringRead).toHaveBeenCalled();
+  expect(details).toMatchObject({
+    name: "renamed-collection",
+    users: [{ id: managerMember, readOnly: false }],
+  });
+
+  duringRead.mockImplementationOnce(async function (this: D1Dialect, queries) {
+    await run("DELETE FROM devices WHERE user_id=?", owner.userId);
+    return executeBatch.call(this, queries);
+  });
+  const denied = await client.request(`${path}/users`);
+  expect(denied.status).toBe(404);
+  expect(await denied.text()).not.toContain(managerMember);
+});
+
 test("reads member and collection grants from the same D1 snapshot", async () => {
   const client = h.authenticated(owner.accessToken);
   const executeBatch = D1Dialect.prototype.batch;
