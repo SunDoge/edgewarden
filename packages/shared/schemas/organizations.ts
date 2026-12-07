@@ -13,10 +13,6 @@ export const CreateOrganizationSchema = v.object({
 export const UpdateOrganizationSchema = v.object({
   name: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
 });
-export const DeleteOrganizationSchema = v.object({
-  masterPasswordHash: v.pipe(v.string(), v.minLength(1)),
-});
-
 export const InviteOrganizationMemberSchema = v.object({
   email: v.pipe(v.string(), v.email()),
   role: v.optional(v.picklist(["admin", "manager", "member"]), "member"),

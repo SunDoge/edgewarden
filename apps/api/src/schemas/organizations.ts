@@ -1,7 +1,6 @@
 export {
   CreateOrganizationSchema,
   UpdateOrganizationSchema,
-  DeleteOrganizationSchema,
   InviteOrganizationMemberSchema,
   UpdateOrganizationMemberSchema,
   OrganizationInviteeQuerySchema,

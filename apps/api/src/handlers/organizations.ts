@@ -2,13 +2,15 @@ import { vValidator } from "@hono/valibot-validator";
 import { type Kysely, sql } from "kysely";
 import * as v from "valibot";
 import { factory } from "../http/factory";
+import { redactedValidationHook } from "../middleware/validation";
+import { AccountActionVerificationSchema } from "../schemas/accounts";
 import {
   CreateOrganizationSchema,
-  DeleteOrganizationSchema,
   UpdateOrganizationSchema,
 } from "../schemas/organizations";
+import { verifyAccountActionSecret } from "../services/account-action-verification";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
-import { verifyPassword } from "../services/auth";
+import { sessionIdentityQuery } from "../services/auth";
 import {
   conditionalOrganizationRevisionQuery,
   executeBatch,
@@ -292,28 +294,24 @@ export const updateOrganization = factory.createHandlers(
 );
 
 export const deleteOrganization = factory.createHandlers(
-  vValidator("json", DeleteOrganizationSchema),
+  vValidator("json", AccountActionVerificationSchema, redactedValidationHook),
   async (c) => {
     const user = c.get("user");
-    if (
-      !(await verifyPassword(
-        c.req.valid("json").masterPasswordHash,
-        user.master_password_hash,
-        user.email,
-      ))
-    ) {
-      return errorResponse("Master password verification failed", 400);
+    if (!(await verifyAccountActionSecret(c, c.req.valid("json")))) {
+      return errorResponse("User verification failed.", 400);
     }
-    const orgId = c.get("orgMember").org_id;
+    const member = c.get("orgMember");
+    const orgId = member.org_id;
     const db = c.get("db");
     const timestamp = now();
     const deletionToken = crypto.randomUUID();
-    const member = c.get("orgMember");
-    const existing = await db
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+    const activeOrganization = db
       .selectFrom("organizations")
-      .select("deletion_token")
       .where("id", "=", orgId)
-      .where("deletion_requested_at", "is", null)
+      .where("deletion_requested_at", "is", null);
+    const existing = await activeOrganization
+      .select("deletion_token")
       .executeTakeFirst();
     if (!existing) return new Response(null, { status: 204 });
     const ownsDeletion = db
@@ -321,7 +319,7 @@ export const deleteOrganization = factory.createHandlers(
       .select("id")
       .where("id", "=", orgId)
       .where("deletion_token", "=", deletionToken);
-    await c.get("dbDialect").batch([
+    const [deleted] = await c.get("dbDialect").batch([
       db
         .updateTable("organizations")
         .set({
@@ -332,6 +330,7 @@ export const deleteOrganization = factory.createHandlers(
         .where("id", "=", orgId)
         .where("deletion_requested_at", "is", null)
         .where(sql<boolean>`deletion_token IS ${existing.deletion_token}`)
+        .where(({ exists }) => exists(session))
         .where((eb) =>
           eb.exists(
             db
@@ -339,6 +338,7 @@ export const deleteOrganization = factory.createHandlers(
               .select("current_owner.id")
               .where("current_owner.id", "=", member.id)
               .where("current_owner.org_id", "=", orgId)
+              .where("current_owner.user_id", "=", user.id)
               .where("current_owner.role", "=", "owner")
               .where("current_owner.status", "=", "confirmed")
               .where(
@@ -383,6 +383,12 @@ export const deleteOrganization = factory.createHandlers(
         timestamp,
       ),
     ]);
+    if (deleted.numAffectedRows !== 1n) {
+      if (!(await session.executeTakeFirst()))
+        return errorResponse("Unauthorized", 401);
+      if (await activeOrganization.select("id").executeTakeFirst())
+        return errorResponse("Organization changed during deletion", 409);
+    }
     return new Response(null, { status: 204 });
   },
 );

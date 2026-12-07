@@ -893,6 +893,97 @@ test("collection lists and attachment access follow organization deletion", asyn
   expect(h.r2Values.has(objectKey)).toBe(true);
 });
 
+test("an owner can delete an organization using the official email verification request", async () => {
+  const client = h.authenticated(owner.accessToken);
+  const memberClient = h.authenticated(manager.accessToken);
+  const bindings = h.bindings as CloudflareBindings & {
+    EMAIL_FROM?: string;
+    EMAIL_PROVIDER?: string;
+  };
+  const { EMAIL, EMAIL_FROM, EMAIL_PROVIDER } = bindings;
+  let code: string | undefined;
+  Object.assign(bindings, {
+    EMAIL_FROM: "vault@example.com",
+    EMAIL_PROVIDER: "cloudflare",
+    EMAIL: {
+      async send(message: EmailMessageBuilder) {
+        if (message.to === email(owner))
+          code = message.text?.match(/\b\d{6}\b/)?.[0];
+        return { messageId: "organization-delete-otp" };
+      },
+    },
+  });
+  try {
+    expect(
+      (await client.request("/api/accounts/request-otp", { method: "POST" }))
+        .status,
+    ).toBe(200);
+    expect(code).toMatch(/^\d{6}$/);
+    const path = `/api/organizations/${org}`;
+    expect(
+      (await memberClient.json(path, { OTP: code }, { method: "DELETE" })).status,
+    ).toBe(403);
+    expect(
+      (await client.json(path, { OTP: code }, { method: "DELETE" })).status,
+    ).toBe(204);
+    expect((await memberClient.request(`/api/ciphers/${shared}`)).status).toBe(
+      404,
+    );
+    expect(
+      (await client.json("/api/accounts/verify-otp", { OTP: code })).status,
+    ).toBe(400);
+  } finally {
+    Object.assign(bindings, { EMAIL, EMAIL_FROM, EMAIL_PROVIDER });
+  }
+});
+
+test.each(["device session", "ownership"] as const)(
+  "organization deletion stops when %s changes before commit",
+  async (change) => {
+    const ownerClient = h.authenticated(owner.accessToken);
+    const memberClient = h.authenticated(manager.accessToken);
+    const executeBatch = D1Dialect.prototype.batch;
+    let changed = false;
+    vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+      this: D1Dialect,
+      queries,
+    ) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (!changed && statement && /^update "organizations"/i.test(statement.sql)) {
+        changed = true;
+        if (change === "device session") {
+          await run(
+            "UPDATE devices SET session_stamp = ? WHERE user_id = ? AND device_identifier = ?",
+            crypto.randomUUID(),
+            owner.userId,
+            `backup-${owner.userId}`,
+          );
+        } else {
+          await run(
+            "UPDATE org_members SET role = CASE WHEN user_id = ? THEN 'member' ELSE 'owner' END WHERE org_id = ? AND user_id IN (?,?)",
+            owner.userId,
+            org,
+            owner.userId,
+            manager.userId,
+          );
+        }
+      }
+      return executeBatch.call(this, queries);
+    });
+    const deleted = await ownerClient.json(
+      `/api/organizations/${org}`,
+      { masterPasswordHash: "sharing-password-hash" },
+      { method: "DELETE" },
+    );
+    expect(changed).toBe(true);
+    expect(deleted.status).toBe(change === "device session" ? 401 : 409);
+    expect((await memberClient.request(`/api/ciphers/${shared}`)).status).toBe(
+      200,
+    );
+  },
+);
+
 test("a member can leave and immediately lose shared vault access", async () => {
   const client = h.authenticated(manager.accessToken);
   const nonMember = h.authenticated(target.accessToken);
