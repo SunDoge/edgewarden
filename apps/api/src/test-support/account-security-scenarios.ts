@@ -2433,10 +2433,11 @@ export function registerAccountSecurityScenarios(
     assert.equal((await retrieveKeys(context.memberAccessToken)).status, 404);
   });
 
-  test("lists only the newest eligible login request for each owned device", async () => {
+  test("keeps device lists and approvals on the latest eligible login request", async () => {
     const db = context.database;
     const headers = { authorization: `Bearer ${context.memberAccessToken}` };
     const identifier = crypto.randomUUID();
+    const unregisteredIdentifier = crypto.randomUUID();
     const timestamp = now();
     const userId = async (email: string) => {
       const user = await db
@@ -2451,7 +2452,12 @@ export function registerAccountSecurityScenarios(
       userId(EMAIL),
     ]);
     const deviceId = crypto.randomUUID();
-    const addRequest = async (owner: string, type: number, createdAt: number) => {
+    const addRequest = async (
+      owner: string,
+      type: number,
+      createdAt: number,
+      requestIdentifier = identifier,
+    ) => {
       const id = crypto.randomUUID();
       await db
         .prepare(
@@ -2459,7 +2465,7 @@ export function registerAccountSecurityScenarios(
            (id,user_id,type,request_device_identifier,request_device_type,access_code_hash,public_key,creation_date)
            VALUES (?,?,?,?,14,'test-hash','test-public-key',?)`,
         )
-        .bind(id, owner, type, identifier, createdAt)
+        .bind(id, owner, type, requestIdentifier, createdAt)
         .run();
       return id;
     };
@@ -2474,6 +2480,30 @@ export function registerAccountSecurityScenarios(
       assert.ok(device);
       return device.devicePendingAuthRequest;
     };
+    const readPending = async () => {
+      const list = await expectJson<{
+        data: {
+          id: string;
+          requestDeviceIdentifier: string;
+          requestDeviceId: string | null;
+        }[];
+      }>(await request("/api/auth-requests/pending", { headers }));
+      return list.data
+        .filter(({ requestDeviceIdentifier }) =>
+          [identifier, unregisteredIdentifier].includes(requestDeviceIdentifier),
+        )
+        .map(({ id, requestDeviceId }) => ({ id, requestDeviceId }));
+    };
+    const decide = (id: string, approved: boolean) =>
+      request(`/api/auth-requests/${id}`, {
+        method: "PUT",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({
+          deviceIdentifier: identifier,
+          requestApproved: approved,
+          key: approved ? "test-encrypted-key" : null,
+        }),
+      });
 
     await db
       .prepare(
@@ -2485,24 +2515,45 @@ export function registerAccountSecurityScenarios(
       await addRequest(memberId, 0, timestamp - AUTH_REQUEST_TTL_SECONDS - 1);
       await addRequest(ownerId, 0, timestamp);
       assert.equal(await readDevice(), null);
+      assert.deepEqual(await readPending(), []);
       await addRequest(memberId, 0, timestamp - 1);
-      await addRequest(memberId, 1, timestamp - 1);
+      const superseded = await addRequest(memberId, 1, timestamp - 1);
       const latest = await addRequest(memberId, 0, timestamp - 1);
       await addRequest(memberId, 2, timestamp);
+      const unregistered = await addRequest(
+        memberId,
+        0,
+        timestamp,
+        unregisteredIdentifier,
+      );
       assert.deepEqual(await readDevice(), {
         id: latest,
         creationDate: toIso(timestamp - 1),
       });
-      await db
-        .prepare("UPDATE auth_requests SET approved=0,response_date=? WHERE id=?")
-        .bind(timestamp, latest)
-        .run();
+      assert.deepEqual(await readPending(), [
+        { id: unregistered, requestDeviceId: null },
+        { id: latest, requestDeviceId: deviceId },
+      ]);
+      assert.equal((await decide(latest, false)).status, 200);
       assert.equal(await readDevice(), null);
+      assert.deepEqual(await readPending(), [
+        { id: unregistered, requestDeviceId: null },
+      ]);
+      assert.equal((await decide(superseded, true)).status, 409);
+
+      const next = await addRequest(memberId, 0, timestamp - 1);
+      assert.equal((await decide(next, true)).status, 200);
+      assert.equal(await readDevice(), null);
+      assert.deepEqual(await readPending(), [
+        { id: unregistered, requestDeviceId: null },
+      ]);
     } finally {
       await db.batch([
         db
-          .prepare("DELETE FROM auth_requests WHERE request_device_identifier=?")
-          .bind(identifier),
+          .prepare(
+            "DELETE FROM auth_requests WHERE request_device_identifier IN (?,?)",
+          )
+          .bind(identifier, unregisteredIdentifier),
         db.prepare("DELETE FROM devices WHERE id=?").bind(deviceId),
       ]);
     }

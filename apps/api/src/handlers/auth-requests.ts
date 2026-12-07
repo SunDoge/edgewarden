@@ -165,17 +165,11 @@ export const listAuthRequests = factory.createHandlers(async (c) => {
 export const listPendingAuthRequests = factory.createHandlers(async (c) => {
   const db = c.get("db");
   const userId = c.get("user").id;
-  const [requests, devices] = await Promise.all([
-    authRequestsDb.getPendingAuthRequestsByUserId(db, userId),
-    devicesDb.getDevicesByUserId(db, userId),
-  ]);
-  const deviceIds = new Map(
-    devices.map((device) => [device.device_identifier, device.id]),
-  );
+  const requests = await authRequestsDb.getPendingAuthRequestsByUserId(db, userId);
   return c.json({
     data: requests.map((request) => ({
       ...authRequestToResponse(request, new URL(c.req.url).host),
-      requestDeviceId: deviceIds.get(request.request_device_identifier) ?? null,
+      requestDeviceId: request.request_device_id,
     })),
     object: "list",
     continuationToken: null,

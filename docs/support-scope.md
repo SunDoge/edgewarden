@@ -202,6 +202,9 @@ Core scope includes:
   It fetches the result separately using the request's access code.
   The official device list includes the latest pending login approval for each
   registered device and clears it when the request is decided or expires.
+  The pending approval list also includes unregistered devices. Once a more
+  recent request has been created, an older request from that device cannot
+  reappear in the list or be approved.
   Account-login passkey management accepts a master password hash or a
   one-time email code. Management challenges expire on account-session
   revocation or account-key rotation.

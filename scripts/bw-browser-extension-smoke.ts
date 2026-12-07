@@ -469,6 +469,19 @@ export async function verifyBrowserExtension(
           id: requestId,
           creationDate,
         });
+        const pendingRequestIds = async () => {
+          const response = await fetch(
+            new URL("/api/auth-requests/pending", server),
+            {
+              headers: { authorization: `Bearer ${token}` },
+              signal: AbortSignal.timeout(5_000),
+            },
+          );
+          assert.equal(response.status, 200);
+          const { data } = (await response.json()) as { data: { id: string }[] };
+          return data.map(({ id }) => id);
+        };
+        assert.deepEqual(await pendingRequestIds(), [requestId]);
         const approved = await fetch(
           new URL(`/api/auth-requests/${requestId}`, server),
           {
@@ -493,6 +506,7 @@ export async function verifyBrowserExtension(
           "The other device could not approve the request",
         );
         assert.equal(await readPendingApproval(), null);
+        assert.deepEqual(await pendingRequestIds(), []);
       } else {
         await submitPassword(page, password);
       }

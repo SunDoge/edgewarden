@@ -1,4 +1,4 @@
-import { type Kysely, type Selectable, sql } from "kysely";
+import { type Expression, type Kysely, type Selectable, sql } from "kysely";
 import type { AuthRequests, DB } from "../../types/db";
 import { now } from "../../utils/time";
 
@@ -7,6 +7,26 @@ export const AUTH_REQUEST_TTL_SECONDS = 15 * 60;
 
 export function isAuthRequestExpired(req: Selectable<AuthRequests>): boolean {
   return req.creation_date + AUTH_REQUEST_TTL_SECONDS < now();
+}
+
+export function latestUserAuthRequestId(
+  db: Kysely<DB>,
+  userId: Expression<string>,
+  deviceIdentifier: Expression<string>,
+  cutoff: number,
+) {
+  // Choose the latest user-driven request before filtering by approval state.
+  // rowid breaks ties between requests made in the same Unix second.
+  return db
+    .selectFrom("auth_requests as newest")
+    .select("newest.id")
+    .where("newest.user_id", "=", userId)
+    .where("newest.request_device_identifier", "=", deviceIdentifier)
+    .where("newest.type", "in", [0, 1])
+    .where("newest.creation_date", ">=", cutoff)
+    .orderBy("newest.creation_date", "desc")
+    .orderBy(sql`newest.rowid`, "desc")
+    .limit(1);
 }
 
 export async function createAuthRequest(
@@ -83,29 +103,35 @@ export async function getAuthRequestsByUserId(
 export async function getPendingAuthRequestsByUserId(
   db: Kysely<DB>,
   userId: string,
-): Promise<Selectable<AuthRequests>[]> {
+) {
   const cutoff = now() - AUTH_REQUEST_TTL_SECONDS;
   return db
     .selectFrom("auth_requests as request")
+    .leftJoin("devices as device", (join) =>
+      join
+        .onRef("device.user_id", "=", "request.user_id")
+        .onRef(
+          "device.device_identifier",
+          "=",
+          "request.request_device_identifier",
+        ),
+    )
     .selectAll("request")
+    .select("device.id as request_device_id")
     .where("request.user_id", "=", userId)
     .where("request.approved", "is", null)
     .where("request.response_date", "is", null)
     .where("request.creation_date", ">=", cutoff)
-    .where(sql<boolean>`NOT EXISTS (
-      SELECT 1 FROM auth_requests newer
-      WHERE newer.user_id = request.user_id
-        AND newer.request_device_identifier = request.request_device_identifier
-        AND newer.approved IS NULL
-        AND newer.response_date IS NULL
-        AND (
-          newer.creation_date > request.creation_date
-          OR (
-            newer.creation_date = request.creation_date
-            AND newer.rowid > request.rowid
-          )
-        )
-    )`)
+    .where(
+      "request.id",
+      "=",
+      latestUserAuthRequestId(
+        db,
+        sql.ref<string>("request.user_id"),
+        sql.ref<string>("request.request_device_identifier"),
+        cutoff,
+      ),
+    )
     .orderBy("request.creation_date", "desc")
     .orderBy(sql`request.rowid`, "desc")
     .execute();
@@ -119,7 +145,8 @@ export async function approveAuthRequest(
   key: string | null,
   masterPasswordHash: string | null,
 ): Promise<boolean> {
-  const cutoff = now() - AUTH_REQUEST_TTL_SECONDS;
+  const timestamp = now();
+  const cutoff = timestamp - AUTH_REQUEST_TTL_SECONDS;
   let query = db
     .updateTable("auth_requests")
     .set({
@@ -127,7 +154,7 @@ export async function approveAuthRequest(
       response_device_identifier: responseDeviceIdentifier,
       key,
       master_password_hash: masterPasswordHash,
-      response_date: now(),
+      response_date: timestamp,
     })
     .where("id", "=", id)
     .where("approved", "is", null)
@@ -136,25 +163,18 @@ export async function approveAuthRequest(
     .where("consumption_token", "is", null)
     .where("creation_date", ">=", cutoff);
 
-  // Bitwarden only requires the latest request for an originating device when
-  // approving it. An older prompt may still be rejected to dismiss it safely.
-  // rowid breaks ties because Edgewarden stores protocol dates in Unix seconds,
-  // so two requests created during the same second otherwise both look latest.
+  // An older prompt may still be rejected to dismiss it safely.
   if (approved) {
-    query = query.where(sql<boolean>`NOT EXISTS (
-      SELECT 1 FROM auth_requests newer
-      WHERE newer.user_id = auth_requests.user_id
-        AND newer.request_device_identifier = auth_requests.request_device_identifier
-        AND newer.approved IS NULL
-        AND newer.response_date IS NULL
-        AND (
-          newer.creation_date > auth_requests.creation_date
-          OR (
-            newer.creation_date = auth_requests.creation_date
-            AND newer.rowid > auth_requests.rowid
-          )
-        )
-    )`);
+    query = query.where(
+      "id",
+      "=",
+      latestUserAuthRequestId(
+        db,
+        sql.ref<string>("auth_requests.user_id"),
+        sql.ref<string>("auth_requests.request_device_identifier"),
+        cutoff,
+      ),
+    );
   }
 
   const result = await query.executeTakeFirst();
