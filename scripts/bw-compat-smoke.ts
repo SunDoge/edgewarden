@@ -1242,6 +1242,7 @@ async function verifyVault() {
       totp: "JBSWY3DPEHPK3PXP",
     },
   });
+  const initialArchiveDate = "2026-09-15T11:22:33.000Z";
   const noteItem = await createItem({
     type: 2,
     name: "Edgewarden CLI secure note",
@@ -1250,6 +1251,7 @@ async function verifyVault() {
     reprompt: 0,
     fields: [],
     secureNote: { type: 0 },
+    archivedDate: initialArchiveDate,
   });
   const cardItem = await createItem({
     type: 3,
@@ -1320,6 +1322,12 @@ async function verifyVault() {
   );
 
   step("验证项目编辑、归档、回收站和恢复");
+  assertEqual(
+    (await getItem(noteItem.id)).archivedDate,
+    initialArchiveDate,
+    "Archive date saved when creating a note",
+  );
+  await bw(["restore", "item", noteItem.id], { session, quiet: true });
   const edited = await json<BwItem>(
     [
       "edit",

@@ -11,3 +11,8 @@ export function accountRevisionMillis(revisionSeconds: number): number {
 /** Unix seconds → ISO 8601 string */
 export const toIso = (unix: number): string =>
   new Date(unix * 1000).toISOString();
+
+/** Preserve null and omission when applying an optional, validated client date. */
+export function optionalIsoToUnix(iso: string | null | undefined) {
+  return iso == null ? iso : Math.floor(Date.parse(iso) / 1000);
+}

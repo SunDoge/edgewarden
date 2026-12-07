@@ -17,7 +17,7 @@ import {
 import { buildCipherData } from "../../services/ciphers/presentation";
 import { textColumnInJson } from "../../services/db/json-array";
 import { errorResponse } from "../../utils/response";
-import { now } from "../../utils/time";
+import { now, optionalIsoToUnix } from "../../utils/time";
 import { loadCipherResponse } from "./response";
 import { prepareCipherAttachmentMutation } from "../../services/ciphers/attachment-mutation";
 
@@ -128,6 +128,7 @@ export const shareCiphers = factory.createHandlers(
           .where("mutation_token", "=", mutationToken)
           .where("org_id", "=", organizationId);
         const updatedAt = Math.max(timestamp, current.updated_at + 1);
+        const archivedAt = optionalIsoToUnix(cipher.archivedDate);
         return [
           ...(attachmentMutations.get(cipher.id)?.queries ?? []),
           db
@@ -140,6 +141,7 @@ export const shareCiphers = factory.createHandlers(
               name: cipher.name,
               notes: cipher.notes ?? null,
               favorite: 0,
+              archived_at: null,
               reprompt: cipher.reprompt ?? 0,
               key: cipher.key ?? null,
               data: buildCipherData(cipher),
@@ -157,7 +159,8 @@ export const shareCiphers = factory.createHandlers(
             userId: user.id,
             folderId: cipher.folderId ?? null,
             favorite: cipher.favorite ? 1 : 0,
-            archivedAt: current.archived_at,
+            archivedAt:
+              archivedAt === undefined ? current.archived_at : archivedAt,
             updatedAt,
             committedMutationToken: mutationToken,
           }),

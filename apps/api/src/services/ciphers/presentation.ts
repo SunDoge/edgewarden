@@ -240,7 +240,7 @@ export function cipherToResponse(
     revisionDate: toIso(cipher.updated_at),
     creationDate: toIso(cipher.created_at),
     deletedDate: cipher.deleted_at ? toIso(cipher.deleted_at) : null,
-    archivedDate: cipher.archived_at ? toIso(cipher.archived_at) : null,
+    archivedDate: cipher.archived_at == null ? null : toIso(cipher.archived_at),
     passwordHistory: presentPasswordHistory(
       cipher.password_history
         ? parseJsonWithSchema(

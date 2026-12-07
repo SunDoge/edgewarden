@@ -141,6 +141,9 @@ Core scope includes:
   passport items.
 - Custom fields, URI matching data, password history, per-item keys, reprompt,
   favorites, archive, trash, restore, and permanent deletion.
+  Native clients can set or clear an archive date when saving from their vault
+  or sharing an item. For shared items it applies to the requesting member's
+  view.
   Trash entries stop appearing after 30 days. Scheduled maintenance advances
   the affected accounts' revisions so official clients refresh their trash.
   Edgewarden retains the encrypted records and files for instance recovery.

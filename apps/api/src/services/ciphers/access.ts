@@ -456,7 +456,7 @@ export function organizationCipherViewStateQuery(
     userId: string;
     folderId: string | null;
     favorite: number;
-    archivedAt: number | null;
+    archivedAt: number | null | undefined;
     updatedAt: number;
     committedMutationToken: string;
   },
@@ -479,7 +479,7 @@ export function organizationCipherViewStateQuery(
           sql<string>`${args.userId}`.as("user_id"),
           sql<string | null>`${args.folderId}`.as("folder_id"),
           sql<number>`${args.favorite}`.as("favorite"),
-          sql<number | null>`${args.archivedAt}`.as("archived_at"),
+          sql<number | null>`${args.archivedAt ?? null}`.as("archived_at"),
           sql<number>`${args.updatedAt}`.as("updated_at"),
         ])
         .where("id", "=", args.cipherId)

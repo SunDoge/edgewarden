@@ -24,7 +24,7 @@ import * as ciphersDb from "../../services/db/ciphers";
 import type { EdgewardenBatchQuery } from "../../services/db/d1-dialect";
 import * as foldersDb from "../../services/db/folders";
 import { errorResponse } from "../../utils/response";
-import { now } from "../../utils/time";
+import { now, optionalIsoToUnix } from "../../utils/time";
 import { prepareCipherAttachmentMutation } from "../../services/ciphers/attachment-mutation";
 import { loadCipherResponse } from "./response";
 
@@ -73,6 +73,7 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
   if (adminGuard && body.encryptedFor && body.encryptedFor !== user.id)
     return errorResponse("Cipher was not encrypted for the current user", 400);
   const requestedOrganizationId = body.organizationId ?? null;
+  const archivedAt = optionalIsoToUnix(body.archivedDate);
   if (
     isSealedCipherData(JSON.parse(cipher.data).data) &&
     !isSealedCipherData(body.data)
@@ -149,6 +150,7 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
       name: body.name,
       notes: body.notes ?? null,
       favorite: requestedOrganizationId ? 0 : body.favorite ? 1 : 0,
+      archived_at: requestedOrganizationId ? null : archivedAt,
       reprompt: body.reprompt ?? 0,
       key: body.key ?? null,
       data: buildCipherData(body),
@@ -180,7 +182,10 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
             userId: user.id,
             folderId: body.folderId ?? null,
             favorite: body.favorite ? 1 : 0,
-            archivedAt: cipher.archived_at,
+            archivedAt:
+              sharingPersonalCipher && archivedAt === undefined
+                ? cipher.archived_at
+                : archivedAt,
             updatedAt: ts,
             committedMutationToken: mutationToken,
           }),

@@ -17,7 +17,7 @@ import { executeBatch } from "../../services/db/batch";
 import * as ciphersDb from "../../services/db/ciphers";
 import * as foldersDb from "../../services/db/folders";
 import { errorResponse } from "../../utils/response";
-import { now } from "../../utils/time";
+import { now, optionalIsoToUnix } from "../../utils/time";
 import { loadCipherResponse } from "./response";
 
 // Creation validates organization and collection ownership before compiling the atomic write batch.
@@ -31,6 +31,7 @@ async function createCipherFromBody(
   const id = crypto.randomUUID();
   const ts = now();
   const organizationId = body.organizationId ?? null;
+  const archivedAt = optionalIsoToUnix(body.archivedDate) ?? null;
   if (admin && !organizationId)
     return errorResponse("Organization not found", 404);
   if (admin && body.encryptedFor && body.encryptedFor !== user.id)
@@ -89,6 +90,7 @@ async function createCipherFromBody(
     name: body.name,
     notes: body.notes ?? null,
     favorite: organizationId ? 0 : body.favorite ? 1 : 0,
+    archived_at: organizationId ? null : archivedAt,
     reprompt: body.reprompt ?? 0,
     key: body.key ?? null,
     data: buildCipherData(body),
@@ -113,7 +115,7 @@ async function createCipherFromBody(
               user_id: user.id,
               folder_id: body.folderId ?? null,
               favorite: body.favorite ? 1 : 0,
-              archived_at: null,
+              archived_at: archivedAt,
               updated_at: ts,
             }),
           ]

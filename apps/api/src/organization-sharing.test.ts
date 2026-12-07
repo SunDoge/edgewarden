@@ -192,6 +192,75 @@ test("publishes trash expiration once to the personal and shared vaults that cou
   }
 });
 
+test("persists archive dates sent with native cipher writes without changing other members' views", async () => {
+  const ownerClient = h.authenticated(owner.accessToken);
+  const memberClient = h.authenticated(manager.accessToken);
+  const archivedDate = "2026-09-15T11:22:33.000Z";
+  const personalBody = { type: 2, name: "encrypted-note" };
+  const personal = await expectJson<Cipher>(
+    await ownerClient.json("/api/ciphers", { ...personalBody, archivedDate }),
+  );
+  expect(personal.archivedDate).toBe(archivedDate);
+
+  const editPersonal = (date: string | null | undefined) =>
+    ownerClient
+      .json(
+        `/api/ciphers/${personal.id}`,
+        { ...personalBody, archivedDate: date },
+        { method: "PUT" },
+      )
+      .then(expectJson<Cipher>);
+  expect((await editPersonal(undefined)).archivedDate).toBe(archivedDate);
+  expect((await editPersonal(null)).archivedDate).toBeNull();
+  expect((await editPersonal(archivedDate)).archivedDate).toBe(archivedDate);
+
+  const created = await expectJson<Cipher>(
+    await ownerClient.json("/api/ciphers/create", {
+      cipher: { ...itemBody(), archivedDate },
+      collectionIds: [allowed],
+    }),
+  );
+  expect(created.archivedDate).toBe(archivedDate);
+  const read = (client: typeof ownerClient, id: string) =>
+    client.request(`/api/ciphers/${id}`).then(expectJson<Cipher>);
+  expect((await read(memberClient, created.id)).archivedDate).toBeNull();
+
+  const transferred = await expectJson<Cipher>(
+    await ownerClient.json(
+      `/api/ciphers/${personal.id}/share`,
+      {
+        cipher: { ...personalBody, organizationId: org },
+        collectionIds: [allowed],
+      },
+      { method: "PUT" },
+    ),
+  );
+  expect(transferred.archivedDate).toBe(archivedDate);
+  const unarchived = await expectJson<Cipher>(
+    await ownerClient.json(
+      `/api/ciphers/${transferred.id}`,
+      { ...personalBody, organizationId: org, archivedDate: null },
+      { method: "PUT" },
+    ),
+  );
+  expect(unarchived.archivedDate).toBeNull();
+
+  const bulk = await expectJson<{ data: Cipher[] }>(
+    await ownerClient.json(
+      "/api/ciphers/share",
+      {
+        ciphers: [
+          { ...personalBody, id: owner.cipherId, organizationId: org, archivedDate },
+        ],
+        collectionIds: [allowed],
+      },
+      { method: "PUT" },
+    ),
+  );
+  expect(bulk.data[0].archivedDate).toBe(archivedDate);
+  expect((await read(memberClient, owner.cipherId)).archivedDate).toBeNull();
+});
+
 test("moves personal and shared items in one transaction without changing item revisions", async () => {
   const memberClient = h.authenticated(manager.accessToken);
   const ownerClient = h.authenticated(owner.accessToken);
