@@ -1755,19 +1755,27 @@ export function registerAccountSecurityScenarios(
           }),
         );
       const stale = await registrationOptions();
+      const signOutCode = await freshCode();
+      const signOut = (token: string) =>
+        actionRequest(
+          "/api/accounts/security-stamp",
+          { OTP: signOutCode },
+          token,
+        );
+      assert.equal((await signOut(accountToken)).status, 200);
       assert.equal(
         (
           await actionRequest(
-            "/api/accounts/security-stamp",
-            {
-              masterPasswordHash: MASTER_PASSWORD_HASH,
-            },
+            "/api/accounts/profile",
+            undefined,
             accountToken,
+            "GET",
           )
         ).status,
-        200,
+        401,
       );
       accountToken = await login(email);
+      assert.equal((await signOut(accountToken)).status, 400);
       const staleRegistration = await expectJson<{ message: string }>(
         await passkeyAction("", { token: stale.token, deviceResponse: {} }),
         400,
@@ -4422,12 +4430,39 @@ export function registerAccountSecurityScenarios(
         400,
       );
       assert.equal((await readProfile(second.access_token)).status, 200);
+      const executeBatch = D1Dialect.prototype.batch;
+      const revokeBeforeSignOut = vi
+        .spyOn(D1Dialect.prototype, "batch")
+        .mockImplementationOnce(async function (this: D1Dialect, queries) {
+          await database
+            .prepare(
+              "UPDATE devices SET session_stamp = ? WHERE user_id = ? AND device_identifier = ?",
+            )
+            .bind(crypto.randomUUID(), account.id, firstDevice)
+            .run();
+          return executeBatch.call(this, queries);
+        });
+      try {
+        assert.equal(
+          (
+            await post(
+              route,
+              { MasterPasswordHash: MASTER_PASSWORD_HASH },
+              first.access_token,
+            )
+          ).status,
+          409,
+        );
+        assert.equal((await readProfile(second.access_token)).status, 200);
+      } finally {
+        revokeBeforeSignOut.mockRestore();
+      }
       assert.equal(
         (
           await post(
             route,
             { MasterPasswordHash: MASTER_PASSWORD_HASH },
-            first.access_token,
+            second.access_token,
           )
         ).status,
         200,

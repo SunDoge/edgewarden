@@ -130,10 +130,11 @@ Core scope includes:
   organization's subscriptions on devices already registered with the relay.
 - Official clients can set or reset the account avatar color. It is shared
   across devices through profile sync and included in instance backups.
-- Sign out all sessions from **Settings → Danger zone** or the Bitwarden
-  security-stamp endpoint using the master password. This also clears remembered
-  two-step login sessions and outstanding device-login requests. Registered
-  devices and passkeys are retained.
+- Sign out all sessions from **Settings → Danger zone** using the master
+  password. The Bitwarden security-stamp endpoint accepts a master password
+  hash or a one-time account email code. The operation rechecks the requesting
+  session at commit time and clears remembered two-step login sessions and
+  outstanding device-login requests. Registered devices and passkeys are retained.
 - Removing a device also closes that device's realtime connections while
   leaving other devices connected. Realtime tickets are checked against the
   device session before a connection is accepted.

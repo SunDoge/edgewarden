@@ -6,10 +6,11 @@ import {
   checkIpRateLimit,
 } from "../middleware/rate-limit";
 import { redactedValidationHook } from "../middleware/validation";
-import { VerifyPasswordSchema } from "../schemas/accounts";
+import { AccountActionVerificationSchema } from "../schemas/accounts";
+import { verifyAccountActionSecret } from "../services/account-action-verification";
 import { notifyRevokedAccountSessions } from "../services/account-logout";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
-import { verifyPassword } from "../services/auth";
+import { sessionIdentityQuery } from "../services/auth";
 import {
   conditionalDeviceTrustTokenDeletionQuery,
   conditionalPendingAuthRequestDeletionQuery,
@@ -19,7 +20,7 @@ import { errorResponse } from "../utils/response";
 import { now } from "../utils/time";
 
 export const deauthorizeSessions = factory.createHandlers(
-  vValidator("json", VerifyPasswordSchema, redactedValidationHook),
+  vValidator("json", AccountActionVerificationSchema, redactedValidationHook),
   async (c) => {
     const user = c.get("user");
     if (
@@ -27,16 +28,11 @@ export const deauthorizeSessions = factory.createHandlers(
       !(await checkAccountRateLimit(c, user.email, "account-sessions"))
     )
       return errorResponse("Too many requests. Try again later.", 429);
-    if (
-      !(await verifyPassword(
-        c.req.valid("json").masterPasswordHash,
-        user.master_password_hash,
-        user.email,
-      ))
-    )
-      return errorResponse("Invalid password.", 400);
+    if (!(await verifyAccountActionSecret(c, c.req.valid("json"))))
+      return errorResponse("User verification failed.", 400);
 
     const db = c.get("db");
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const timestamp = now();
     const stamp = crypto.randomUUID();
     const committed = sql<boolean>`EXISTS (
@@ -47,9 +43,7 @@ export const deauthorizeSessions = factory.createHandlers(
         .updateTable("users")
         .set({ security_stamp: stamp, updated_at: timestamp })
         .where("id", "=", user.id)
-        .where("security_stamp", "=", user.security_stamp)
-        .where("status", "=", "active")
-        .where("deletion_requested_at", "is", null),
+        .where(({ exists }) => exists(session)),
       conditionalRefreshTokenDeletionQuery(db, user.id, stamp),
       conditionalDeviceTrustTokenDeletionQuery(db, user.id, stamp),
       conditionalPendingAuthRequestDeletionQuery(db, user.id, stamp),
