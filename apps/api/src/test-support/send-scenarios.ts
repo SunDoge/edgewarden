@@ -43,6 +43,80 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       method: "POST",
       headers: { authorization: `Bearer ${token}` },
     });
+
+  test("validates Send dates and clears omitted expiration on a full edit", async () => {
+    const headers = {
+      authorization: `Bearer ${context.accessToken}`,
+      "content-type": "application/json",
+    };
+    const timestamp = Math.floor(Date.now() / 1000) * 1000;
+    const daysFromNow = (days: number) =>
+      new Date(timestamp + days * 86_400_000).toISOString();
+    const expirationDate = daysFromNow(2);
+    const textSend = {
+      type: 0,
+      name: "send-dates",
+      key: "encrypted-key",
+      text: { text: "encrypted-text" },
+      deletionDate: daysFromNow(30.5),
+    };
+    const post = (path: string, body: object) =>
+      request(path, { method: "POST", headers, body: JSON.stringify(body) });
+    assert.equal(
+      (await post("/api/sends", { ...textSend, deletionDate: daysFromNow(32) }))
+        .status,
+      400,
+    );
+    assert.equal(
+      (
+        await post("/api/sends", {
+          ...textSend,
+          expirationDate: daysFromNow(-1),
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await post("/api/sends/file/v2", {
+          ...textSend,
+          type: 1,
+          fileLength: 64,
+          file: { fileName: "encrypted-file-name" },
+          expirationDate: daysFromNow(31),
+        })
+      ).status,
+      400,
+    );
+    const created = await post("/api/sends", { ...textSend, expirationDate });
+    assert.equal(created.status, 200, await created.clone().text());
+    const { id } = await created.json<{ id: string }>();
+    const edit = (body: object) =>
+      request(`/api/sends/${id}`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify(body),
+      });
+    const patched = await edit({ name: "renamed-send" });
+    assert.equal(patched.status, 200);
+    assert.equal(
+      (await patched.json<{ expirationDate: string }>()).expirationDate,
+      expirationDate,
+    );
+    assert.equal((await edit({ deletionDate: daysFromNow(1) })).status, 400);
+    assert.equal((await edit({ expirationDate: daysFromNow(31) })).status, 400);
+    const replaced = await edit({ ...textSend, deletionDate: daysFromNow(1) });
+    assert.equal(replaced.status, 200, await replaced.clone().text());
+    assert.equal(
+      (await replaced.json<{ expirationDate: null }>()).expirationDate,
+      null,
+    );
+    assert.equal(
+      (await request(`/api/sends/${id}`, { method: "DELETE", headers })).status,
+      200,
+    );
+  });
+
   test("verifies Send recipient codes once and binds access to the recipient policy", async () => {
     const bindings = context.bindings;
     const { EMAIL, EMAIL_FROM, EMAIL_PROVIDER } = bindings;

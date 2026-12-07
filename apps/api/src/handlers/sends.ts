@@ -3,7 +3,11 @@ import { vValidator } from "@hono/valibot-validator";
 import { sql, type Updateable } from "kysely";
 import { factory } from "../http/factory";
 import { BulkIdsSchema } from "../schemas/ciphers";
-import { CreateTextSendSchema, UpdateSendSchema } from "../schemas/sends";
+import {
+  CreateTextSendSchema,
+  sendDateOrderError,
+  UpdateSendSchema,
+} from "../schemas/sends";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
 import { textColumnInJson } from "../services/db/json-array";
 import * as sendsDb from "../services/db/sends";
@@ -214,11 +218,25 @@ export const updateSend = factory.createHandlers(
     const deletionDate = parseDateSeconds(
       body.deletionDate ?? body.DeletionDate,
     );
+    // Official clients can omit optional values from a full replacement.
+    const fullEdit =
+      key !== undefined &&
+      deletionDate !== null &&
+      (body.type ?? body.Type) !== undefined;
     const expirationDate =
+      fullEdit ||
       Object.hasOwn(body, "expirationDate") ||
       Object.hasOwn(body, "ExpirationDate")
         ? parseDateSeconds(body.expirationDate ?? body.ExpirationDate)
         : undefined;
+    const effectiveExpiration =
+      expirationDate === undefined ? send.expiration_date : expirationDate;
+    if (
+      (deletionDate !== null || expirationDate !== undefined) &&
+      effectiveExpiration !== null &&
+      effectiveExpiration > (deletionDate ?? send.deletion_date)
+    )
+      return errorResponse(sendDateOrderError, 400);
     const disabled =
       (body.disabled ?? body.Disabled) !== undefined
         ? (body.disabled ?? body.Disabled) === true
@@ -255,11 +273,6 @@ export const updateSend = factory.createHandlers(
       body.maxAccessCount === undefined
         ? body.MaxAccessCount
         : body.maxAccessCount;
-    // The official full edit omits the limit for an unlimited Send.
-    const fullEdit =
-      key !== undefined &&
-      deletionDate != null &&
-      (body.type ?? body.Type) !== undefined;
     const maxAccess =
       requestedMaxAccess === undefined && fullEdit ? null : requestedMaxAccess;
 
@@ -341,12 +354,33 @@ export const updateSend = factory.createHandlers(
           })
           .where("id", "=", sendId)
           .where("user_id", "=", user.id)
-          .where("purge_token", "is", null),
+          .where("purge_token", "is", null)
+          .$call((qb) => {
+            // Partial edits must also be valid against the dates at write time.
+            if (deletionDate !== null && expirationDate === undefined) {
+              return qb.where((eb) =>
+                eb.or([
+                  eb("expiration_date", "is", null),
+                  eb("expiration_date", "<=", deletionDate),
+                ]),
+              );
+            }
+            if (deletionDate === null && typeof expirationDate === "number")
+              return qb.where("deletion_date", ">=", expirationDate);
+            return qb;
+          }),
       ],
     );
     if (!results) return errorResponse("Unauthorized", 401);
-    if (results[0].numAffectedRows !== 1n)
-      return errorResponse("Send is being purged", 409);
+    if (results[0].numAffectedRows !== 1n) {
+      const current = await sendsDb.getSendById(db, sendId);
+      return errorResponse(
+        current && !current.purge_token
+          ? sendDateOrderError
+          : "Send is being purged",
+        409,
+      );
+    }
 
     const updated = await sendsDb.getSendById(db, sendId);
     if (!updated) return errorResponse("Send not found", 404);

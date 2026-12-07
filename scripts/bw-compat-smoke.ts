@@ -62,6 +62,7 @@ type BwSend = {
   id: string;
   accessCount?: number;
   maxAccessCount?: number | null;
+  expirationDate?: string | null;
   accessId?: string;
   accessUrl?: string;
   url?: string;
@@ -1467,7 +1468,7 @@ async function verifyVault() {
     expectFailure: true,
   });
 
-  step("修改和清除文本 Send 的访问次数上限");
+  step("修改和清除文本 Send 的访问次数上限和过期时间");
   const limitedSend = await json<BwSend>(
     ["send", "Editable Send limit", "--fullObject"],
     { session },
@@ -1490,21 +1491,46 @@ async function verifyVault() {
   const currentTextSend = await json<BwSend>(["send", "get", limitedSend.id], {
     session,
   });
+  const expirationDate = new Date(
+    Math.floor(Date.now() / 1000) * 1000 + 3_600_000,
+  ).toISOString();
   const limitedTextSend = await json<BwSend>(
-    ["send", "edit", encode({ ...currentTextSend, maxAccessCount: 1 })],
+    [
+      "send",
+      "edit",
+      encode({ ...currentTextSend, maxAccessCount: 1, expirationDate }),
+    ],
     { session },
   );
   assertEqual(limitedTextSend.maxAccessCount, 1, "Edited text Send limit");
   assertEqual(limitedTextSend.accessCount, 1, "Text Send access count");
+  assertEqual(
+    limitedTextSend.expirationDate,
+    expirationDate,
+    "Edited Send expiration date",
+  );
   await receiveLimited(true);
   const unlimitedTextSend = await json<BwSend>(
-    ["send", "edit", encode({ ...limitedTextSend, maxAccessCount: null })],
+    [
+      "send",
+      "edit",
+      encode({
+        ...limitedTextSend,
+        maxAccessCount: null,
+        expirationDate: null,
+      }),
+    ],
     { session },
   );
   assertEqual(
     unlimitedTextSend.maxAccessCount ?? null,
     null,
     "Cleared Send limit",
+  );
+  assertEqual(
+    unlimitedTextSend.expirationDate ?? null,
+    null,
+    "Cleared Send expiration date",
   );
   assertEqual(
     await receiveLimited(),

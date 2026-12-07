@@ -176,8 +176,10 @@ Core scope includes:
   access or issuance of a file download link advances the owner's sync revision
   and notifies their clients of the updated access count. Editing a protected
   Send preserves its password when the client omits it or echoes the status marker.
-  Owners can change or clear a Send's access limit. Lowering the limit below
-  its current count blocks new access without changing the count.
+  Owners can change or clear a Send's expiration date and access limit. A Send
+  cannot expire after its deletion date, which can be up to 31 days away.
+  Lowering the access limit below its current count blocks new access without
+  changing the count.
   Changing recipients or password protection, or disabling or re-enabling a
   Send, invalidates previously issued codes, access tokens and download links.
 - Optional password-hint email through the configured mail provider.
