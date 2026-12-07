@@ -146,18 +146,21 @@ export async function verifyAndroid(
     account,
   );
 
-  const login = await fetch(new URL("/identity/connect/token", server), {
-    method: "POST",
-    body: new URLSearchParams({
-      grant_type: "password",
-      client_id: "mobile",
-      deviceIdentifier: crypto.randomUUID(),
-      deviceType: "0",
-      username: email,
-      password: masterPasswordHash,
-    }),
-    signal: AbortSignal.timeout(5000),
-  });
+  const passwordLogin = (twoFactorToken?: string) =>
+    fetch(new URL("/identity/connect/token", server), {
+      method: "POST",
+      body: new URLSearchParams({
+        grant_type: "password",
+        client_id: "mobile",
+        deviceIdentifier: crypto.randomUUID(),
+        deviceType: "0",
+        username: email,
+        password: masterPasswordHash,
+        ...(twoFactorToken ? { twoFactorProvider: "0", twoFactorToken } : {}),
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+  const login = await passwordLogin();
   assert.equal(
     login.status,
     200,
@@ -356,6 +359,30 @@ export async function verifyAndroid(
         typeof recoveryCode === "string",
         "The account did not get a recovery code",
       );
+      // Enabling TOTP already revoked the setup session. Create a fresh
+      // independent session so this check measures revocation by recovery.
+      const otherLogin = await passwordLogin(await currentCode());
+      assert.equal(
+        otherLogin.status,
+        200,
+        "Cannot prepare a second Android session",
+      );
+      const { access_token: otherToken } = (await otherLogin.json()) as {
+        access_token: string;
+      };
+      const sessionStatus = async () => {
+        const response = await fetch(new URL("/api/accounts/profile", server), {
+          headers: { authorization: `Bearer ${otherToken}` },
+          signal: AbortSignal.timeout(5_000),
+        });
+        await response.body?.cancel();
+        return response.status;
+      };
+      assert.equal(
+        await sessionStatus(),
+        200,
+        "Expected the second session to be active",
+      );
       await device.tap("More options");
       await device.tap("Recovery code");
       const browserEntry = await device.find(
@@ -377,22 +404,25 @@ export async function verifyAndroid(
       await device.find(["Recover two-step login"]);
       await device.tap("recover-email", "Email");
       await device.type(email);
-      await device.adb("shell", "input", "keyevent", "KEYCODE_BACK");
-      await device.tap("recover-password", "Master password");
+      // Tab keeps focus within Chrome's form without invoking Android Back.
+      await device.adb("shell", "input", "keyevent", "KEYCODE_TAB");
       await device.type(password);
-      await device.adb("shell", "input", "keyevent", "KEYCODE_BACK");
-      await device.tap("recover-code", "Recovery code");
+      await device.adb("shell", "input", "keyevent", "KEYCODE_TAB");
       await device.type(recoveryCode);
-      await device.adb("shell", "input", "keyevent", "KEYCODE_BACK");
-      await device.tap("Turn off two-step login");
+      await device.adb("shell", "input", "keyevent", "KEYCODE_ENTER");
       await device.find(
         ["Log in", "Log in to Edgewarden", "Email address"],
         30_000,
       );
       await beginNativeLogin();
       await waitForVault();
+      assert.equal(
+        await sessionStatus(),
+        401,
+        "Recovery must revoke the other device session",
+      );
       console.log(
-        "[bw android] Recovered two-step login through the official Android link and signed back in",
+        "[bw android] Recovered two-step login, revoked the other session, and signed back in",
       );
       return;
     }

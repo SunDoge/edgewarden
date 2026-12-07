@@ -282,7 +282,14 @@ After `pnpm build`, use `--android-recovery` with the same environment variables
 to test the app's **Recovery code** option. Add `--android-v2` to run recovery
 on the V2 fixture. The harness follows the link to
 Edgewarden Web, submits the fixture's recovery code in Chrome, and signs
-back in through the Android app.
+back in through the Android app. It also verifies that recovery revokes an
+independent device session that was still active after enabling TOTP.
+
+On 2026-12-07, Bitwarden Android 2026.11.1 (build 22056) passed TOTP login,
+SSH item sync and attachment download with V1 and V2 accounts on an
+Android 15 emulator connected to a local Worker at Edgewarden `7d4e6cb`.
+Both account versions also passed two-step login recovery, revoked an
+existing device session, and signed back in.
 
 ## Edgewarden Web smoke test
 
