@@ -413,17 +413,18 @@ async function rewrapMasterPasswordKey(
       .updateTable("users")
       .set({
         master_password_hash: newHash,
-        master_password_hint: data.hint ?? user.master_password_hint,
         key: data.key,
-        ...(data.kdf && {
-          kdf_type: data.kdf.kdfType,
-          kdf_iterations: data.kdf.iterations,
-          kdf_memory: data.kdf.memory ?? null,
-          kdf_parallelism: data.kdf.parallelism ?? null,
-        }),
+        ...(data.kdf
+          ? {
+              kdf_type: data.kdf.kdfType,
+              kdf_iterations: data.kdf.iterations,
+              kdf_memory: data.kdf.memory ?? null,
+              kdf_parallelism: data.kdf.parallelism ?? null,
+            }
+          : { master_password_hint: data.hint ?? null }),
         // A password or KDF change rewraps the same user key.
         security_stamp: newStamp,
-        updated_at: ts,
+        updated_at: sql<number>`MAX(updated_at + 1, ${ts})`,
       })
       .where("id", "=", user.id)
       .where(({ exists }) => exists(session))

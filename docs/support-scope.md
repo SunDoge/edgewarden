@@ -112,6 +112,8 @@ Core scope includes:
   email address while preserving its account encryption key.
   Changing the KDF revokes existing sessions and sends a logout notification
   that includes the device that made the change.
+  Changing the master password replaces or clears its hint. A KDF change
+  preserves the current hint, including a profile edit committed concurrently.
   Password and KDF changes and account key rotation recheck the device session
   when committing the change.
   Organization-controlled unlock methods remain outside this workflow.
