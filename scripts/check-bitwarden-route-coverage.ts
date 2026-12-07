@@ -246,13 +246,20 @@ const removedLegacyRoutes = new Map([
   ["POST /sends/:parameter/remove-auth", "PUT /sends/:parameter/remove-auth"],
 ]);
 
-// Upstream still marks this route obsolete while explicitly promising no EOL,
-// and current native clients continue to call it. Keeping the exception here
-// makes that compatibility debt visible instead of weakening the global gate.
+// These routes are obsolete in Server but still called by supported clients.
+// Keep each compatibility exception tied to a verified client call site.
 const requiredCurrentClientCompatibility = new Map([
   [
     "POST /identity/accounts/prelogin",
     "Bitwarden iOS 2026.11 uses it when SDK password prelogin is disabled; upstream says the route has no EOL",
+  ],
+  [
+    "POST /devices/:parameter/deactivate",
+    "Bitwarden clients abccf1e342 use DevicesApiService.deactivateDevice for device management",
+  ],
+  [
+    "POST /devices/:parameter/retrieve-keys",
+    "Bitwarden clients abccf1e342 use DevicesApiService.getDeviceKeys when rotating the trusted-device key",
   ],
 ]);
 
@@ -282,6 +289,9 @@ const allUpstreamRoutes = readBitwardenRoutes(serverRoot);
 const allUpstream = unique(allUpstreamRoutes);
 const currentUpstream = unique(
   allUpstreamRoutes.filter((route) => !route.obsolete),
+);
+const obsoleteUpstream = unique(
+  allUpstreamRoutes.filter((route) => route.obsolete),
 );
 const excludedObsolete = unique(
   allUpstreamRoutes.filter(
@@ -338,7 +348,13 @@ const missingLegacyReplacements = [...removedLegacyRoutes.entries()]
 const staleCompatibilityExceptions = [
   ...requiredCurrentClientCompatibility.entries(),
 ]
-  .filter(([route]) => !excludedObsolete.has(route))
+  .filter(([route]) => !obsoleteUpstream.has(route) || currentUpstream.has(route))
+  .map(([route, reason]) => ({ route, reason }))
+  .sort((left, right) => left.route.localeCompare(right.route));
+const missingRequiredCompatibility = [
+  ...requiredCurrentClientCompatibility.entries(),
+]
+  .filter(([route]) => !edgewarden.has(route))
   .map(([route, reason]) => ({ route, reason }))
   .sort((left, right) => left.route.localeCompare(right.route));
 const covered = [...upstream.keys()].filter((route) => edgewarden.has(route));
@@ -392,6 +408,7 @@ if (json) {
           implementedObsolete: implementedObsolete.length,
           implementedRequiredCompatibility:
             implementedRequiredCompatibility.length,
+          missingRequiredCompatibility: missingRequiredCompatibility.length,
           implementedRemovedLegacy: implementedRemovedLegacy.length,
           missingLegacyReplacements: missingLegacyReplacements.length,
           staleCompatibilityExceptions: staleCompatibilityExceptions.length,
@@ -400,6 +417,7 @@ if (json) {
         missing,
         implementedObsolete,
         implementedRequiredCompatibility,
+        missingRequiredCompatibility,
         implementedRemovedLegacy,
         missingLegacyReplacements,
         staleCompatibilityExceptions,
@@ -422,6 +440,9 @@ if (json) {
   );
   console.log(
     `[routes] ${implementedRequiredCompatibility.length} current-client compatibility exceptions`,
+  );
+  console.log(
+    `[routes] ${missingRequiredCompatibility.length} routes required by current clients missing`,
   );
   console.log(
     `[routes] ${implementedRemovedLegacy.length} removed legacy routes still implemented`,
@@ -461,6 +482,11 @@ if (json) {
     for (const route of implementedRequiredCompatibility)
       console.log(`  ${route.route}  (${route.reason})`);
   }
+  if (missingRequiredCompatibility.length && details) {
+    console.log("\nMissing routes required by current clients:");
+    for (const route of missingRequiredCompatibility)
+      console.log(`  ${route.route}  (${route.reason})`);
+  }
   if (implementedRemovedLegacy.length && details) {
     console.log("\nImplemented removed legacy routes:");
     for (const route of implementedRemovedLegacy)
@@ -486,6 +512,7 @@ if (
   failOnLegacy &&
   (implementedRemovedLegacy.length ||
     missingLegacyReplacements.length ||
+    missingRequiredCompatibility.length ||
     staleCompatibilityExceptions.length)
 )
   process.exitCode = 1;
