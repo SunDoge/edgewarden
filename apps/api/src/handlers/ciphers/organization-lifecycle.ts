@@ -18,16 +18,21 @@ import { textColumnInJson } from "../../services/db/json-array";
 import { errorResponse } from "../../utils/response";
 import { now } from "../../utils/time";
 
-const BulkAdminCiphersSchema = v.object({
-  organizationId: v.pipe(v.string(), v.uuid()),
-  ids: v.pipe(v.array(v.pipe(v.string(), v.uuid())), v.minLength(1)),
-});
-
 function organizationCipherLifecycle(
   operation: "trash" | "restore" | "delete",
 ) {
+  const restoring = operation === "restore";
   return factory.createHandlers(
-    vValidator("json", BulkAdminCiphersSchema),
+    vValidator(
+      "json",
+      v.object({
+        organizationId: v.pipe(v.string(), v.uuid()),
+        ids: v.pipe(
+          v.array(v.pipe(v.string(), v.uuid())),
+          v.minLength(restoring ? 0 : 1),
+        ),
+      }),
+    ),
     async (c) => {
       const { organizationId, ids } = c.req.valid("json");
       const uniqueIds = [...new Set(ids)];
@@ -35,38 +40,41 @@ function organizationCipherLifecycle(
       const user = c.get("user");
       const timestamp = now();
       const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+      const dialect = c.get("dbDialect");
       const membership = organizationCipherMembership(
         db,
         user,
         organizationId,
         true,
       ).select("member.id");
-      const [admin, selected] = await c.get("dbDialect").batch([
+      const [admin, selected, checkedSession] = await dialect.batch([
         membership,
         db
           .selectFrom("ciphers")
-          .select(["id", "deleted_at", "mutation_token", "purge_token"])
+          .select(["id", "deleted_at", "mutation_token"])
           .where("org_id", "=", organizationId)
           .where(textColumnInJson("id", uniqueIds))
           .where(({ exists }) => exists(membership))
+          .$if(restoring, (query) => query.where("purge_token", "is", null))
           .where((eb) =>
             eb.or([
               eb("purge_after", "is", null),
               eb("purge_after", ">", timestamp),
             ]),
           ),
+        session,
       ]);
+      if (!checkedSession.rows.length)
+        return errorResponse("Invalid or expired session", 401);
       if (!admin.rows.length || selected.rows.length !== uniqueIds.length)
         return errorResponse("Organization or cipher not found", 404);
 
-      const restoring = operation === "restore";
-      const candidates = selected.rows.filter((cipher) =>
+      // The organization restore endpoint applies to the whole selected set,
+      // including items another device has already restored.
+      const candidates =
         operation === "trash"
-          ? cipher.deleted_at === null
-          : operation === "restore"
-            ? cipher.deleted_at !== null && cipher.purge_token === null
-            : true,
-      );
+          ? selected.rows.filter((cipher) => cipher.deleted_at === null)
+          : selected.rows;
       const first = candidates[0];
       if (!first) {
         return restoring
@@ -80,13 +88,13 @@ function organizationCipherLifecycle(
         .select("id")
         .where("org_id", "=", organizationId)
         .where("mutation_token", "=", mutationToken);
-      const dialect = c.get("dbDialect");
       const [claimed, changed, attachments, , , active] = await dialect.batch([
         bulkCipherMutationClaimQuery(db, candidates, mutationToken, {
           organizationId,
         })
           .where(({ exists }) => exists(membership))
-          .where(({ exists }) => exists(session)),
+          .where(({ exists }) => exists(session))
+          .$if(restoring, (query) => query.where("purge_token", "is", null)),
         db
           .updateTable("ciphers")
           .set({

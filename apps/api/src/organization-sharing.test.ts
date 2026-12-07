@@ -2029,6 +2029,100 @@ test("runs official organization admin item operations without crossing vault bo
   );
 });
 
+test("organization bulk restore returns every selected item and its committed revision", async () => {
+  const admin = h.authenticated(owner.accessToken);
+  const member = h.authenticated(manager.accessToken);
+  const item = (id: string) => `/api/ciphers/${id}`;
+  const restore = (ids: string[]) =>
+    admin.json(
+      "/api/ciphers/restore-admin",
+      { ids, organizationId: org },
+      { method: "PUT" },
+    );
+  const revision = async () =>
+    expectJson<number>(await member.request("/api/accounts/revision-date"));
+  const active = await expectJson<Cipher>(
+    await admin.json("/api/ciphers/admin", {
+      cipher: itemBody(),
+      collectionIds: [allowed],
+    }),
+  );
+  const attachment = crypto.randomUUID();
+  await run(
+    "INSERT INTO attachments (id,cipher_id,file_name,size,size_name,storage_key,created_at) VALUES (?,?,?,3,'3 B',?,1)",
+    attachment,
+    active.id,
+    "encrypted-filename",
+    "fixture-attachment",
+  );
+  expect(
+    (await admin.request(`${item(shared)}/delete-admin`, { method: "PUT" }))
+      .status,
+  ).toBe(200);
+  const trashed = await expectJson<Cipher>(await member.request(item(shared)));
+  const before = await revision();
+  const ids = [active.id, shared, active.id];
+
+  expect((await restore([...ids, owner.cipherId])).status).toBe(404);
+  expect(await revision()).toBe(before);
+  expect(await expectJson<Cipher>(await member.request(item(shared)))).toEqual(
+    trashed,
+  );
+
+  const result = await expectJson<{ data: Cipher[] }>(await restore(ids));
+  expect(result).toMatchObject({ object: "list", continuationToken: null });
+  expect(result.data.map(({ id }) => id).sort()).toEqual(
+    [active.id, shared].sort(),
+  );
+  expect(result.data.find(({ id }) => id === active.id)).toMatchObject({
+    object: "cipherMini",
+    attachments: [expect.objectContaining({ id: attachment })],
+    deletedDate: null,
+  });
+  for (const previous of [active, trashed]) {
+    const visible = await expectJson<Cipher>(
+      await member.request(item(previous.id)),
+    );
+    expect(Date.parse(visible.revisionDate)).toBeGreaterThan(
+      Date.parse(previous.revisionDate),
+    );
+    expect(result.data.find(({ id }) => id === previous.id)).toMatchObject({
+      id: previous.id,
+      deletedDate: null,
+      revisionDate: visible.revisionDate,
+    });
+  }
+  const changed = await revision();
+  expect(changed).toBeGreaterThan(before);
+
+  const retry = await expectJson<{ data: Cipher[] }>(await restore(ids));
+  expect(retry.data.map(({ id }) => id).sort()).toEqual(
+    [active.id, shared].sort(),
+  );
+  expect(await revision()).toBeGreaterThan(changed);
+});
+
+test("organization bulk restore accepts an empty selection for an authorized administrator", async () => {
+  const admin = h.authenticated(owner.accessToken);
+  const member = h.authenticated(manager.accessToken);
+  const request = (actor: typeof admin) =>
+    actor.json(
+      "/api/ciphers/restore-admin",
+      { ids: [], organizationId: org },
+      { method: "PUT" },
+    );
+  const revision = async () =>
+    expectJson<number>(await admin.request("/api/accounts/revision-date"));
+  const before = await revision();
+  expect(await expectJson(await request(admin))).toEqual({
+    data: [],
+    object: "list",
+    continuationToken: null,
+  });
+  expect((await request(member)).status).toBe(404);
+  expect(await revision()).toBe(before);
+});
+
 test("publishes organization attachments only for the reserving member with a current writable grant", async () => {
   const editor = h.authenticated(manager.accessToken);
   const admin = h.authenticated(owner.accessToken);

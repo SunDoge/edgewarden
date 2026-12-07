@@ -384,6 +384,9 @@ Basic organization support includes:
 - The same organization administrators can create and edit items, change
   collection assignments, and use single-item or bulk trash, restore, and
   permanent deletion through the official management endpoints.
+  Bulk organization restore returns fresh revisions for every selected item,
+  including items already restored on another device. An empty restore
+  selection leaves the organization unchanged.
 - Bitwarden-compatible organization JSON import and export. Import preserves
   collection links and rechecks the account and device session, membership,
   and collection write permissions when committing the import. Encrypted
