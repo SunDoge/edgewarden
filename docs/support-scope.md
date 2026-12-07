@@ -378,7 +378,8 @@ Basic organization support includes:
 - Multiple owners represented through organization membership rather than a
   second owner field on the organization record. In the official member
   editor, an owner can promote a confirmed member, then change their own role
-  once another active owner is in place.
+  once another active owner is in place. An active owner can also remove
+  another owner's membership through the single or bulk member endpoint.
 
 Organization administrators can add existing accounts directly or send an
 email invitation through the configured provider. The invited address can

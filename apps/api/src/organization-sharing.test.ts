@@ -1303,6 +1303,121 @@ test.each(["collection grant", "destination folder"] as const)(
   },
 );
 
+test.each(["single", "bulk"])(
+  "an owner can remove a confirmed co-owner through the %s API",
+  async (mode) => {
+    await run(
+      "UPDATE org_members SET role='owner', access_all=1 WHERE id=?",
+      managerMember,
+    );
+    const adminId = crypto.randomUUID();
+    await run(
+      "INSERT INTO org_members (id,org_id,user_id,email,key,role,status,access_all,created_at,updated_at) VALUES (?,?,?,?,'test-key','admin','confirmed',1,1,1)",
+      adminId,
+      org,
+      target.userId,
+      email(target),
+    );
+    const path = `/api/organizations/${org}/users`;
+    const remove = (client: ReturnType<typeof h.authenticated>) =>
+      mode === "single"
+        ? client.request(`${path}/${managerMember}`, { method: "DELETE" })
+        : client.json(
+            path,
+            { ids: [managerMember, adminId] },
+            { method: "DELETE" },
+          );
+    const admin = h.authenticated(target.accessToken);
+    const blocked = await remove(admin);
+    if (mode === "single") {
+      expect(blocked.status).toBe(404);
+    } else {
+      expect(await expectJson(blocked)).toMatchObject({
+        data: [
+          { id: managerMember, error: "Member not found" },
+          { id: adminId, error: "Member not found" },
+        ],
+      });
+    }
+    const coOwner = h.authenticated(manager.accessToken);
+    const before = await expectJson<number>(
+      await coOwner.request("/api/accounts/revision-date"),
+    );
+    const push = vi
+      .spyOn(pushRelay, "publishPushOrganizationKeys")
+      .mockResolvedValue(true);
+    const removed = await remove(h.authenticated(owner.accessToken));
+    if (mode === "single") {
+      expect(removed.status).toBe(204);
+    } else {
+      expect(await expectJson(removed)).toMatchObject({
+        data: [
+          { id: managerMember, error: "" },
+          { id: adminId, error: "" },
+        ],
+      });
+    }
+    expect((await coOwner.request(`/api/ciphers/${shared}`)).status).toBe(404);
+    expect((await coOwner.request(`/api/ciphers/${manager.cipherId}`)).status).toBe(
+      200,
+    );
+    expect(
+      await expectJson<number>(
+        await coOwner.request("/api/accounts/revision-date"),
+      ),
+    ).toBeGreaterThan(before);
+    expect(push).toHaveBeenCalledWith(expect.anything(), manager.userId);
+  },
+);
+
+test("concurrent co-owner removals leave one active owner", async () => {
+  await run(
+    "UPDATE org_members SET role='owner', access_all=1 WHERE id=?",
+    managerMember,
+  );
+  const ownerMember = await h.database
+    .prepare("SELECT id FROM org_members WHERE org_id=? AND user_id=?")
+    .bind(org, owner.userId)
+    .first<string>("id");
+  expect(ownerMember).toBeTruthy();
+  const executeBatch = D1Dialect.prototype.batch;
+  const bothReady = Promise.withResolvers<void>();
+  let ready = 0;
+  vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+    this: D1Dialect,
+    queries,
+  ) {
+    const first = queries[0];
+    const statement = first && ("sql" in first ? first : first.compile());
+    if (statement && /^update "org_members"/i.test(statement.sql)) {
+      ready += 1;
+      if (ready === 2) bothReady.resolve();
+      await bothReady.promise;
+    }
+    return executeBatch.call(this, queries);
+  });
+  const path = `/api/organizations/${org}/users`;
+  const responses = await Promise.all([
+    h.authenticated(owner.accessToken).request(`${path}/${managerMember}`, {
+      method: "DELETE",
+    }),
+    h.authenticated(manager.accessToken).request(`${path}/${ownerMember}`, {
+      method: "DELETE",
+    }),
+  ]);
+  expect(ready).toBe(2);
+  expect(responses.map(({ status }) => status).sort()).toEqual([204, 409]);
+  const { results } = await h.database
+    .prepare(
+      "SELECT user_id FROM org_members WHERE org_id=? AND role='owner' AND status='confirmed'",
+    )
+    .bind(org)
+    .all<{ user_id: string }>();
+  expect(results).toEqual([
+    { user_id: responses[0].ok ? owner.userId : manager.userId },
+  ]);
+});
+
 test("concurrent departures leave at least one active owner", async () => {
   const ownerClient = h.authenticated(owner.accessToken);
   const otherClient = h.authenticated(manager.accessToken);

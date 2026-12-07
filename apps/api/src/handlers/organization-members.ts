@@ -717,16 +717,10 @@ async function changeOrganizationMembers(
   );
   const changes = [];
   for (const target of targets) {
-    const pending =
-      target.status === "invited" ||
-      target.status === "accepted" ||
-      (target.status === "revoked" &&
-        (target.prior_active_status === "invited" ||
-          target.prior_active_status === "accepted"));
+    // The committing actor must still be an active owner and cannot target
+    // themselves here, so removing a co-owner always leaves that actor in place.
     const managesOtherOwner =
-      actor.role === "owner" &&
-      target.role === "owner" &&
-      (operation !== "remove" || pending);
+      actor.role === "owner" && target.role === "owner";
     if (leaves) {
       if (target.id !== actor.id) continue;
     } else if (
