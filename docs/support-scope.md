@@ -115,6 +115,8 @@ Core scope includes:
   relay failures to the client so it can retry with the same device registration.
   A relay registration that completes after the device was removed or its
   push token was cleared is unregistered again.
+  When a token changes under the same relay registration ID, Edgewarden
+  resends the current token if an older registration completes out of order.
 - Official clients can set or reset the account avatar color. It is shared
   across devices through profile sync and included in instance backups.
 - Sign out all sessions from **Settings → Danger zone** or the Bitwarden

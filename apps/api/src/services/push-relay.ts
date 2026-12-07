@@ -580,38 +580,46 @@ export async function pushDeviceRegistrationFromDatabase(
 ): Promise<boolean> {
   const { db } = await createDatabase(env.DB);
   try {
-    const device = await db
+    const deviceQuery = db
       .selectFrom("devices")
       .select(["push_uuid", "push_token", "type"])
       .where("user_id", "=", userId)
-      .where("device_identifier", "=", deviceIdentifier)
-      .executeTakeFirst();
-    if (!device?.push_uuid || !device.push_token) return false;
+      .where("device_identifier", "=", deviceIdentifier);
+    const initial = await deviceQuery.executeTakeFirst();
+    if (!initial?.push_uuid || !initial.push_token) return false;
     const memberships = await db
       .selectFrom("org_members")
       .select("org_id")
       .where("user_id", "=", userId)
       .where("status", "=", "confirmed")
       .execute();
-    const registered = await registerPushDevice(env, {
-      deviceId: device.push_uuid,
-      pushToken: device.push_token,
-      userId,
-      type: device.type,
-      identifier: deviceIdentifier,
-      organizationIds: memberships.map(({ org_id }) => org_id),
-    });
-    if (!registered) return false;
-    const current = await db
-      .selectFrom("devices")
-      .select("push_uuid")
-      .where("user_id", "=", userId)
-      .where("device_identifier", "=", deviceIdentifier)
-      .executeTakeFirst();
-    if (current?.push_uuid === device.push_uuid) return true;
-    // Token clearing or device removal can finish while the upstream request
-    // is in flight. Remove the old registration after the relay has created it.
-    await unregisterPushDevice(env, device.push_uuid);
+    const organizationIds = memberships.map(({ org_id }) => org_id);
+    // A delayed relay response can arrive after another request registers a
+    // new token under the same ID. Reconcile changed data with bounded work
+    // so the client can retry if updates continue racing the relay.
+    let device = initial;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { push_uuid: deviceId, push_token: pushToken, type } = device;
+      if (!deviceId || !pushToken) return false;
+      const registered = await registerPushDevice(env, {
+        deviceId,
+        pushToken,
+        userId,
+        type,
+        identifier: deviceIdentifier,
+        organizationIds,
+      });
+      if (!registered) return false;
+      const current = await deviceQuery.executeTakeFirst();
+      if (!current || current.push_uuid !== deviceId) {
+        // Clearing or removal may have completed before the relay wrote
+        // this registration. Remove only the superseded ID.
+        await unregisterPushDevice(env, deviceId);
+        return false;
+      }
+      if (current.push_token === pushToken && current.type === type) return true;
+      device = current;
+    }
     return false;
   } finally {
     await db.destroy();

@@ -212,7 +212,7 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
     );
   });
 
-  test("retries mobile push registration and removes late registrations after clearing", async () => {
+  test("retries mobile push registration and reconciles late relay responses", async () => {
     const originalFetch = globalThis.fetch;
     const previousInstallationId = context.bindings.PUSH_INSTALLATION_ID;
     const previousInstallationKey = context.bindings.PUSH_INSTALLATION_KEY;
@@ -221,9 +221,12 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
     vi.stubGlobal("caches", { default: null });
     const registrations: { deviceId: string; pushToken: string }[] = [];
     const deletions: { id: string }[] = [];
-    const relayDevices = new Set<string>();
-    const registrationStarted = Promise.withResolvers<string>();
-    const finishRegistration = Promise.withResolvers<void>();
+    const relayDevices = new Map<string, string>();
+    let paused: {
+      token: string;
+      started: PromiseWithResolvers<string>;
+      finish: PromiseWithResolvers<void>;
+    } | null = null;
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async (input, init) => {
@@ -241,11 +244,11 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
           registrations.push(registration);
           if (registrations.length === 1)
             return new Response(null, { status: 503 });
-          if (registration.pushToken === "slow-registration") {
-            registrationStarted.resolve(registration.deviceId);
-            await finishRegistration.promise;
+          if (paused?.token === registration.pushToken) {
+            paused.started.resolve(registration.deviceId);
+            await paused.finish.promise;
           }
-          relayDevices.add(registration.deviceId);
+          relayDevices.set(registration.deviceId, registration.pushToken);
           return new Response(null, { status: 200 });
         }
         if (url === "https://push.bitwarden.com/push/delete") {
@@ -293,29 +296,47 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
         { push_token: null, push_uuid: null },
       );
 
-      const slowResponse = register("slow-registration");
-      try {
-        const oldId = await Promise.race([
-          registrationStarted.promise,
-          slowResponse.then((result) => {
-            throw new Error(
-              `Slow relay registration finished early with HTTP ${result.status}`,
-            );
-          }),
-        ]);
-        assert.equal((await clear()).status, 200);
-        assert.equal((await register("replacement-token")).status, 200);
-        const replacement = registrations.at(-1);
-        assert.ok(replacement);
-        assert.notEqual(replacement.deviceId, oldId);
-        finishRegistration.resolve();
-        assert.equal((await slowResponse).status, 502);
-        assert.deepEqual([...relayDevices], [replacement.deviceId]);
-        assert.equal(deletions.filter(({ id }) => id === oldId).length, 2);
-        assert.equal((await clear()).status, 200);
-      } finally {
-        finishRegistration.resolve();
-        await slowResponse;
+      for (const clearBeforeReplacing of [false, true]) {
+        const old = {
+          token: "slow-registration",
+          started: Promise.withResolvers<string>(),
+          finish: Promise.withResolvers<void>(),
+        };
+        paused = old;
+        const slowResponse = register(old.token);
+        try {
+          const oldId = await Promise.race([
+            old.started.promise,
+            slowResponse.then((result) => {
+              throw new Error(
+                `Slow relay registration finished early with HTTP ${result.status}`,
+              );
+            }),
+          ]);
+          if (clearBeforeReplacing) assert.equal((await clear()).status, 200);
+          assert.equal((await register("replacement-token")).status, 200);
+          const replacement = registrations.at(-1);
+          assert.ok(replacement);
+          assert.equal(replacement.deviceId !== oldId, clearBeforeReplacing);
+          old.finish.resolve();
+          assert.equal(
+            (await slowResponse).status,
+            clearBeforeReplacing ? 502 : 200,
+          );
+          assert.deepEqual(
+            [...relayDevices],
+            [[replacement.deviceId, "replacement-token"]],
+          );
+          assert.equal(
+            deletions.filter(({ id }) => id === oldId).length,
+            clearBeforeReplacing ? 2 : 0,
+          );
+          assert.equal((await clear()).status, 200);
+        } finally {
+          old.finish.resolve();
+          await slowResponse;
+          paused = null;
+        }
       }
     } finally {
       fetchMock.mockRestore();
