@@ -242,6 +242,9 @@ Core scope includes:
   24 hours, at least 24 hours after the request or previous reminder.
   A grantor can revoke an approved request while keeping the contact. A later
   approval issues fresh attachment links for the new request.
+  Requesting, approving or rejecting access updates both accounts' sync
+  revisions in the same transaction as the grant. These operations and account
+  takeover require an active device session when the change is committed.
   With transactional email configured, contacts accept an email invitation
   before the grantor confirms access. New contacts can register when policy
   permits. Pending invitations can be reissued after a backup restore.

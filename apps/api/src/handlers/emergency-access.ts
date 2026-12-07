@@ -13,7 +13,7 @@ import {
 } from "../schemas/emergency-access";
 import { notifyRevokedAccountSessions } from "../services/account-logout";
 import { safeWriteAuditEvent } from "../services/audit";
-import { hashPasswordServer } from "../services/auth";
+import { hashPasswordServer, sessionIdentityQuery } from "../services/auth";
 import { cipherToResponse } from "../services/ciphers/presentation";
 import * as attachmentsDb from "../services/db/attachments";
 import {
@@ -414,32 +414,66 @@ export const updateEmergencyContact = factory.createHandlers(
   },
 );
 
-export const initiateEmergencyAccess = factory.createHandlers(async (c) => {
+async function transitionEmergencyAccess(
+  c: Context<HonoEnv>,
+  actor: "grantor_id" | "grantee_id",
+  previousStatuses: readonly number[],
+  status: number,
+) {
   const user = c.get("user");
   const db = c.get("db");
   const timestamp = now();
-  const [changed] = await c.get("dbDialect").batch([
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+  const eligible = db
+    .selectFrom("emergency_access")
+    .where("id", "=", c.req.param("id") ?? "")
+    .where(actor, "=", user.id)
+    .where("status", "in", previousStatuses)
+    .where(({ exists }) => exists(session));
+  const [, changed] = await c.get("dbDialect").batch([
+    sql`
+      WITH affected AS ${eligible.select(["grantor_id", "grantee_id"])}
+      INSERT INTO user_revisions (user_id, revision_date)
+      SELECT grantor_id, ${timestamp} FROM affected
+      UNION
+      SELECT grantee_id, ${timestamp} FROM affected WHERE true
+      ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
+        user_revisions.revision_date + 1, excluded.revision_date
+      )
+    `.compile(db),
     db
       .updateTable("emergency_access")
       .set({
-        status: Status.Initiated,
-        recovery_initiated_at: timestamp,
-        recovery_reminded_at: null,
+        status,
+        recovery_initiated_at:
+          status === Status.Initiated
+            ? timestamp
+            : status === Status.Approved
+              ? sql`recovery_initiated_at`
+              : null,
+        ...(status === Status.Initiated && { recovery_reminded_at: null }),
         updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
       })
-      .where("id", "=", String(c.req.param("id") ?? ""))
-      .where("grantee_id", "=", user.id)
-      .where("status", "=", Status.Confirmed),
-    revisionQuery(db, user.id, timestamp),
+      .where("id", "in", eligible.select("id"))
+      .returningAll(),
   ]);
-  if (changed.numAffectedRows !== 1n)
+  return changed.rows[0];
+}
+
+export const initiateEmergencyAccess = factory.createHandlers(async (c) => {
+  const row = await transitionEmergencyAccess(
+    c,
+    "grantee_id",
+    [Status.Confirmed],
+    Status.Initiated,
+  );
+  if (!row)
     return errorResponse(
       "Emergency access is not confirmed or was already requested.",
       409,
     );
-  const row = await getAccess(db, String(c.req.param("id") ?? ""));
-  if (!row) return errorResponse("Emergency access not found.", 404);
-  await db.executeQuery(revisionQuery(db, row.grantor_id, timestamp));
+  const user = c.get("user");
+  const db = c.get("db");
   await safeWriteAuditEvent(db, {
     actorUserId: user.id,
     action: "emergency_access.request",
@@ -467,47 +501,19 @@ export const initiateEmergencyAccess = factory.createHandlers(async (c) => {
 });
 
 async function decide(c: Context<HonoEnv>, approved: boolean) {
-  const user = c.get("user");
-  const db = c.get("db");
-  const timestamp = now();
-  const id = String(c.req.param("id") ?? "");
-  const next = approved ? Status.Approved : Status.Confirmed;
-  const eligible = db
-    .selectFrom("emergency_access")
-    .where("id", "=", id)
-    .where("grantor_id", "=", user.id)
-    .where(
-      "status",
-      "in",
-      approved ? [Status.Initiated] : [Status.Initiated, Status.Approved],
-    );
-  const [, changed] = await c.get("dbDialect").batch([
-    sql`
-      WITH affected AS ${eligible.select(["grantor_id", "grantee_id"])}
-      INSERT INTO user_revisions (user_id, revision_date)
-      SELECT grantor_id, ${timestamp} FROM affected
-      UNION
-      SELECT grantee_id, ${timestamp} FROM affected WHERE true
-      ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
-        user_revisions.revision_date + 1, excluded.revision_date
-      )
-    `.compile(db),
-    db
-      .updateTable("emergency_access")
-      .set({
-        status: next,
-        recovery_initiated_at: approved ? sql`recovery_initiated_at` : null,
-        updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
-      })
-      .where("id", "in", eligible.select("id"))
-      .returningAll(),
-  ]);
-  const row = changed.rows[0];
+  const row = await transitionEmergencyAccess(
+    c,
+    "grantor_id",
+    approved ? [Status.Initiated] : [Status.Initiated, Status.Approved],
+    approved ? Status.Approved : Status.Confirmed,
+  );
   if (!row)
     return errorResponse(
       "There is no emergency access request to change.",
       409,
     );
+  const user = c.get("user");
+  const db = c.get("db");
   await safeWriteAuditEvent(db, {
     actorUserId: user.id,
     action: approved ? "emergency_access.approve" : "emergency_access.reject",
@@ -772,6 +778,7 @@ export const takeoverEmergencyAccessPassword = factory.createHandlers(
     const stamp = crypto.randomUUID();
     const timestamp = now();
     const hash = await hashPasswordServer(clientHash, grantor.email);
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const takeoverCommitted = sql<boolean>`EXISTS (
       SELECT 1 FROM users WHERE id = ${access.grantor_id} AND security_stamp = ${stamp}
     )`;
@@ -793,6 +800,7 @@ export const takeoverEmergencyAccessPassword = factory.createHandlers(
         .where("security_stamp", "=", grantor.security_stamp)
         .where("status", "=", "active")
         .where("deletion_requested_at", "is", null)
+        .where(({ exists }) => exists(session))
         .where(({ exists, selectFrom }) =>
           exists(
             selectFrom("emergency_access")

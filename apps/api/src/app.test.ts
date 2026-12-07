@@ -161,6 +161,7 @@ describe("Edgewarden API", () => {
       return memberAccessToken;
     },
     memberEmail: MEMBER_EMAIL,
+    masterPasswordHash: MASTER_PASSWORD_HASH,
     request,
   });
   registerSendScenarios({

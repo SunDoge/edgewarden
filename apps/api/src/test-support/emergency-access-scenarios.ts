@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { createDatabase } from "../middleware/db";
 import {
   buildBackupArchive,
   parseBackupArchive,
 } from "../services/backup/archive";
+import { D1Dialect } from "../services/db/d1-dialect";
 import { remindDueEmergencyAccess } from "../services/emergency-access-recovery";
 import {
   runMaintenance,
@@ -18,6 +19,7 @@ interface Context {
   readonly accessToken: string;
   readonly memberAccessToken: string;
   readonly memberEmail: string;
+  readonly masterPasswordHash: string;
   request: (path: string, init?: RequestInit) => Promise<Response>;
 }
 
@@ -90,11 +92,34 @@ export function registerEmergencyAccessScenarios(context: Context): void {
       },
     );
     assert.equal(confirm.status, 200, await confirm.text());
+    const revisions = () =>
+      Promise.all(
+        [grantorAuth, granteeAuth].map(async (headers) => {
+          const response = await context.request(
+            "/api/accounts/revision-date",
+            {
+              headers,
+            },
+          );
+          assert.equal(response.status, 200);
+          return response.json<number>();
+        }),
+      );
+    const before = await revisions();
     const initiate = await context.request(
       `/api/emergency-access/${id}/initiate`,
       { method: "POST", headers: granteeAuth },
     );
     assert.equal(initiate.status, 200, await initiate.text());
+    const after = await revisions();
+    assert.ok(after[0] > before[0]);
+    assert.ok(after[1] > before[1]);
+    const duplicate = await context.request(
+      `/api/emergency-access/${id}/initiate`,
+      { method: "POST", headers: granteeAuth },
+    );
+    assert.equal(duplicate.status, 409);
+    assert.deepEqual(await revisions(), after);
     const createdCipher = await context.request("/api/ciphers", {
       method: "POST",
       headers: grantorAuth,
@@ -421,11 +446,15 @@ export function registerEmergencyAccessScenarios(context: Context): void {
         ),
     ]);
 
-    const request = (action: string, data?: unknown) =>
+    const request = (
+      action: string,
+      data?: unknown,
+      token = context.memberAccessToken,
+    ) =>
       context.request(`/api/emergency-access/${id}/${action}`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${context.memberAccessToken}`,
+          authorization: `Bearer ${token}`,
           "content-type": "application/json",
         },
         body: data === undefined ? undefined : JSON.stringify(data),
@@ -482,6 +511,49 @@ export function registerEmergencyAccessScenarios(context: Context): void {
           ),
         );
       assert.deepEqual(await pendingState(), [1, 1, 1, 1]);
+      const deviceIdentifier = crypto.randomUUID();
+      const login = await context.request("/identity/connect/token", {
+        method: "POST",
+        body: new URLSearchParams({
+          grant_type: "password",
+          username: context.memberEmail,
+          password: context.masterPasswordHash,
+          deviceIdentifier,
+          deviceType: "0",
+        }),
+      });
+      assert.equal(login.status, 200, await login.clone().text());
+      const { access_token } = await login.json<{ access_token: string }>();
+      const executeBatch = D1Dialect.prototype.batch;
+      let revoked = false;
+      const batch = vi
+        .spyOn(D1Dialect.prototype, "batch")
+        .mockImplementation(async function (this: D1Dialect, queries) {
+          const first = queries[0];
+          const statement = first && ("sql" in first ? first : first.compile());
+          if (!revoked && statement?.sql.startsWith('update "users"')) {
+            revoked = true;
+            await db
+              .prepare(
+                "UPDATE devices SET session_stamp = ? WHERE device_identifier = ?",
+              )
+              .bind(crypto.randomUUID(), deviceIdentifier)
+              .run();
+          }
+          return executeBatch.call(this, queries);
+        });
+      try {
+        const rejected = await request(
+          "password",
+          { authenticationData, unlockData },
+          access_token,
+        );
+        assert.ok(revoked, "Takeover did not reach the account write");
+        assert.equal(rejected.status, 409, await rejected.text());
+        assert.deepEqual(await pendingState(), [1, 1, 1, 1]);
+      } finally {
+        batch.mockRestore();
+      }
       const changed = await request("password", {
         authenticationData,
         unlockData,
