@@ -303,8 +303,10 @@ Core scope includes:
   Vault sync includes enabled global rules. The settings endpoint also shows
   disabled rules and returns the saved custom groups for editing. Sync expands
   matches using the enabled rules. Edits send a settings refresh notification.
-  An explicit `null` clears the corresponding setting. Partial updates preserve
-  omitted settings and verify the requesting session when committing.
+  An explicit `null` clears the corresponding setting. Changes from official
+  clients apply to active custom groups and preserve disabled Edgewarden
+  groups. Enabling a matching group replaces its disabled copy. Partial updates
+  preserve omitted settings and verify the requesting session when committing.
 - Bitwarden JSON import and export. Unencrypted and password-protected JSON are
   supported; password-protected files support PBKDF2-SHA256 and Argon2id.
   Edgewarden Web can transfer personal vaults with either account key format.

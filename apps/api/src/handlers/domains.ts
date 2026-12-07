@@ -93,6 +93,7 @@ const updateDomainsHandler = async (
   ]);
 
   const patch: domainSettingsDb.DomainSettingsPatch = {};
+  let activeGroups: string[][] | undefined;
   if (
     customEquivalentDomainsRaw !== undefined ||
     equivalentDomainsRaw !== undefined
@@ -106,6 +107,8 @@ const updateDomainsHandler = async (
     patch.equivalent_domains = JSON.stringify(
       customRulesToActiveEquivalentDomains(rules),
     );
+    if (customEquivalentDomainsRaw === undefined)
+      activeGroups = rules.map(({ domains }) => domains);
   }
   if (excludedGlobalEquivalentDomainsRaw !== undefined) {
     patch.excluded_global_equivalent_domains = JSON.stringify(
@@ -124,6 +127,7 @@ const updateDomainsHandler = async (
           user.id,
           patch,
           timestamp,
+          activeGroups,
         ),
       ]);
     return c.json(domainsResponse(saved.rows[0] ?? null));

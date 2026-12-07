@@ -9,6 +9,11 @@ import { createBackupRestoreFixture } from "./test-support/backup-restore-fixtur
 
 type Domains = {
   equivalentDomains: string[][];
+  customEquivalentDomains: {
+    id: string;
+    domains: string[];
+    excluded: boolean;
+  }[];
   globalEquivalentDomains: { type: number; excluded: boolean }[];
 };
 
@@ -108,6 +113,70 @@ test("returns editable groups for rows saved without extended custom domain sett
     .bind(account.userId, JSON.stringify(groups), Math.floor(Date.now() / 1000))
     .run();
   expect((await read()).equivalentDomains).toEqual(groups);
+});
+
+test("official saves preserve hidden custom rules until the same group is enabled", async () => {
+  const { put, read, sync } = await fixture();
+  const disabled = {
+    id: "paused-apple-rule",
+    domains: ["apple.com", "example.org"],
+    excluded: true,
+  };
+  await expectJson<Domains>(
+    await put({
+      customEquivalentDomains: [disabled, { domains: equivalentDomains[0] }],
+    }),
+  );
+
+  const cleared = await expectJson<Domains>(
+    await put({
+      equivalentDomains: null,
+      excludedGlobalEquivalentDomains: [1],
+    }),
+  );
+  expect(cleared.equivalentDomains).toEqual([]);
+  expect(cleared.customEquivalentDomains).toEqual([disabled]);
+  expect((await sync()).equivalentDomains).toEqual([]);
+
+  const enabled = await expectJson<Domains>(
+    await put({ equivalentDomains: [[...disabled.domains].reverse()] }),
+  );
+  expect(enabled.customEquivalentDomains).toEqual([
+    expect.objectContaining({
+      domains: [...disabled.domains].reverse(),
+      excluded: false,
+    }),
+  ]);
+  expect(await read()).toEqual(enabled);
+});
+
+test("an official save retains a disabled custom rule committed by another client", async () => {
+  const { put, read } = await fixture();
+  const disabled = {
+    id: "paused-rule",
+    domains: ["one.example", "two.example"],
+    excluded: true,
+  };
+  const executeBatch = D1Dialect.prototype.batch;
+  const updateFirst = vi
+    .spyOn(D1Dialect.prototype, "batch")
+    .mockImplementationOnce(async function (this: D1Dialect, queries) {
+      await expectJson<Domains>(
+        await put({ customEquivalentDomains: [disabled] }),
+      );
+      return executeBatch.call(this, queries);
+    });
+  try {
+    const saved = await expectJson<Domains>(await put({ equivalentDomains }));
+    expect(updateFirst).toHaveBeenCalled();
+    expect(saved.equivalentDomains).toEqual(equivalentDomains);
+    expect(saved.customEquivalentDomains).toContainEqual(disabled);
+    expect(await read()).toEqual(saved);
+    await expectJson<Domains>(await put({ customEquivalentDomains: null }));
+    expect((await read()).customEquivalentDomains).toEqual([]);
+  } finally {
+    updateFirst.mockRestore();
+  }
 });
 
 test("concurrent partial updates to distinct domain settings are both saved", async () => {
