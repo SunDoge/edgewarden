@@ -51,6 +51,18 @@ block an already issued download link while leaving the member's personal
 vault accessible. Restoration must return the original read-only grant and
 allow the CLI to decrypt and download the original attachment again.
 
+To verify a writable collection grant with hidden passwords, run the same
+fixture with the newer official CLI:
+
+```sh
+mise exec bitwarden@2026.11.1 -- pnpm test:compat:bw:local --organization-hidden-passwords
+```
+
+The member's `bw list items` and `bw get item` must hide the password, TOTP
+key, password history, and hidden custom field values. The member can update
+the notes. The owner must see that edit and retain the original values and
+password history after syncing.
+
 ### Two-step login
 
 ```sh

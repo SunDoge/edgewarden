@@ -46,11 +46,12 @@ type BwItem = {
   notes?: string | null;
   login?: {
     username?: string;
-    password?: string;
+    password?: string | null;
     totp?: string | null;
     uris?: Array<{ match?: number | null; uri?: string }>;
   };
-  fields?: Array<{ name?: string; value?: string; type?: number }>;
+  fields?: Array<{ name?: string; value?: string | null; type?: number }>;
+  passwordHistory?: Array<{ password: string; lastUsedDate: string }>;
   attachments?: Array<{ id: string; fileName: string }>;
   deletedDate?: string | null;
   archivedDate?: string | null;
@@ -274,6 +275,9 @@ async function verifyOrganization(
   orgId: string,
   memberEmail: string,
 ) {
+  const checkHiddenPasswords = process.argv.includes(
+    "--organization-hidden-passwords",
+  );
   step("验证组织集合权限和跨成员同步");
   const options = { session, quiet: true };
   const orgArg = ["--organizationid", orgId];
@@ -316,8 +320,36 @@ async function verifyOrganization(
   const addNote = (name: string) =>
     createItem({ type: 2, name, secureNote: { type: 0 } });
   const { id: hiddenItem } = await addNote("Owner only note");
-  await bw(["move", hiddenItem, orgId, encode([privateCollection.id])], options);
-  const { id: visibleItem } = await addNote("Shared note");
+  await bw(
+    ["move", hiddenItem, orgId, encode([privateCollection.id])],
+    options,
+  );
+  const sharedName = checkHiddenPasswords
+    ? "Shared restricted login"
+    : "Shared note";
+  const hiddenField = {
+    name: "Fixture recovery field",
+    value: crypto.randomUUID(),
+    type: 1,
+  };
+  const visibleField = {
+    name: "Fixture label",
+    value: "visible field",
+    type: 0,
+  };
+  const login = {
+    username: "fixture-member",
+    password: crypto.randomUUID(),
+    totp: "JBSWY3DPEHPK3PXP",
+  };
+  const { id: visibleItem } = checkHiddenPasswords
+    ? await createItem({
+        type: 1,
+        name: sharedName,
+        login,
+        fields: [hiddenField, visibleField],
+      })
+    : await addNote(sharedName);
   const fileName = "organization-sharing-smoke.bin";
   const source = join(appDataDirectory, fileName);
   const originalBytes = crypto.getRandomValues(new Uint8Array(4096));
@@ -350,11 +382,7 @@ async function verifyOrganization(
   await memberSync();
   const memberItems = await listMemberItems();
   assertEqual(memberItems.length, 1, "Restricted member item count");
-  assertEqual(
-    memberItems[0].name,
-    "Shared note",
-    "Member decrypted shared item",
-  );
+  assertEqual(memberItems[0].name, sharedName, "Member decrypted shared item");
   assertEqual(
     memberItems[0].id,
     visibleItem,
@@ -429,6 +457,101 @@ async function verifyOrganization(
     "edited by organization member",
     "Organization item edit synced",
   );
+
+  if (checkHiddenPasswords) {
+    step("验证官方 CLI 隐藏密码、TOTP 和敏感字段，并保留备注编辑能力");
+    const replacementPassword = crypto.randomUUID();
+    const original = await getItem(visibleItem);
+    await bw(
+      [
+        "edit",
+        "item",
+        visibleItem,
+        encode({
+          ...original,
+          login: { ...original.login, password: replacementPassword },
+        }),
+      ],
+      options,
+    );
+    const beforeRestriction = await getItem(visibleItem);
+    assert(
+      beforeRestriction.passwordHistory?.some(
+        ({ password }) => password === login.password,
+      ),
+      "Owner's password change did not generate a history entry",
+    );
+    await editCollection([{ ...grant, readOnly: false, hidePasswords: true }]);
+    await memberSync();
+    const restricted = (await listMemberItems()).find(
+      ({ id }) => id === visibleItem,
+    );
+    assert(restricted, "CLI did not sync the restricted login");
+    const memberView = await getItem(
+      visibleItem,
+      verificationSession,
+      verificationDirectory,
+    );
+    for (const view of [restricted, memberView]) {
+      assertEqual(
+        view.login?.username,
+        login.username,
+        "Restricted username visibility",
+      );
+      assertEqual(
+        view.login?.password ?? null,
+        null,
+        "Restricted password visibility",
+      );
+      assertEqual(view.login?.totp ?? null, null, "Restricted TOTP visibility");
+      assertEqual(
+        view.fields?.find(({ name }) => name === hiddenField.name)?.value ??
+          null,
+        null,
+        "Restricted hidden field visibility",
+      );
+      assertEqual(
+        view.fields?.find(({ name }) => name === visibleField.name)?.value,
+        visibleField.value,
+        "Restricted public field visibility",
+      );
+      assertEqual(
+        view.passwordHistory?.length ?? 0,
+        0,
+        "Restricted password history visibility",
+      );
+    }
+    const editedNotes = "Notes updated without access to hidden fields";
+    await bw(
+      [
+        "edit",
+        "item",
+        visibleItem,
+        encode({ ...memberView, notes: editedNotes }),
+      ],
+      memberOptions,
+    );
+    await sync();
+    const edited = await getItem(visibleItem);
+    assertEqual(edited.notes, editedNotes, "Member edit synced to owner");
+    assertEqual(
+      edited.login?.password,
+      replacementPassword,
+      "Member edit preserved the password",
+    );
+    assertEqual(edited.login?.totp, login.totp, "Member edit preserved TOTP");
+    assertEqual(
+      edited.fields?.find(({ name }) => name === hiddenField.name)?.value,
+      hiddenField.value,
+      "Member edit preserved the hidden field",
+    );
+    assertEqual(
+      JSON.stringify(edited.passwordHistory),
+      JSON.stringify(beforeRestriction.passwordHistory),
+      "Member edit preserved password history",
+    );
+    step("CLI 隐藏敏感字段，备注修改同步到了所有者并保留原有敏感数据");
+  }
 
   await editCollection([]);
   await memberSync();
@@ -756,8 +879,19 @@ async function verifyVault() {
     return;
   }
   const { BW_COMPAT_ORG_ID, BW_COMPAT_MEMBER_EMAIL } = process.env;
+  const checkHiddenPasswords = process.argv.includes(
+    "--organization-hidden-passwords",
+  );
+  if (checkHiddenPasswords)
+    assert(
+      BW_COMPAT_ORG_ID &&
+        BW_COMPAT_MEMBER_EMAIL &&
+        new URL(server).hostname === "127.0.0.1",
+      "Hidden-password testing requires an isolated local organization fixture",
+    );
   if (BW_COMPAT_ORG_ID && BW_COMPAT_MEMBER_EMAIL)
     await verifyOrganization(server, BW_COMPAT_ORG_ID, BW_COMPAT_MEMBER_EMAIL);
+  if (checkHiddenPasswords) return;
   if (process.argv.includes("--api-key"))
     await verifyPersonalApiKey(server, email, password);
 

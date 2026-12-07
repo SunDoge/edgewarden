@@ -271,7 +271,10 @@ Basic organization support includes:
 - Creating, renaming, and deleting collections.
 - Granting a member access to selected collections, including read-only and
   hide-passwords permissions. Official clients can view and edit these
-  assignments from the collection editor. Saving a name without assignments
+  assignments from the collection editor. Hide-passwords is a client display
+  permission. Members with access to the collection still receive the encrypted
+  item and the organization key, so a compatible official client can autofill
+  the credential. Saving a name without assignments
   preserves existing access. Bulk assignment adds or updates only the
   members in the request. Bulk deletion is atomic and requires every
   active or recoverable item to retain at least one collection.
