@@ -30,6 +30,7 @@ import {
   type LocalAccountFixture,
   openLocalAccount,
 } from "./bw-local-account-fixture.ts";
+import { websitePasskey } from "./bw-browser-passkey-smoke.ts";
 
 async function encryptedLogin(
   name: string,
@@ -211,13 +212,22 @@ export async function verifyBrowserExtension(
   {
     verifyNewDevice = false,
     verifyDeviceLogin = false,
-  }: { verifyNewDevice?: boolean; verifyDeviceLogin?: boolean } = {},
+    verifyWebsitePasskey = false,
+  }: {
+    verifyNewDevice?: boolean;
+    verifyDeviceLogin?: boolean;
+    verifyWebsitePasskey?: boolean;
+  } = {},
 ) {
   const url = new URL(server);
   assert(url.protocol === "https:" && url.hostname === "127.0.0.1");
   assert(
     !verifyNewDevice || !verifyDeviceLogin,
     "Run new-device email verification and known-device login separately",
+  );
+  assert(
+    !verifyWebsitePasskey || (!verifyNewDevice && !verifyDeviceLogin),
+    "Run the website passkey probe separately from the device login probes",
   );
   const extensionDirectory = process.env.BW_BROWSER_EXTENSION;
   const playwright = process.env.BW_PLAYWRIGHT_PACKAGES;
@@ -244,6 +254,8 @@ export async function verifyBrowserExtension(
     .update(cert.publicKey.export({ type: "spki", format: "der" }))
     .digest("base64");
   const fixtureUrl = new URL("/__browser-extension-fixture.html", server).href;
+  const passkeySite = new URL(fixtureUrl);
+  passkeySite.hostname = "localhost";
   const fixtureName = "Edgewarden browser login fixture";
   const fixtureUsername = "fixture-user";
   const fixturePassword = crypto.randomUUID();
@@ -278,7 +290,7 @@ export async function verifyBrowserExtension(
         fixtureName,
         fixtureUsername,
         fixturePassword,
-        fixtureUrl,
+        verifyWebsitePasskey ? passkeySite.href : fixtureUrl,
         vaultKey,
       ),
     ),
@@ -288,6 +300,7 @@ export async function verifyBrowserExtension(
     200,
     "Cannot create the encrypted login fixture",
   );
+  const originalCipher = await created.json();
   const deviceEmail = verifyNewDevice
     ? await createNewDeviceEmailFixture(url, email, token, masterPasswordHash)
     : null;
@@ -418,7 +431,7 @@ export async function verifyBrowserExtension(
           .getByRole("button", {
             name: /log in with master password|^log in$/i,
           })
-          .click();
+          .press("Enter");
       }
       if (deviceEmail) {
         const verificationCode = page.locator("#verificationCode");
@@ -468,6 +481,39 @@ export async function verifyBrowserExtension(
           }
         }, `The extension did not reopen to ${path} after restarting`);
         page.setDefaultTimeout(15_000);
+      }
+
+      if (verifyWebsitePasskey) {
+        const website = websitePasskey(context, passkeySite, fixtureName);
+        const passkey = await website.register();
+        const response = await fetch(
+          new URL(`/api/ciphers/${originalCipher.id}`, server),
+          {
+            headers: { authorization: `Bearer ${token}` },
+          },
+        );
+        assert.equal(response.status, 200);
+        const updatedCipher = await response.json();
+        assert.notEqual(
+          updatedCipher.revisionDate,
+          originalCipher.revisionDate,
+        );
+        assert(
+          !JSON.stringify(updatedCipher).includes(passkey.id),
+          "The server returned a plaintext passkey credential identifier",
+        );
+        if (vaultKey.algorithm === "legacy")
+          assert.equal(updatedCipher.login?.fido2Credentials?.length, 1);
+        else assert.notEqual(updatedCipher.data, originalCipher.data);
+        console.log(
+          "[bw extension] Stored a website passkey on an encrypted login item",
+        );
+        await changePasswordAndSignBackIn();
+        await website.authenticate(passkey);
+        console.log(
+          "[bw extension] Signed a fresh website challenge after restoring the passkey from sync",
+        );
+        return;
       }
 
       await page
@@ -651,7 +697,7 @@ export async function verifyBrowserExtension(
         "[bw extension] Created, edited, and moved an item to the trash",
       );
 
-      if (!verifyNewDevice) {
+      async function changePasswordAndSignBackIn() {
         const nextPassword = `Fixture-${crypto.randomUUID()}`;
         const masterKey = await deriveMasterKey(nextPassword, email, 600_000);
         const nextHash = await deriveMasterPasswordHash(
@@ -713,6 +759,8 @@ export async function verifyBrowserExtension(
           "[bw extension] Signed out after a remote password change and decrypted the vault after signing in again",
         );
       }
+
+      if (!verifyNewDevice) await changePasswordAndSignBackIn();
     } finally {
       await context.close();
     }

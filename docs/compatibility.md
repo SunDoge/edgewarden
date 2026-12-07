@@ -163,6 +163,14 @@ separate authenticated device using the request's public key. The extension
 must then sign in and decrypt the synced item.
 Combine with `--browser-extension-v2` for a V2 account.
 
+Use `--browser-extension-website-passkey` to register a passkey on a local
+website through the extension and save it to an encrypted login item. The
+probe signs the extension out by changing the fixture account's master
+password on another device. After signing back in and syncing, the extension
+must answer a fresh WebAuthn challenge. The probe checks the credential ID,
+origin, relying-party hash, and signature against the original public key.
+Combine with `--browser-extension-v2` for a V2 account.
+
 Use `--browser-extension-new-device` to exercise email verification with the
 same extension. The isolated Worker enables verification and captures test
 mail through Wrangler Local Explorer. The extension must show the code prompt,
@@ -253,7 +261,7 @@ Run these checks against staging before publishing a release:
 | Client | Required checks |
 | --- | --- |
 | `bw` CLI | Run the automated smoke test above |
-| Browser extension | Run the Chromium password, device-login, and new-device verification modes with V1 and V2 accounts. Check lock/unlock, sync, create/edit/delete, autofill, attachments, and automatic sign-out after a password change. |
+| Browser extension | Run the Chromium password, device-login, new-device verification, and website passkey modes with V1 and V2 accounts. Check lock/unlock, sync, create/edit/delete, autofill, attachments, and automatic sign-out after a password change. |
 | Desktop | Run both Linux desktop smoke test modes above for password login, TOTP, lock/unlock, sync, and attachments |
 | Android | Run the V1 and V2 Android smoke test modes for password login, sync, SSH-key items, attachment download, TOTP, and recovery |
 | iOS | Password login, sync, attachment download, passkey/2FA |

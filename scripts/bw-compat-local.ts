@@ -36,10 +36,14 @@ const browserExtensionDeviceLogin = process.argv.includes(
 const browserExtensionNewDevice = process.argv.includes(
   "--browser-extension-new-device",
 );
+const browserExtensionWebsitePasskey = process.argv.includes(
+  "--browser-extension-website-passkey",
+);
 const browserExtensionTest =
   browserExtensionV2 ||
   browserExtensionDeviceLogin ||
   browserExtensionNewDevice ||
+  browserExtensionWebsitePasskey ||
   process.argv.includes("--browser-extension");
 const desktopV2 = process.argv.includes("--desktop-v2");
 const desktopTest = desktopV2 || process.argv.includes("--desktop");
@@ -689,6 +693,7 @@ try {
       {
         verifyNewDevice: browserExtensionNewDevice,
         verifyDeviceLogin: browserExtensionDeviceLogin,
+        verifyWebsitePasskey: browserExtensionWebsitePasskey,
       },
     );
   } else if (desktopTest) {
