@@ -1,4 +1,10 @@
-import { type Insertable, type Kysely, type RawBuilder, sql } from "kysely";
+import {
+  type Expression,
+  type Insertable,
+  type Kysely,
+  type RawBuilder,
+  sql,
+} from "kysely";
 import type { DB, WebauthnCredentials } from "../../../types/db";
 import { now } from "../../../utils/time";
 
@@ -114,16 +120,18 @@ export function conditionalAuthenticatorUpdateQuery(
   encryptedRecoveryCode: string,
   securityStamp: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
   return sql`
 		UPDATE users
 		SET totp_secret = ${encryptedSecret},
-		    totp_recovery_code = ${encryptedRecoveryCode},
+		    totp_recovery_code = COALESCE(totp_recovery_code, ${encryptedRecoveryCode}),
 		    security_stamp = ${securityStamp},
 		    updated_at = ${timestamp}
 		WHERE id = ${userId}
 		  AND security_stamp = ${expectedSecurityStamp}
 		  AND totp_secret IS ${expectedSecret}
+		  ${requires ? sql`AND ${requires}` : sql``}
 	`.compile(db);
 }
 

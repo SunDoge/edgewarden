@@ -252,6 +252,9 @@ Core scope includes:
   The official clients and Edgewarden Web can remember a device for 30 days
   after successful two-step login. Remembered devices still authenticate
   normally and require a fresh second factor when trust expires or is revoked.
+  Changing or removing an authenticator preserves the account recovery code.
+  Authenticator changes recheck the requesting device and invalidate
+  outstanding device-login approvals when committed.
   Recovering with a two-step recovery code consumes it once, clears remembered
   two-step devices, signs out existing vault sessions, and invalidates
   outstanding device-login approvals. A device with an approval can finish

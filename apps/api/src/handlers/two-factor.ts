@@ -14,13 +14,18 @@ import {
 } from "../schemas/two-factor";
 import { verifyAccountActionSecret } from "../services/account-action-verification";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
-import { invalidateUserCache, verifyPassword } from "../services/auth";
+import {
+  invalidateUserCache,
+  sessionIdentityQuery,
+  verifyPassword,
+} from "../services/auth";
 import {
   decryptCredential,
   encryptCredential,
 } from "../services/credential-protection";
 import {
   conditionalAuthenticatorUpdateQuery,
+  conditionalPendingAuthRequestDeletionQuery,
   conditionalRefreshTokenDeletionQuery,
   conditionalTwoFactorCredentialDeletionQuery,
   conditionalUserRevisionQuery,
@@ -149,15 +154,24 @@ export const enableAuthenticator = factory.createHandlers(
     const userId = user.id;
     const ts = now();
     const securityStamp = crypto.randomUUID();
-    const recoveryCode = generateRecoveryCode();
+    const storedRecoveryCode = user.totp_recovery_code;
+    const recoveryCode = storedRecoveryCode
+      ? await decryptCredential(
+          storedRecoveryCode,
+          c.env.DATA_ENCRYPTION_SECRET,
+          "totp-recovery",
+        )
+      : generateRecoveryCode();
     const [encryptedSecret, encryptedRecoveryCode] = await Promise.all([
       encryptCredential(key, c.env.DATA_ENCRYPTION_SECRET, "totp-secret"),
-      encryptCredential(
-        recoveryCode,
-        c.env.DATA_ENCRYPTION_SECRET,
-        "totp-recovery",
-      ),
+      storedRecoveryCode ??
+        encryptCredential(
+          recoveryCode,
+          c.env.DATA_ENCRYPTION_SECRET,
+          "totp-recovery",
+        ),
     ]);
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const [changed] = await c.get("dbDialect").batch([
       conditionalAuthenticatorUpdateQuery(
         db,
@@ -168,8 +182,10 @@ export const enableAuthenticator = factory.createHandlers(
         encryptedRecoveryCode,
         securityStamp,
         ts,
+        sql<boolean>`EXISTS ${session}`,
       ),
       conditionalRefreshTokenDeletionQuery(db, userId, securityStamp),
+      conditionalPendingAuthRequestDeletionQuery(db, userId, securityStamp),
       conditionalUserRevisionQuery(db, userId, securityStamp, ts),
       auditEventInsertQuery(
         db,
@@ -224,18 +240,20 @@ export const disableAuthenticator = factory.createHandlers(
     if (!user.totp_secret) return new Response(null, { status: 204 });
     const ts = now();
     const securityStamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const [updated] = await c.get("dbDialect").batch([
       db
         .updateTable("users")
         .set({
           totp_secret: null,
-          ...(user.two_factor_email ? {} : { totp_recovery_code: null }),
           security_stamp: securityStamp,
           updated_at: ts,
         })
         .where("id", "=", user.id)
+        .where(({ exists }) => exists(session))
         .where("totp_secret", "=", user.totp_secret),
       conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
+      conditionalPendingAuthRequestDeletionQuery(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(
         db,
@@ -282,6 +300,7 @@ export const disableTwoFactor = factory.createHandlers(
     const db = c.get("db");
     const ts = now();
     const securityStamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const [updated] = await c.get("dbDialect").batch([
       db
         .updateTable("users")
@@ -294,8 +313,9 @@ export const disableTwoFactor = factory.createHandlers(
           updated_at: ts,
         })
         .where("id", "=", user.id)
-        .where("security_stamp", "=", user.security_stamp),
+        .where(({ exists }) => exists(session)),
       conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
+      conditionalPendingAuthRequestDeletionQuery(db, user.id, securityStamp),
       conditionalTwoFactorCredentialDeletionQuery(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(

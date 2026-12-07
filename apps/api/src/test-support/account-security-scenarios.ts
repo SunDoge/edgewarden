@@ -3008,7 +3008,7 @@ export function registerAccountSecurityScenarios(
         totp_recovery_code: string | null;
       }>();
     assert.equal(stored?.totp_secret, null);
-    assert.equal(stored?.totp_recovery_code, null);
+    assert.ok(stored?.totp_recovery_code);
   });
 
   test("keeps approved device logins pending until account 2FA succeeds", async () => {
