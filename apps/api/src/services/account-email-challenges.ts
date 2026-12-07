@@ -2,6 +2,7 @@ import { type Kysely, type Selectable, sql } from "kysely";
 import type { DB, Users } from "../types/db";
 import { now } from "../utils/time";
 import { generateSixDigitCode } from "../utils/otp-code";
+import { type SessionIdentity, sessionIdentityQuery } from "./auth";
 import { keyedCredentialHash } from "./credential-protection";
 
 type EmailPurpose = "verify" | "change";
@@ -39,6 +40,7 @@ export async function createAccountEmailChallenge(
   db: Kysely<DB>,
   secret: string,
   user: EmailAccount,
+  session: SessionIdentity,
   purpose: EmailPurpose,
   recipient: string,
 ): Promise<string | null> {
@@ -52,14 +54,14 @@ export async function createAccountEmailChallenge(
     token,
   );
   const expiresAt = timestamp + (purpose === "verify" ? 3600 : 900);
+  const activeSession = sessionIdentityQuery(db, session).select("id");
   const result = await sql<{ user_id: string }>`
     INSERT INTO account_email_challenges
       (user_id, purpose, recipient, security_stamp, proof, expires_at, resend_at, attempts)
     SELECT id, ${purpose}, ${recipient}, security_stamp, ${proof}, ${expiresAt},
            ${timestamp + RESEND_INTERVAL_SECONDS}, 0
     FROM users
-    WHERE id = ${user.id} AND email = ${user.email} AND security_stamp = ${user.security_stamp}
-      AND status = 'active' AND deletion_requested_at IS NULL
+    WHERE id = ${user.id} AND email = ${user.email} AND EXISTS ${activeSession}
       AND (${purpose} <> 'verify' OR email_verified = 0)
     ON CONFLICT(user_id, purpose) DO UPDATE SET
       recipient = excluded.recipient,
@@ -96,11 +98,13 @@ export function currentAccountEmailChallenge(
 export async function recordFailedEmailChallenge(
   db: Kysely<DB>,
   user: EmailAccount,
+  session: SessionIdentity,
   purpose: EmailPurpose,
   recipient: string,
   proof: string,
   timestamp: number,
 ) {
+  const activeSession = sessionIdentityQuery(db, session).select("id");
   await db
     .updateTable("account_email_challenges")
     .set((eb) => ({ attempts: eb("attempts", "+", 1) }))
@@ -111,5 +115,6 @@ export async function recordFailedEmailChallenge(
     .where("expires_at", ">", timestamp)
     .where("attempts", "<", MAX_ATTEMPTS)
     .where("proof", "!=", proof)
+    .where(({ exists }) => exists(activeSession))
     .execute();
 }

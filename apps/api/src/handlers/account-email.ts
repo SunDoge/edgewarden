@@ -13,8 +13,15 @@ import {
   currentAccountEmailChallenge,
   recordFailedEmailChallenge,
 } from "../services/account-email-challenges";
-import { notifyAccountLogout } from "../services/account-logout";
-import { hashPasswordServer, verifyPassword } from "../services/auth";
+import {
+  notifyAccountLogout,
+  notifyRevokedAccountSessions,
+} from "../services/account-logout";
+import {
+  hashPasswordServer,
+  sessionIdentityQuery,
+  verifyPassword,
+} from "../services/auth";
 import {
   conditionalRefreshTokenDeletionQuery,
   conditionalUserRevisionQuery,
@@ -47,6 +54,7 @@ export const sendEmailVerification = factory.createHandlers(async (c) => {
     db,
     c.env.JWT_SECRET,
     user,
+    c.get("payload"),
     "verify",
     user.email,
   );
@@ -174,6 +182,7 @@ export const sendChangeEmailToken = factory.createHandlers(
       db,
       c.env.JWT_SECRET,
       user,
+      c.get("payload"),
       "change",
       newEmail,
     );
@@ -211,6 +220,8 @@ export const changeAccountEmail = factory.createHandlers(
     if (newEmail === user.email || isDemoRuntime(c.env)) return invalidToken();
 
     const db = c.get("db");
+    const session = c.get("payload");
+    const activeSession = sessionIdentityQuery(db, session).select("id");
     const newHash = await hashPasswordServer(
       newMasterPasswordHash ?? masterPasswordHash,
       newEmail,
@@ -250,11 +261,9 @@ export const changeAccountEmail = factory.createHandlers(
         .where("id", "=", user.id)
         .where("email", "=", user.email)
         .where("master_password_hash", "=", user.master_password_hash)
-        .where("security_stamp", "=", user.security_stamp)
+        .where(({ exists }) => exists(activeSession))
         .where("account_key_rotation_id", "is", user.account_key_rotation_id)
         .where("user_key_id", "is", user.user_key_id)
-        .where("status", "=", "active")
-        .where("deletion_requested_at", "is", null)
         .where((eb) =>
           eb.exists(
             currentAccountEmailChallenge(
@@ -310,6 +319,7 @@ export const changeAccountEmail = factory.createHandlers(
       await recordFailedEmailChallenge(
         db,
         user,
+        session,
         "change",
         newEmail,
         proof,
@@ -317,7 +327,8 @@ export const changeAccountEmail = factory.createHandlers(
       );
       return invalidToken();
     }
-    notifyAccountLogout(c);
+    if (key) notifyRevokedAccountSessions(c, user.id, user.security_stamp);
+    else notifyAccountLogout(c);
     scheduleTransactionalEmail(c.executionCtx, c.env, () => ({
       to: user.email,
       subject: "Your Edgewarden account email changed",

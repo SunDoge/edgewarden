@@ -185,6 +185,9 @@ Core scope includes:
   an organization requires a confirmed owner or administrator with full
   collection access.
 - Account email verification and changes through the configured mail provider.
+  Both the code request and the final change require an active device session
+  when written. Legacy email changes that rewrap the vault key notify all
+  devices to sign out.
 - Account deletion from the login screen using a confirmation link sent to the
   account’s registered email address. The last active owner of an organization
   must add another owner, transfer ownership, or delete the organization first.

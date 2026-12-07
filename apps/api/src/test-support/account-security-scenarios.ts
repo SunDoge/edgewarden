@@ -1856,7 +1856,11 @@ export function registerAccountSecurityScenarios(
         },
         body: payload === undefined ? undefined : JSON.stringify(payload),
       });
-    const login = (email: string, password = MASTER_PASSWORD_HASH) =>
+    const login = (
+      email: string,
+      password = MASTER_PASSWORD_HASH,
+      deviceIdentifier?: string,
+    ) =>
       request("/identity/connect/token", {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -1864,12 +1868,51 @@ export function registerAccountSecurityScenarios(
           grant_type: "password",
           username: email,
           password,
+          ...(deviceIdentifier ? { deviceIdentifier, deviceType: "0" } : {}),
         }),
       });
     const profile = (token: string) =>
       request("/api/accounts/profile", {
         headers: { authorization: `Bearer ${token}` },
       });
+    const revokeBeforeWrite = async (
+      path: string,
+      body: unknown,
+      statementPrefix: string,
+    ) => {
+      const deviceIdentifier = crypto.randomUUID();
+      const { access_token } = await expectJson<{ access_token: string }>(
+        await login(originalEmail, MASTER_PASSWORD_HASH, deviceIdentifier),
+      );
+      const executeBatch = D1Dialect.prototype.batch;
+      let revoked = false;
+      const batch = vi
+        .spyOn(D1Dialect.prototype, "batch")
+        .mockImplementation(async function (this: D1Dialect, queries) {
+          const first = queries[0];
+          const statement = first && ("sql" in first ? first : first.compile());
+          if (
+            !revoked &&
+            statement?.sql.trimStart().startsWith(statementPrefix)
+          ) {
+            revoked = true;
+            await context.database
+              .prepare(
+                "UPDATE devices SET session_stamp = ? WHERE device_identifier = ?",
+              )
+              .bind(crypto.randomUUID(), deviceIdentifier)
+              .run();
+          }
+          return executeBatch.call(this, queries);
+        });
+      try {
+        const response = await post(path, body, access_token);
+        assert.ok(revoked, "The request did not reach its write");
+        return response;
+      } finally {
+        batch.mockRestore();
+      }
+    };
     try {
       const registered = await post("/api/edgewarden/accounts/register", {
         email: originalEmail,
@@ -1932,6 +1975,13 @@ export function registerAccountSecurityScenarios(
       );
 
       const proof = { masterPasswordHash: MASTER_PASSWORD_HASH, newEmail };
+      const revokedStart = await revokeBeforeWrite(
+        "/api/accounts/email-token",
+        proof,
+        "INSERT INTO account_email_challenges",
+      );
+      assert.equal(revokedStart.status, 200);
+      assert.equal(delivered.length, 1);
       const start = await post(
         "/api/accounts/email-token",
         proof,
@@ -1941,6 +1991,25 @@ export function registerAccountSecurityScenarios(
       assert.equal(delivered[1]?.to, newEmail);
       const code = delivered[1]?.text?.match(/\b\d{6}\b/)?.[0];
       assert.ok(code);
+      for (const token of [code, "incorrect"]) {
+        const revokedChange = await revokeBeforeWrite(
+          "/api/accounts/email",
+          { ...proof, token },
+          'update "users"',
+        );
+        assert.equal(revokedChange.status, 400);
+      }
+      assert.deepEqual(
+        await context.database
+          .prepare(
+            "SELECT attempts FROM account_email_challenges WHERE user_id = ? AND purpose = 'change'",
+          )
+          .bind(verification.userId)
+          .first(),
+        { attempts: 0 },
+      );
+      assert.equal(delivered.length, 2);
+      assert.equal((await profile(session.access_token)).status, 200);
       assert.equal(
         (
           await post(
@@ -1980,7 +2049,11 @@ export function registerAccountSecurityScenarios(
         (await prelogin.json<{ salt: string }>()).salt,
         originalEmail,
       );
-      const after = await login(newEmail);
+      const after = await login(
+        newEmail,
+        MASTER_PASSWORD_HASH,
+        crypto.randomUUID(),
+      );
       assert.equal(after.status, 200, await after.clone().text());
       const changedAccount = await after.json<{
         access_token: string;
@@ -2002,17 +2075,37 @@ export function registerAccountSecurityScenarios(
       );
       const legacyCode = delivered[3]?.text?.match(/\b\d{6}\b/)?.[0];
       assert.ok(legacyCode);
-      const legacyChange = await post(
-        "/api/accounts/email",
-        {
-          ...legacy,
-          token: legacyCode,
-          newMasterPasswordHash: "legacy-new-password-hash",
-          key: "rewrapped-for-legacy-client",
-        },
-        changedAccount.access_token,
-      );
-      assert.equal(legacyChange.status, 200, await legacyChange.clone().text());
+      const broadcasts: unknown[] = [];
+      const originalRealtime = bindings.REALTIME;
+      bindings.REALTIME = {
+        getByName: () => ({
+          fetch: async (_input: RequestInfo, init: RequestInit) => {
+            broadcasts.push(JSON.parse(String(init.body)));
+            return new Response(null, { status: 204 });
+          },
+        }),
+      } as unknown as CloudflareBindings["REALTIME"];
+      try {
+        const legacyChange = await post(
+          "/api/accounts/email",
+          {
+            ...legacy,
+            token: legacyCode,
+            newMasterPasswordHash: "legacy-new-password-hash",
+            key: "rewrapped-for-legacy-client",
+          },
+          changedAccount.access_token,
+        );
+        assert.equal(legacyChange.status, 200, await legacyChange.clone().text());
+        assert.equal(broadcasts.length, 1);
+        assert.equal((broadcasts[0] as { type: string }).type, "logout");
+        assert.equal(
+          (broadcasts[0] as { contextId: string | null }).contextId,
+          null,
+        );
+      } finally {
+        bindings.REALTIME = originalRealtime;
+      }
       const legacyPrelogin = await post(
         "/identity/accounts/prelogin/password",
         { email: legacyEmail },
