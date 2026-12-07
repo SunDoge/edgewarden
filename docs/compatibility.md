@@ -221,6 +221,27 @@ on the V2 fixture. The harness follows the link to
 Edgewarden Web, submits the fixture's recovery code in Chrome, and signs
 back in through the Android app.
 
+## Edgewarden Web smoke test
+
+Build the production web assets and use a separate directory with Playwright
+and its Chromium browser installed.
+
+```sh
+pnpm build
+BW_PLAYWRIGHT_PACKAGES=/path/to/playwright-directory \
+  pnpm test:compat:bw:local --web-vault
+```
+
+Two browser profiles open the same disposable account on an isolated Worker.
+The probe scans a fixture QR image and checks that the saved login shows a
+TOTP code. It cuts the first browser's network, triggers the inactivity lock,
+and unlocks the cached vault with the master password. After reconnecting, it
+must see an edit made while offline. It also checks that the server rejects
+a stale edit with HTTP 409 and that the web vault keeps the editing draft.
+Finally, it downloads a password-protected JSON export and imports it into a
+V2 account, where the saved item must still generate a TOTP code. Use
+`--web-vault-v2` to run the same checks on a V2 source and V1 recipient.
+
 ## Release acceptance matrix
 
 Run these checks against staging before publishing a release:
@@ -228,11 +249,11 @@ Run these checks against staging before publishing a release:
 | Client | Required checks |
 | --- | --- |
 | `bw` CLI | Run the automated smoke test above |
-| Browser extension | Run both Chromium smoke test modes above for password login, unlock, sync, create/edit/delete, autofill, and attachments |
+| Browser extension | Run the Chromium password, device-login, and new-device verification modes with V1 and V2 accounts. Check lock/unlock, sync, create/edit/delete, autofill, and attachments. |
 | Desktop | Run both Linux desktop smoke test modes above for password login, TOTP, lock/unlock, sync, and attachments |
 | Android | Run the V1 and V2 Android smoke test modes for password login, sync, SSH-key items, attachment download, TOTP, and recovery |
 | iOS | Password login, sync, attachment download, passkey/2FA |
-| Edgewarden Web | Offline unlock, reconnect sync, stale-edit conflict, import/export, QR TOTP |
+| Edgewarden Web | Repeat the offline unlock, reconnect sync, stale-edit conflict, import/export, and QR TOTP scenarios from the Web smoke test with disposable V1 and V2 staging accounts |
 
 For mobile clients, also confirm `email_verified`, `amr`, user-decryption options, attachment URLs, and recovery-provider responses remain accepted. Record the tested client versions in the release notes.
 

@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import { createHash, X509Certificate } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+
+export async function verifyWebVault({
+  server,
+  certificatePath,
+  email,
+  password,
+  recipientEmail,
+}: {
+  server: string;
+  certificatePath: string;
+  email: string;
+  password: string;
+  recipientEmail: string;
+}) {
+  assert.equal(new URL(server).hostname, "127.0.0.1");
+  const packages = process.env.BW_PLAYWRIGHT_PACKAGES;
+  assert(
+    packages,
+    "Set BW_PLAYWRIGHT_PACKAGES to a directory containing Playwright",
+  );
+  const { chromium } = createRequire(resolve(packages, "package.json"))(
+    "playwright",
+  );
+  const certificate = new X509Certificate(await readFile(certificatePath));
+  const fingerprint = createHash("sha256")
+    .update(certificate.publicKey.export({ type: "spki", format: "der" }))
+    .digest("base64");
+  const browser = await chromium.launch({
+    executablePath: process.env.BW_CHROMIUM,
+    args: [`--ignore-certificate-errors-spki-list=${fingerprint}`],
+  });
+  try {
+    const primary = await browser.newPage();
+    const other = await browser.newPage();
+    await primary.clock.install();
+    async function signIn(page: typeof primary, account = email) {
+      page.setDefaultTimeout(15_000);
+      page.setDefaultNavigationTimeout(15_000);
+      await page.goto(`${server}/login`);
+      await page.getByLabel("Email address", { exact: true }).fill(account);
+      await page.getByLabel("Master password", { exact: true }).fill(password);
+      await page
+        .getByRole("button", { name: "Unlock vault", exact: true })
+        .click();
+      await page.waitForURL(`${server}/vault`);
+      await page
+        .getByRole("button", { name: "New item", exact: true })
+        .waitFor();
+    }
+
+    const original = "Browser acceptance item";
+    const updatedWhileOffline = "Edited while the first browser was offline";
+    const serverWinner = "Saved by the second browser";
+    const staleDraft = "Unsaved first-browser draft";
+    const item = (page: typeof primary, name: string) =>
+      page.getByRole("button", { name: new RegExp(name) });
+    const nameInput = (page: typeof primary) =>
+      page.getByLabel("Item name", { exact: true });
+    const save = (page: typeof primary) =>
+      page.getByRole("button", { name: "Save", exact: true }).click();
+    async function edit(page: typeof primary, name: string, next: string) {
+      await item(page, name).click();
+      await page.getByTitle("Edit", { exact: true }).click();
+      await nameInput(page).fill(next);
+    }
+
+    await signIn(primary);
+    await primary
+      .getByRole("button", { name: "New item", exact: true })
+      .click();
+    await nameInput(primary).fill(original);
+    const qr = primary.waitForEvent("filechooser");
+    await primary
+      .getByRole("button", { name: "Scan QR code", exact: true })
+      .click();
+    await (await qr).setFiles(
+      resolve(import.meta.dirname, "fixtures/web-vault-totp.png"),
+    );
+    await primary.waitForFunction(() =>
+      Array.from(document.querySelectorAll("input")).some(
+        ({ value }) =>
+          value.startsWith("otpauth://totp/Edgewarden%20Smoke?") &&
+          new URL(value).searchParams.get("secret")?.length === 32,
+      ),
+    );
+    const created = primary.waitForResponse(
+      (response: any) =>
+        new URL(response.url()).pathname === "/api/ciphers" &&
+        response.request().method() === "POST",
+    );
+    await save(primary);
+    const creation = await created;
+    assert.equal(creation.status(), 200);
+    const cipher = await creation.json();
+    await item(primary, original).waitFor();
+    await item(primary, original).click();
+    await primary
+      .getByRole("button", { name: "Copy verification code", exact: true })
+      .waitFor();
+    await primary.getByText(/^\d{3} \d{3}$/).waitFor();
+    console.log(
+      "[web vault] Imported a real TOTP QR image and generated a verification code",
+    );
+    await signIn(other);
+    await item(other, original).waitFor();
+
+    await primary.context().setOffline(true);
+    await primary.clock.fastForward("15:01");
+    await primary.waitForURL(`${server}/vault/unlock?reason=timeout`);
+    await primary.getByLabel("Master password", { exact: true }).fill(password);
+    await primary
+      .getByRole("button", { name: "Unlock vault", exact: true })
+      .click();
+    await primary.waitForURL(`${server}/vault`);
+    await item(primary, original).waitFor();
+    assert.equal(await primary.evaluate(() => navigator.onLine), false);
+    console.log("[web vault] Reopened the encrypted local vault while offline");
+
+    await edit(other, original, updatedWhileOffline);
+    await save(other);
+    await item(other, updatedWhileOffline).waitFor();
+    assert(await item(primary, original).isVisible());
+    await primary.context().setOffline(false);
+    await item(primary, updatedWhileOffline).waitFor();
+    console.log(
+      "[web vault] Reconciled the other browser's edit after reconnecting",
+    );
+
+    await edit(primary, updatedWhileOffline, staleDraft);
+    await edit(other, updatedWhileOffline, serverWinner);
+    await save(other);
+    await item(other, serverWinner).waitFor();
+    await item(primary, serverWinner).waitFor();
+    const rejected = primary.waitForResponse(
+      (response: any) =>
+        new URL(response.url()).pathname === `/api/ciphers/${cipher.id}` &&
+        response.request().method() === "PUT",
+    );
+    await save(primary);
+    assert.equal((await rejected).status(), 409);
+    assert.equal(await nameInput(primary).inputValue(), staleDraft);
+    await primary.getByRole("button", { name: "Cancel", exact: true }).click();
+    await item(primary, serverWinner).waitFor();
+    console.log(
+      "[web vault] Rejected a stale edit and retained both the draft and the saved item",
+    );
+
+    const exportPassword = `Fixture-${crypto.randomUUID()}`;
+    const transfer = (page: typeof primary) =>
+      page.locator('a[href="/vault/import-export"]').click();
+    await transfer(other);
+    await other
+      .getByLabel("Export password", { exact: true })
+      .fill(exportPassword);
+    await other
+      .getByLabel("Confirm export password", { exact: true })
+      .fill(exportPassword);
+    await other
+      .getByRole("button", { name: "Export data", exact: true })
+      .click();
+    const download = other.waitForEvent("download");
+    await other
+      .getByRole("button", { name: "Confirm export", exact: true })
+      .click();
+    const exportFile = await download;
+    const exported = await readFile(await exportFile.path());
+    assert.equal(JSON.parse(exported.toString()).passwordProtected, true);
+    assert(!exported.includes(serverWinner));
+
+    const recipient = await browser.newPage();
+    await signIn(recipient, recipientEmail);
+    await transfer(recipient);
+    await recipient.locator('input[type="file"]').setInputFiles({
+      name: "vault-export.json",
+      mimeType: "application/json",
+      buffer: exported,
+    });
+    await recipient
+      .getByLabel("Encrypted export password", { exact: true })
+      .fill(exportPassword);
+    await recipient
+      .getByRole("button", { name: "Import data", exact: true })
+      .click();
+    await recipient
+      .getByText("Import complete. Folders: 0. Items: 1.", { exact: true })
+      .waitFor();
+    await recipient
+      .getByRole("link", { name: "My vault", exact: true })
+      .click();
+    await item(recipient, serverWinner).click();
+    await recipient.getByText(/^\d{3} \d{3}$/).waitFor();
+    console.log(
+      "[web vault] Transferred the saved login and TOTP through password-protected JSON",
+    );
+  } finally {
+    await browser.close();
+  }
+}

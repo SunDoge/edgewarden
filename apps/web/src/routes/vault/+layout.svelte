@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { goto } from "$app/navigation";
+  import { goto, preloadCode } from "$app/navigation";
   import { page } from "$app/state";
   import { createRealtimeTicketApi, fetchRevisionDateApi } from "#lib/services/api-vault.ts";
   import { isLoggedIn } from "#lib/services/api-auth.ts";
@@ -73,6 +73,17 @@
       window.removeEventListener(CLIENT_PREFERENCES_CHANGED_EVENT, preferencesChanged);
       window.removeEventListener("storage", storageChanged);
     };
+  });
+
+  $effect(() => {
+    if (!ready || !vault.isUnlocked) return;
+    // The inactivity timer can navigate here after connectivity is lost.
+    const prepareUnlock = () => {
+      if (navigator.onLine) void preloadCode("/vault/unlock").catch(() => {});
+    };
+    prepareUnlock();
+    window.addEventListener("online", prepareUnlock);
+    return () => window.removeEventListener("online", prepareUnlock);
   });
 
   $effect(() => {

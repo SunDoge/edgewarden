@@ -133,6 +133,7 @@ describe("vault cipher actions", () => {
       type: 1,
       organizationId: "org-1",
       collectionIds: ["original-collection"],
+      revisionDate: "2026-08-13T00:00:00.000Z",
       data: "sealed-item",
       hidePasswords: true,
       login: { password: "original secret", totp: "original authenticator" },
@@ -168,6 +169,11 @@ describe("vault cipher actions", () => {
       { cipher: item, owner: key },
     );
     expect(api.updateCollections).not.toHaveBeenCalled();
+    expect(api.update).toHaveBeenCalledWith(item.id, {
+      key: "wrapped",
+      data: "resealed",
+      lastKnownRevisionDate: item.revisionDate,
+    });
   });
 
   it.each([
@@ -197,6 +203,7 @@ describe("vault cipher actions", () => {
             id: "cipher-1",
             organizationId: "org-1",
             collectionIds: ["collection-a"],
+            revisionDate: "2026-08-13T00:00:00.000Z",
           } as never,
           isCreating: false,
           isEditing: true,
@@ -206,7 +213,10 @@ describe("vault cipher actions", () => {
           }),
         }),
       ).resolves.toBe(acknowledgement);
-      expect(api.update).toHaveBeenCalledWith("cipher-1", encrypted);
+      expect(api.update).toHaveBeenCalledWith("cipher-1", {
+        ...encrypted,
+        lastKnownRevisionDate: "2026-08-13T00:00:00.000Z",
+      });
       expect(api.updateCollections).toHaveBeenCalledTimes(
         expectedCollectionCalls,
       );

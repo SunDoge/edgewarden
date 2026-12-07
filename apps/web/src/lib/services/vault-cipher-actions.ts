@@ -175,9 +175,10 @@ export async function saveVaultCipher({
       });
   if (isCreating) return createCipherApi(encryptedPayload);
   if (isEditing && selectedItem) {
-    if (restricted && !useSealed)
-      encryptedPayload.lastKnownRevisionDate = selectedItem.revisionDate;
-    const saved = await updateCipherApi(selectedItem.id, encryptedPayload);
+    const saved = await updateCipherApi(selectedItem.id, {
+      ...encryptedPayload,
+      lastKnownRevisionDate: selectedItem.revisionDate,
+    });
     // The update endpoint leaves organization collection links untouched, so
     // assignment edits go through the dedicated collections endpoint. The
     // inline collectionIds above only apply when sharing moves the item into

@@ -25,6 +25,10 @@ const deviceLoginTest = process.argv.includes("--device-login");
 const securityKeyTest = process.argv.includes("--security-key");
 const accountPasskeyTest = process.argv.includes("--account-passkey");
 const emergencyTakeoverTest = process.argv.includes("--emergency-takeover");
+const webVaultV2 = process.argv.includes("--web-vault-v2");
+const webVaultTest = webVaultV2 || process.argv.includes("--web-vault");
+if (webVaultTest && process.argv.slice(2).length !== 1)
+  throw new Error("--web-vault uses its own writable local fixture");
 const browserExtensionV2 = process.argv.includes("--browser-extension-v2");
 const browserExtensionDeviceLogin = process.argv.includes(
   "--browser-extension-device-login",
@@ -441,6 +445,7 @@ if (
   organizationTest ||
   accountPasskeyTest ||
   emergencyTakeoverTest ||
+  webVaultTest ||
   portableExportTest
 )
   config.vars.SIGNUPS_ALLOWED = "true";
@@ -622,7 +627,7 @@ try {
     workerStartupError = error;
   });
   await waitForServer(worker, () => workerStartupError);
-  const owner = demo || browserExtensionV2 || desktopV2 || androidV2
+  const owner = demo || browserExtensionV2 || desktopV2 || androidV2 || webVaultV2
     ? null
     : await register(email, bootstrapSecret, repairV1KeyPair);
   if (organizationTest && owner) {
@@ -648,6 +653,20 @@ try {
       { email: contactEmail, ...contact },
       bootstrapSecret,
     );
+  } else if (webVaultTest) {
+    const { openLocalAccount } = await import("./bw-local-account-fixture.ts");
+    const { verifyWebVault } = await import("./bw-web-vault-smoke.ts");
+    const recipientEmail = `bw-import-${crypto.randomUUID()}@example.com`;
+    const v2Email = webVaultV2 ? email : recipientEmail;
+    await openLocalAccount({ server, email: v2Email, password }, { bootstrapSecret });
+    if (webVaultV2) await register(recipientEmail);
+    await verifyWebVault({
+      server,
+      certificatePath,
+      email,
+      password,
+      recipientEmail,
+    });
   } else if (deviceLoginTest && owner) {
     const { verifyDeviceLogin } = await import("./bw-device-login-smoke.ts");
     await verifyDeviceLogin(server, email, owner);
