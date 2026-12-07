@@ -61,6 +61,7 @@ type BwItem = {
 type BwSend = {
   id: string;
   accessCount?: number;
+  maxAccessCount?: number | null;
   accessId?: string;
   accessUrl?: string;
   url?: string;
@@ -1465,6 +1466,53 @@ async function verifyVault() {
     appDataDirectory: verificationDirectory,
     expectFailure: true,
   });
+
+  step("修改和清除文本 Send 的访问次数上限");
+  const limitedSend = await json<BwSend>(
+    ["send", "Editable Send limit", "--fullObject"],
+    { session },
+  );
+  sendIds.add(limitedSend.id);
+  const limitedUrl = limitedSend.accessUrl ?? limitedSend.url;
+  assert(limitedUrl, "Limited Send did not return an access URL");
+  const receiveLimited = (expectFailure = false) =>
+    bw(["receive", limitedUrl], {
+      quiet: true,
+      appDataDirectory: verificationDirectory,
+      expectFailure,
+    });
+  assertEqual(
+    await receiveLimited(),
+    "Editable Send limit",
+    "Initial Send access",
+  );
+  await sync();
+  const currentTextSend = await json<BwSend>(["send", "get", limitedSend.id], {
+    session,
+  });
+  const limitedTextSend = await json<BwSend>(
+    ["send", "edit", encode({ ...currentTextSend, maxAccessCount: 1 })],
+    { session },
+  );
+  assertEqual(limitedTextSend.maxAccessCount, 1, "Edited text Send limit");
+  assertEqual(limitedTextSend.accessCount, 1, "Text Send access count");
+  await receiveLimited(true);
+  const unlimitedTextSend = await json<BwSend>(
+    ["send", "edit", encode({ ...limitedTextSend, maxAccessCount: null })],
+    { session },
+  );
+  assertEqual(
+    unlimitedTextSend.maxAccessCount ?? null,
+    null,
+    "Cleared Send limit",
+  );
+  assertEqual(
+    await receiveLimited(),
+    "Editable Send limit",
+    "Access after clearing the limit",
+  );
+  await bw(["send", "delete", limitedSend.id], { session, quiet: true });
+  sendIds.delete(limitedSend.id);
 
   step("创建、下载和删除文件 Send");
   const sendFilePath = join(appDataDirectory, "edgewarden-send-file.bin");

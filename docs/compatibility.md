@@ -17,7 +17,7 @@ BW_PASSWORD='disposable-password' \
 pnpm test:compat:bw
 ```
 
-The TypeScript test uses isolated temporary CLI profiles and covers password login, lock/unlock, repeated and bidirectional sync, folder CRUD, login/note/card/identity items, TOTP and custom fields, archive/trash/restore, and password-protected text and file Sends. It edits a vault item immediately after uploading an attachment and uses a second CLI profile to verify that the edit and the original file bytes sync. It also checks attachment ZIP export and deletion. Every CLI operation has a timeout, resources are registered for cleanup as soon as they are created, and the test deletes them in a `finally` block. Never target an important account.
+The TypeScript test uses isolated temporary CLI profiles and covers password login, lock/unlock, repeated and bidirectional sync, folder CRUD, login/note/card/identity items, TOTP and custom fields, archive/trash/restore, and password-protected text and file Sends. It changes and clears a text Send's access limit and checks whether a recipient can still open it. It edits a vault item immediately after uploading an attachment and uses a second CLI profile to verify that the edit and the original file bytes sync. It also checks attachment ZIP export and deletion. Every CLI operation has a timeout, resources are registered for cleanup as soon as they are created, and the test deletes them in a `finally` block. Never target an important account.
 
 Run `pnpm test:compat:bw:local --api-key` to also check personal API key
 login, master-password unlock, vault sync, and rotation. The CLI must reject

@@ -477,12 +477,14 @@ export const getHealth = factory.createHandlers(async (c) => {
     await c.env.DB.prepare(
       `SELECT upload.expires_at, upload.uploader_id, upload.security_stamp, upload.organization_admin,
               upload.cipher_revision, attachment.storage_key, credential.provider_key_id,
-              member.prior_active_status, emergency.recovery_reminded_at
+              member.prior_active_status, emergency.recovery_reminded_at,
+              send.max_access_count_override
        FROM attachment_uploads upload
        LEFT JOIN attachments attachment ON 0
        LEFT JOIN webauthn_credentials credential ON 0
        LEFT JOIN org_members member ON 0
        LEFT JOIN emergency_access emergency ON 0
+       LEFT JOIN sends send ON 0
        LIMIT 0`,
     ).run();
     return c.json({ status: "ok", edgewardenVersion: EDGEWARDEN_VERSION });

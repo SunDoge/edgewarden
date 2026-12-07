@@ -125,6 +125,9 @@ export async function consumeAccess(
     "auth_type" | "emails" | "password_hash" | "storage_key"
   >,
 ) {
+  const maxAccess = sql<number | null>`
+    COALESCE(max_access_count_override, max_access_count)
+  `;
   let eligible = db
     .selectFrom("sends")
     .where("id", "=", id)
@@ -137,10 +140,7 @@ export async function consumeAccess(
       ]),
     )
     .where((eb) =>
-      eb.or([
-        eb("max_access_count", "is", null),
-        eb("access_count", "<", eb.ref("max_access_count")),
-      ]),
+      eb.or([eb(maxAccess, "is", null), eb("access_count", "<", maxAccess)]),
     )
     .where("purge_token", "is", null);
   if (expected)

@@ -47,9 +47,9 @@ const SendEmailsStorageSchema = v.array(v.string());
 
 export function isSendAvailable(send: StoredSend): boolean {
   const timestamp = now();
+  const maxAccess = send.max_access_count_override ?? send.max_access_count;
   return !(
-    (send.max_access_count !== null &&
-      send.access_count >= send.max_access_count) ||
+    (maxAccess !== null && send.access_count >= maxAccess) ||
     (send.expiration_date && timestamp >= send.expiration_date) ||
     (send.deletion_date && timestamp >= send.deletion_date) ||
     send.disabled === 1
@@ -123,7 +123,7 @@ export function sendToResponse(send: StoredSend) {
     text: send.type === 0 ? data : null,
     file: send.type === 1 ? fileToResponse(data) : null,
     key: send.key,
-    maxAccessCount: send.max_access_count,
+    maxAccessCount: send.max_access_count_override ?? send.max_access_count,
     accessCount: send.access_count,
     password: send.password_hash ? SEND_PASSWORD_PRESENT : null,
     emails: parseSendEmails(send.emails)?.join(",") ?? null,

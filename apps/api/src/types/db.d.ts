@@ -341,6 +341,7 @@ export interface Sends {
   id: string;
   key: string;
   max_access_count: number | null;
+  max_access_count_override: number | null;
   name: string;
   notes: string | null;
   org_id: string | null;

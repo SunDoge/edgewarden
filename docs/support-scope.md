@@ -176,6 +176,8 @@ Core scope includes:
   access or issuance of a file download link advances the owner's sync revision
   and notifies their clients of the updated access count. Editing a protected
   Send preserves its password when the client omits it or echoes the status marker.
+  Owners can change or clear a Send's access limit. Lowering the limit below
+  its current count blocks new access without changing the count.
 - Optional password-hint email through the configured mail provider.
 - Official-client email verification of protected actions through the configured
   mail provider. The code is scoped to the signed-in account, expires after

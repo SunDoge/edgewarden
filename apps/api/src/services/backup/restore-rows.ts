@@ -369,6 +369,7 @@ export async function importBackupRows(
         "expiration_date",
         "disabled",
         "max_access_count",
+        "max_access_count_override",
         "access_count",
         "password_hash",
         "password_salt",

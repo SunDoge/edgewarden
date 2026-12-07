@@ -403,6 +403,82 @@ export function registerSendScenarios(context: SendScenarioContext): void {
     ]);
   });
 
+  test("changes and clears a Send access limit without resetting the count", async () => {
+    const headers = {
+      authorization: `Bearer ${context.accessToken}`,
+      "content-type": "application/json",
+    };
+    const { id, accessId } = await expectJson<{ id: string; accessId: string }>(
+      await request("/api/sends", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          type: 0,
+          name: "editable-limit",
+          key: "encrypted-key",
+          text: { text: "encrypted-text" },
+          deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+        }),
+      }),
+    );
+    const update = async (payload: Record<string, unknown>) => {
+      const { maxAccessCount, accessCount } = await expectJson<{
+        maxAccessCount: number | null;
+        accessCount: number;
+      }>(
+        await request(`/api/sends/${id}`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify(payload),
+        }),
+      );
+      return { maxAccessCount, accessCount };
+    };
+    try {
+      const token = await issueSendAccessToken(accessId);
+      assert.equal((await accessSend(token)).status, 200);
+      assert.equal((await accessSend(token)).status, 200);
+      assert.deepEqual(await update({ MaxAccessCount: 1 }), {
+        maxAccessCount: 1,
+        accessCount: 2,
+      });
+      assert.equal((await accessSend(token)).status, 404);
+      assert.deepEqual(await update({ name: "edited-name" }), {
+        maxAccessCount: 1,
+        accessCount: 2,
+      });
+      assert.deepEqual(await update({ maxAccessCount: 3 }), {
+        maxAccessCount: 3,
+        accessCount: 2,
+      });
+      assert.equal((await accessSend(token)).status, 200);
+      assert.equal((await accessSend(token)).status, 404);
+      assert.deepEqual(await update({ maxAccessCount: null }), {
+        maxAccessCount: null,
+        accessCount: 3,
+      });
+      assert.equal((await accessSend(token)).status, 200);
+      assert.deepEqual(await update({ maxAccessCount: 4 }), {
+        maxAccessCount: 4,
+        accessCount: 4,
+      });
+      assert.deepEqual(
+        await update({
+          type: 0,
+          key: "encrypted-key",
+          deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+        }),
+        { maxAccessCount: null, accessCount: 4 },
+      );
+      assert.equal((await accessSend(token)).status, 200);
+    } finally {
+      await context.database
+        .prepare("DELETE FROM sends WHERE id = ?")
+        .bind(id)
+        .run();
+    }
+  });
+
   test("publishes a file Send once and keeps its download available", async () => {
     const auth = {
       authorization: `Bearer ${context.accessToken}`,
@@ -515,6 +591,32 @@ export function registerSendScenarios(context: SendScenarioContext): void {
     });
     assert.equal(owned.status, 200);
     assert.equal((await owned.json<{ accessCount: number }>()).accessCount, 1);
+
+    const limited = await expectJson<{
+      accessCount: number;
+      maxAccessCount: number;
+    }>(
+      await request(`/api/sends/${metadata.sendResponse.id}`, {
+        method: "PUT",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ maxAccessCount: 0 }),
+      }),
+    );
+    assert.equal(limited.maxAccessCount, 0);
+    assert.equal(limited.accessCount, 1);
+    assert.equal(
+      (
+        await request(
+          `/api/sends/access/file/${metadata.sendResponse.file.id}`,
+          {
+            method: "POST",
+            headers: { authorization: `Bearer ${sendAccessToken}` },
+          },
+        )
+      ).status,
+      404,
+    );
+    assert.equal((await download(firstDownloadUrl)).status, 200);
 
     const restricted = await request(`/api/sends/${metadata.sendResponse.id}`, {
       method: "PUT",

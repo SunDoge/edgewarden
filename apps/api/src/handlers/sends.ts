@@ -236,6 +236,17 @@ export const updateSend = factory.createHandlers(
     )
       return errorResponse("Password authentication requires a password", 400);
     const textData = body.text ?? body.Text;
+    const requestedMaxAccess =
+      body.maxAccessCount === undefined
+        ? body.MaxAccessCount
+        : body.maxAccessCount;
+    // The official full edit omits the limit for an unlimited Send.
+    const fullEdit =
+      key !== undefined &&
+      deletionDate != null &&
+      (body.type ?? body.Type) !== undefined;
+    const maxAccess =
+      requestedMaxAccess === undefined && fullEdit ? null : requestedMaxAccess;
 
     const updateData: any = {};
     if (name !== undefined) updateData.name = String(name).trim();
@@ -294,7 +305,24 @@ export const updateSend = factory.createHandlers(
       [
         db
           .updateTable("sends")
-          .set({ ...updateData, updated_at: ts })
+          .set({
+            ...updateData,
+            // Keep the original column compatible with its storage constraint
+            // without lowering the actual access count.
+            ...(maxAccess !== undefined && {
+              max_access_count:
+                maxAccess === null
+                  ? null
+                  : sql<number>`MAX(access_count, ${maxAccess})`,
+              max_access_count_override:
+                maxAccess === null
+                  ? null
+                  : sql<number | null>`
+                      CASE WHEN access_count > ${maxAccess} THEN ${maxAccess} END
+                    `,
+            }),
+            updated_at: sql<number>`MAX(updated_at + 1, ${ts})`,
+          })
           .where("id", "=", sendId)
           .where("user_id", "=", user.id)
           .where("purge_token", "is", null),

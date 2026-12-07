@@ -51,6 +51,7 @@ describe("stored Send presentation", () => {
       data: JSON.stringify({ text: "2.text", hidden: false }),
       key: "2.key",
       max_access_count: null,
+      max_access_count_override: null,
       access_count: 0,
       password_hash: null,
       password_salt: null,
