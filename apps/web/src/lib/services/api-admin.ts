@@ -112,9 +112,12 @@ export async function updateAdminEmailSettingsApi(
 
 export async function testAdminEmailSettingsApi(
   masterPasswordHash: string,
+  storedOnly = false,
 ): Promise<void> {
   rpcVoid(
-    await rpc.api.admin.email.test.$post({ json: { masterPasswordHash } }),
+    await rpc.api.admin.email.test.$post({
+      json: { masterPasswordHash, storedOnly },
+    }),
   );
 }
 

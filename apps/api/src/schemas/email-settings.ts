@@ -24,4 +24,5 @@ export const UpdateEmailSettingsSchema = v.object({
 
 export const TestEmailSettingsSchema = v.object({
   masterPasswordHash: v.pipe(v.string(), v.minLength(1)),
+  storedOnly: v.optional(v.boolean(), false),
 });

@@ -184,6 +184,76 @@ export function registerAdminOrganizationScenarios(
       .run();
   });
 
+  test("tests saved email delivery independently of Worker overrides", async () => {
+    const headers = {
+      authorization: `Bearer ${context.accessToken}`,
+      "content-type": "application/json",
+    };
+    const bindings = context.bindings as CloudflareBindings & {
+      EMAIL_FROM?: string;
+    };
+    const previousEmail = bindings.EMAIL;
+    const previousFrom = bindings.EMAIL_FROM;
+    const messages: EmailMessageBuilder[] = [];
+    bindings.EMAIL = {
+      async send(message) {
+        if ("subject" in message) messages.push(message);
+        return { messageId: "email-settings-test" };
+      },
+    };
+    bindings.EMAIL_FROM = "worker@example.test";
+    const testEmail = (storedOnly?: boolean) =>
+      request("/api/admin/email/test", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          masterPasswordHash: MASTER_PASSWORD_HASH,
+          storedOnly,
+        }),
+      });
+    try {
+      assert.equal((await testEmail(true)).status, 409);
+      assert.equal(messages.length, 0);
+
+      const saved = await request("/api/admin/email", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          masterPasswordHash: MASTER_PASSWORD_HASH,
+          enabled: true,
+          provider: "cloudflare",
+          from: "stored@example.test",
+          replyTo: "reply@example.test",
+          privacyMode: "minimal",
+        }),
+      });
+      assert.equal(saved.status, 200, await saved.clone().text());
+      assert.equal((await testEmail()).status, 200);
+      assert.equal((await testEmail(true)).status, 200);
+      assert.deepEqual(
+        messages.map(({ from, to, replyTo }) => ({ from, to, replyTo })),
+        [
+          {
+            from: "worker@example.test",
+            to: EMAIL,
+            replyTo: "reply@example.test",
+          },
+          {
+            from: "stored@example.test",
+            to: EMAIL,
+            replyTo: "reply@example.test",
+          },
+        ],
+      );
+    } finally {
+      bindings.EMAIL = previousEmail;
+      bindings.EMAIL_FROM = previousFrom;
+      await context.database
+        .prepare("DELETE FROM config WHERE key = 'system.email.settings.v1'")
+        .run();
+    }
+  });
+
   test("stores push relay credentials encrypted and never returns them", async () => {
     const headers = {
       authorization: `Bearer ${context.accessToken}`,

@@ -87,6 +87,7 @@ export async function saveStoredEmailSettings(
 export async function resolveEmailSettings(
   db: Kysely<DB>,
   env: WorkerBindings,
+  storedOnly = false,
 ): Promise<RuntimeEmailSettings> {
   let stored = structuredClone(DEFAULT_EMAIL_SETTINGS);
   try {
@@ -99,7 +100,13 @@ export async function resolveEmailSettings(
       }),
     );
   }
-  return applyEmailEnvironment(stored, env);
+  return storedOnly
+    ? {
+        ...stored,
+        activeProvider: activeEmailProvider(stored, Boolean(env.EMAIL)),
+        environmentOverrides: [],
+      }
+    : applyEmailEnvironment(stored, env);
 }
 
 export function applyEmailEnvironment(
@@ -136,23 +143,21 @@ export function applyEmailEnvironment(
     privacyMode,
     resendApiKey,
   };
-  const activeProvider =
-    !resolved.enabled || !resolved.from.trim()
-      ? null
-      : provider === "cloudflare"
-        ? env.EMAIL
-          ? "cloudflare"
-          : null
-        : provider === "resend"
-          ? resendApiKey
-            ? "resend"
-            : null
-          : env.EMAIL
-            ? "cloudflare"
-            : resendApiKey
-              ? "resend"
-              : null;
-  return { ...resolved, activeProvider, environmentOverrides };
+  return {
+    ...resolved,
+    activeProvider: activeEmailProvider(resolved, Boolean(env.EMAIL)),
+    environmentOverrides,
+  };
+}
+
+function activeEmailProvider(
+  settings: StoredEmailSettings,
+  hasCloudflare: boolean,
+): RuntimeEmailSettings["activeProvider"] {
+  if (!settings.enabled || !settings.from.trim()) return null;
+  if (hasCloudflare && settings.provider !== "resend") return "cloudflare";
+  if (settings.resendApiKey && settings.provider !== "cloudflare") return "resend";
+  return null;
 }
 
 async function sendWithResend(

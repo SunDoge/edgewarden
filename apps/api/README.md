@@ -146,6 +146,10 @@ in the same form. Use **Send test email** to verify delivery before enabling
 new-device verification. **Auto** selects Cloudflare when its binding is
 available and uses Resend when the binding is absent.
 
+When Worker overrides are present, save the desired settings in **Admin →
+Email**, then use **Send test using saved settings** to verify the D1
+configuration before removing the old Worker variables or secrets.
+
 # Cryptographic secrets
 
 Configure independent secrets for token signing and persisted configuration encryption:

@@ -1325,6 +1325,8 @@
   "ui_remove_stored_resend_key": "Remove stored Resend key",
   "ui_save_email_settings": "Save email settings",
   "ui_send_test_to_my_account": "Send test to my account",
+  "ui_test_saved_email_settings": "Send test using saved settings",
+  "ui_test_email_sent": "Test email sent",
   "ui_loading_email_settings": "Loading email settings…",
   "ui_resend_key_configured_placeholder": "Configured — leave blank to keep",
   "ui_push_credential_configured_placeholder": "Configured — leave blank to keep",

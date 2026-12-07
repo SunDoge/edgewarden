@@ -106,14 +106,17 @@ export const updateAdminEmailSettings = factory.createHandlers(
 export const testAdminEmailSettings = factory.createHandlers(
   vValidator("json", TestEmailSettingsSchema),
   async (c) => {
-    const passwordError = await verifyAdminPassword(
-      c,
-      c.req.valid("json").masterPasswordHash,
-    );
+    const { masterPasswordHash, storedOnly } = c.req.valid("json");
+    const passwordError = await verifyAdminPassword(c, masterPasswordHash);
     if (passwordError) return passwordError;
-    const settings = await resolveEmailSettings(c.get("db"), c.env);
+    const settings = await resolveEmailSettings(c.get("db"), c.env, storedOnly);
     if (!settings.activeProvider)
-      return errorResponse("Email is disabled or incomplete", 409);
+      return errorResponse(
+        storedOnly
+          ? "Save a complete email configuration in Edgewarden before testing it."
+          : "Email is disabled or incomplete",
+        409,
+      );
     const result = await sendTransactionalEmail(c.env, settings, {
       to: c.get("user").email,
       subject: "Edgewarden test email",

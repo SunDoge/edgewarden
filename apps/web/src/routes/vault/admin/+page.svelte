@@ -12,6 +12,7 @@
     UserRoundCog,
   } from "@lucide/svelte";
   import { onMount } from "svelte";
+  import { toast } from "svelte-sonner";
   import { goto } from "$app/navigation";
   import * as Alert from "#lib/components/ui/alert/index.js";
   import * as AlertDialog from "#lib/components/ui/alert-dialog/index.js";
@@ -198,8 +199,11 @@
     });
   }
 
-  function sendTestEmail() {
-    requestConfirmation("email-test", (hash) => testAdminEmailSettingsApi(hash));
+  function sendTestEmail(storedOnly = false) {
+    requestConfirmation("email-test", async (hash) => {
+      await testAdminEmailSettingsApi(hash, storedOnly);
+      toast.success(m.ui_test_email_sent());
+    });
   }
 
   function savePushRelaySettings() {
@@ -512,11 +516,20 @@
               </Button>
               <Button
                 variant="outline"
-                onclick={sendTestEmail}
+                onclick={() => sendTestEmail()}
                 disabled={busy !== null || !emailSettings.activeProvider}
               >
                 {m.ui_send_test_to_my_account()}
               </Button>
+              {#if emailSettings.environmentOverrides.length}
+                <Button
+                  variant="outline"
+                  onclick={() => sendTestEmail(true)}
+                  disabled={busy !== null}
+                >
+                  {m.ui_test_saved_email_settings()}
+                </Button>
+              {/if}
             </div>
           </div>
         {:else}
