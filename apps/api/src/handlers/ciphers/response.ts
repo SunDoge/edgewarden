@@ -12,6 +12,7 @@ import * as attachmentsDb from "../../services/db/attachments";
 import * as ciphersDb from "../../services/db/ciphers";
 import { textColumnInJson } from "../../services/db/json-array";
 import type { OrgMembers } from "../../types/db";
+import { now } from "../../utils/time";
 
 export async function loadCipherResponse(
   c: Context<HonoEnv>,
@@ -64,6 +65,7 @@ export async function loadCipherResponses(
   c: Context<HonoEnv>,
   ids: string[],
   object: "cipher" | "cipherDetails" | "cipherMini" = "cipher",
+  { includeTrash = false } = {},
 ) {
   if (!ids.length) return [];
   const user = c.get("user");
@@ -83,7 +85,15 @@ export async function loadCipherResponses(
       )
       .select("membership.access_all")
       .where(textColumnInJson("ciphers.id", ids))
-      .where("ciphers.deleted_at", "is", null)
+      .$if(!includeTrash, (query) =>
+        query.where("ciphers.deleted_at", "is", null),
+      )
+      .where(({ eb, or }) =>
+        or([
+          eb("ciphers.purge_after", "is", null),
+          eb("ciphers.purge_after", ">", now()),
+        ]),
+      )
       .where((eb) =>
         eb.or([
           eb("ciphers.user_id", "=", user.id),

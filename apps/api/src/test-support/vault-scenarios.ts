@@ -1064,7 +1064,7 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
     assert.equal(metadata.userAgent.includes("�"), false);
   });
 
-  test("makes bulk Cipher lifecycle transitions idempotent", async () => {
+  test("applies concurrent bulk cipher lifecycle transitions only once", async () => {
     const auth = {
       authorization: `Bearer ${context.accessToken}`,
       "content-type": "application/json",
@@ -1099,12 +1099,12 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
     const runRepeated = async (
       path: string,
       body: Record<string, unknown>,
-      method = "POST",
+      noChangeStatus = 200,
     ) => {
       const before = await revision();
       const mutate = () =>
         request(path, {
-          method,
+          method: "PUT",
           headers: auth,
           body: JSON.stringify(body),
         });
@@ -1114,15 +1114,15 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
         mutate(),
         mutate(),
       ]);
-      assert.ok(
-        responses.every((response) => response.status === 200),
-        (await responses.find((response) => response.status !== 200)?.text()) ??
-          "Cipher lifecycle request failed",
+      assert.deepEqual(
+        responses.map(({ status }) => status).sort(),
+        [200, noChangeStatus, noChangeStatus, noChangeStatus],
+        path,
       );
       assert.equal(await revision(), before + 1);
     };
 
-    await runRepeated("/api/ciphers/delete", { ids: [cipherId] }, "PUT");
+    await runRepeated("/api/ciphers/delete", { ids: [cipherId] });
     assert.ok(
       await context.database
         .prepare("SELECT deleted_at FROM ciphers WHERE id = ?")
@@ -1130,7 +1130,7 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
         .first<{ deleted_at: number | null }>()
         .then((row) => row?.deleted_at),
     );
-    await runRepeated("/api/ciphers/restore", { ids: [cipherId] }, "PUT");
+    await runRepeated("/api/ciphers/restore", { ids: [cipherId] });
     assert.equal(
       await context.database
         .prepare("SELECT deleted_at FROM ciphers WHERE id = ?")
@@ -1139,7 +1139,7 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
         .then((row) => row?.deleted_at),
       null,
     );
-    await runRepeated("/api/ciphers/archive", { ids: [cipherId] }, "PUT");
+    await runRepeated("/api/ciphers/archive", { ids: [cipherId] }, 400);
     assert.ok(
       await context.database
         .prepare("SELECT archived_at FROM ciphers WHERE id = ?")
@@ -1147,7 +1147,7 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
         .first<{ archived_at: number | null }>()
         .then((row) => row?.archived_at),
     );
-    await runRepeated("/api/ciphers/unarchive", { ids: [cipherId] }, "PUT");
+    await runRepeated("/api/ciphers/unarchive", { ids: [cipherId] }, 400);
 
     const folder = await request("/api/folders", {
       method: "POST",
@@ -1156,14 +1156,7 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
     });
     assert.equal(folder.status, 200, await folder.clone().text());
     const folderId = (await folder.json<{ id: string }>()).id;
-    await runRepeated(
-      "/api/ciphers/move",
-      {
-        ids: [cipherId],
-        folderId,
-      },
-      "PUT",
-    );
+    await runRepeated("/api/ciphers/move", { ids: [cipherId], folderId });
     assert.equal(
       await context.database
         .prepare("SELECT folder_id FROM ciphers WHERE id = ?")

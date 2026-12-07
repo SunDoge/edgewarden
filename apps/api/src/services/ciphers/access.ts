@@ -539,11 +539,6 @@ export function visibleOrganizationCipherViewBulkUpsertQuery(
       : args.archivedAt === null
         ? sql<boolean>`current_view.archived_at IS NOT NULL`
         : sql<boolean>`current_view.archived_at IS NULL`;
-  const eligible =
-    args.folderId !== undefined
-      ? sql<boolean>`cipher.purge_token IS NULL
-        AND (cipher.purge_after IS NULL OR cipher.purge_after > ${args.updatedAt})`
-      : sql<boolean>`cipher.deleted_at IS NULL`;
   return sql<{ id: string }>`
 		INSERT INTO cipher_user_settings (
 			cipher_id, user_id, folder_id, favorite, archived_at, updated_at
@@ -566,7 +561,8 @@ export function visibleOrganizationCipherViewBulkUpsertQuery(
 			ON current_view.cipher_id = cipher.id
 		 AND current_view.user_id = ${args.userId}
 		WHERE cipher.id IN (SELECT value FROM json_each(${ids}))
-		  AND (${eligible})
+		  AND cipher.purge_token IS NULL
+		  AND (cipher.purge_after IS NULL OR cipher.purge_after > ${args.updatedAt})
 		  AND ${args.destinationExists}
 		  AND (${changed})
 		  AND (

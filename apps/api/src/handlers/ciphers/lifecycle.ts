@@ -187,14 +187,6 @@ export const restoreCipher = factory.createHandlers(async (c) => {
 function cipherArchiveOperation(archive: boolean) {
   return factory.createHandlers(async (c) => {
     const cipher = c.get("cipher");
-    if (cipher.deleted_at !== null)
-      return errorResponse(
-        archive
-          ? "Cannot archive a deleted cipher"
-          : "Cannot unarchive a deleted cipher",
-        400,
-      );
-
     const timestamp = now();
     const changed = await updateCipherViews(
       c,
@@ -204,10 +196,15 @@ function cipherArchiveOperation(archive: boolean) {
     );
     if (changed.status !== "updated")
       return errorResponse("Invalid or expired session", 401);
+    if (!changed.ids.length)
+      return errorResponse(
+        archive ? "The item was not archived" : "The item was not unarchived",
+        400,
+      );
     const response = await loadCipherResponse(c, cipher.id);
-    if (!response || response.deletedDate !== null)
+    if (!response || (response.archivedDate !== null) !== archive)
       return errorResponse("Cipher changed while updating archive state", 409);
-    return c.json(response);
+    return c.json({ ...response, object: "cipher" as const });
   });
 }
 

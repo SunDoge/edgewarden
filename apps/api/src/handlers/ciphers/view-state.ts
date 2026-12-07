@@ -38,22 +38,18 @@ export async function updateCipherViews(
     .updateTable("ciphers")
     .set({ mutation_token: mutationToken })
     .where(textColumnInJson("id", ids))
-    .where("user_id", "=", userId);
+    .where("user_id", "=", userId)
+    .where("purge_token", "is", null)
+    .where(({ eb, or }) =>
+      or([eb("purge_after", "is", null), eb("purge_after", ">", timestamp)]),
+    );
   const personalUpdate =
     change.folderId !== undefined
       ? personal
           .set({ folder_id: change.folderId })
           .where(destinationExists)
-          .where("purge_token", "is", null)
-          .where(({ eb, or }) =>
-            or([
-              eb("purge_after", "is", null),
-              eb("purge_after", ">", timestamp),
-            ]),
-          )
           .where(sql<boolean>`folder_id IS NOT ${change.folderId}`)
       : personal
-          .where("deleted_at", "is", null)
           .set({
             archived_at: change.archivedAt,
             updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
@@ -86,6 +82,7 @@ export async function updateCipherViews(
       ON CONFLICT(user_id) DO UPDATE SET
         revision_date = MAX(user_revisions.revision_date + 1, excluded.revision_date)
       `.compile(db),
+      session,
       ...(destination ? [destination] : []),
     ])
     .catch((error: unknown) => {
@@ -93,7 +90,9 @@ export async function updateCipherViews(
       throw error;
     });
   if (!result) return { status: "invalid-session" };
-  const [personalChanges, organizationChanges, , checkedFolder] = result;
+  const [personalChanges, organizationChanges, , active, checkedFolder] =
+    result;
+  if (!active.rows.length) return { status: "invalid-session" };
   if (destination && !checkedFolder?.rows.length)
     return { status: "missing-folder" };
   return {

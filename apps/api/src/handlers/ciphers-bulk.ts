@@ -166,10 +166,17 @@ function bulkArchiveOperation(archive: boolean) {
       );
       if (changed.status !== "updated")
         return errorResponse("Invalid or expired session", 401);
+      if (!changed.ids.length)
+        return errorResponse(
+          archive ? "No items were archived" : "No items were unarchived",
+          400,
+        );
       return c.json({
         object: "list",
         continuationToken: null,
-        data: await loadCipherResponses(c, changed.ids),
+        data: await loadCipherResponses(c, changed.ids, "cipher", {
+          includeTrash: true,
+        }),
       });
     },
   );

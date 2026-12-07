@@ -594,13 +594,15 @@ test("bulk archive responses include the changed items with the current member's
   const client = h.authenticated(manager.accessToken);
   const ownerClient = h.authenticated(owner.accessToken);
   const ids = [manager.cipherId, shared, owner.cipherId];
+  const apply = (operation: "archive" | "unarchive", selection = ids) =>
+    client.json(
+      `/api/ciphers/${operation}`,
+      { ids: selection },
+      { method: "PUT" },
+    );
   const archive = async (operation: "archive" | "unarchive") =>
     expectJson<{ data: Cipher[]; object: string; continuationToken: null }>(
-      await client.json(
-        `/api/ciphers/${operation}`,
-        { ids },
-        { method: "PUT" },
-      ),
+      await apply(operation),
     );
   const revision = async () =>
     expectJson<number>(await client.request("/api/accounts/revision-date"));
@@ -623,7 +625,7 @@ test("bulk archive responses include the changed items with the current member's
   );
   expect(ownerView.archivedDate).toBeNull();
   const afterArchive = await revision();
-  expect((await archive("archive")).data).toEqual([]);
+  expect((await apply("archive")).status).toBe(400);
   expect(await revision()).toBe(afterArchive);
 
   const unarchived = await archive("unarchive");
@@ -634,6 +636,10 @@ test("bulk archive responses include the changed items with the current member's
     unarchived.data.every(({ archivedDate }) => archivedDate === null),
   ).toBe(true);
   expect(await revision()).toBeGreaterThan(afterArchive);
+  const afterUnarchive = await revision();
+  expect((await apply("unarchive")).status).toBe(400);
+  expect((await apply("archive", [owner.cipherId])).status).toBe(400);
+  expect(await revision()).toBe(afterUnarchive);
 });
 
 test("single-item archive and unarchive preserve the member's other view settings", async () => {
@@ -644,23 +650,103 @@ test("single-item archive and unarchive preserve the member's other view setting
   );
   const path = `/api/ciphers/${shared}`;
   expect(
-    (await client.json(
-      `${path}/partial`, { favorite: true, folderId }, { method: "PUT" },
-    )).status,
+    (
+      await client.json(
+        `${path}/partial`,
+        { favorite: true, folderId },
+        { method: "PUT" },
+      )
+    ).status,
   ).toBe(200);
 
   for (const operation of ["archive", "unarchive"] as const) {
-    const item = await expectJson<
-      Cipher & { favorite: boolean }
-    >(await client.request(`${path}/${operation}`, { method: "PUT" }));
-    expect(item).toMatchObject({ folderId, favorite: true, edit: false });
-    expect(item.archivedDate === null).toBe(operation === "unarchive");
-    const ownerItem = await expectJson<Cipher>(
-      await ownerClient.request(path),
+    const item = await expectJson<Cipher & { favorite: boolean }>(
+      await client.request(`${path}/${operation}`, { method: "PUT" }),
     );
+    expect(item).toMatchObject({
+      object: "cipher",
+      folderId,
+      favorite: true,
+      edit: false,
+    });
+    expect(item.archivedDate === null).toBe(operation === "unarchive");
+    expect(
+      (await client.request(`${path}/${operation}`, { method: "PUT" })).status,
+    ).toBe(400);
+    const ownerItem = await expectJson<Cipher>(await ownerClient.request(path));
     expect(ownerItem).toMatchObject({ archivedDate: null, folderId: null });
   }
   expect((await client.request(path, { method: "DELETE" })).status).toBe(403);
+});
+
+test("archive changes the view of recoverable trash without restoring it", async () => {
+  const client = h.authenticated(owner.accessToken);
+  const member = h.authenticated(manager.accessToken);
+  const ids = [shared, owner.cipherId];
+  expect(
+    (await client.json("/api/ciphers/delete", { ids }, { method: "PUT" }))
+      .status,
+  ).toBe(200);
+  const path = `/api/ciphers/${owner.cipherId}`;
+  const archived = await expectJson<{
+    data: (Cipher & { deletedDate: string | null })[];
+  }>(await client.json("/api/ciphers/archive", { ids }, { method: "PUT" }));
+  expect(archived.data.map(({ id }) => id).sort()).toEqual([...ids].sort());
+  for (const cipher of archived.data) {
+    expect(cipher.archivedDate).not.toBeNull();
+    expect(cipher.deletedDate).not.toBeNull();
+  }
+  expect(
+    await expectJson(await member.request(`/api/ciphers/${shared}`)),
+  ).toMatchObject({
+    archivedDate: null,
+    deletedDate: expect.any(String),
+  });
+
+  expect(
+    await expectJson(
+      await client.request(`${path}/unarchive`, { method: "PUT" }),
+    ),
+  ).toMatchObject({
+    object: "cipher",
+    archivedDate: null,
+    deletedDate: expect.any(String),
+  });
+  await run(
+    "UPDATE ciphers SET purge_after = deleted_at WHERE id IN (?, ?)",
+    ...ids,
+  );
+  expect(
+    (await client.request(`${path}/archive`, { method: "PUT" })).status,
+  ).toBe(404);
+  expect(
+    (await client.json("/api/ciphers/unarchive", { ids }, { method: "PUT" }))
+      .status,
+  ).toBe(400);
+});
+
+test("archive rechecks a revoked session even when the item is already archived", async () => {
+  const client = h.authenticated(owner.accessToken);
+  const archive = () =>
+    client.request(`/api/ciphers/${owner.cipherId}/archive`, { method: "PUT" });
+  expect((await archive()).status).toBe(200);
+  const batch = D1Dialect.prototype.batch;
+  let revoked = false;
+  vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+    this: D1Dialect,
+    queries,
+  ) {
+    const first = queries[0];
+    const statement = first && ("sql" in first ? first : first.compile());
+    if (!revoked && statement && /^update "ciphers"/i.test(statement.sql)) {
+      revoked = true;
+      await run("DELETE FROM devices WHERE user_id = ?", owner.userId);
+    }
+    return batch.call(this, queries);
+  });
+  const response = await archive();
+  expect(revoked).toBe(true);
+  expect(response.status).toBe(401);
 });
 
 test("bulk lifecycle operations include writable shared items and return restored revisions", async () => {

@@ -163,6 +163,8 @@ Core scope includes:
   requesting account and device session in the same batch as the mutation.
   Bulk archive and unarchive return the changed items for the client's
   local vault update, with shared items scoped to the requesting member.
+  Archiving or unarchiving recoverable trash changes its archive state without
+  restoring it. A request that changes no archive state returns HTTP 400.
   Edgewarden Web verifies the master password locally before opening a
   protected item or applying protected item actions, including offline.
   It can edit the reprompt preference and display masked password history.
