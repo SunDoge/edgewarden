@@ -529,6 +529,94 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       .run();
   });
 
+  test.each([0, 1] as const)(
+    "rejects Send type %s if its creating device is deactivated before commit",
+    async (type) => {
+      const authorization = `Bearer ${context.accessToken}`;
+      const identifier = crypto.randomUUID();
+      const { access_token } = await expectJson<{ access_token: string }>(
+        await request("/identity/connect/token", {
+          method: "POST",
+          body: new URLSearchParams({
+            grant_type: "password",
+            username: context.email,
+            password: MASTER_PASSWORD_HASH,
+            deviceIdentifier: identifier,
+            deviceName: "Create Send fixture",
+            deviceType: "14",
+          }),
+        }),
+      );
+      const { id: deviceId } = await expectJson<{ id: string }>(
+        await request(`/api/devices/identifier/${identifier}`, {
+          headers: { authorization },
+        }),
+      );
+      const name = `create-send-fixture-${crypto.randomUUID()}`;
+      const snapshot = () =>
+        context.database
+          .prepare(`SELECT
+            (SELECT COUNT(*) FROM sends WHERE name = ?) AS sends,
+            (SELECT revision_date FROM user_revisions
+              WHERE user_id = (SELECT id FROM users WHERE email = ?)) AS revision`)
+          .bind(name, context.email)
+          .first();
+      const before = await snapshot();
+      const executeBatch = D1Dialect.prototype.batch;
+      let deactivated = false;
+      const spy = vi
+        .spyOn(D1Dialect.prototype, "batch")
+        .mockImplementation(async function (this: D1Dialect, queries) {
+          const createsSend = queries.some((query) =>
+            ("sql" in query ? query : query.compile()).sql.startsWith(
+              'insert into "sends"',
+            ),
+          );
+          if (!deactivated && createsSend) {
+            deactivated = true;
+            const response = await request(
+              `/api/devices/${deviceId}/deactivate`,
+              {
+                method: "POST",
+                headers: { authorization },
+              },
+            );
+            assert.equal(response.status, 200);
+          }
+          return executeBatch.call(this, queries);
+        });
+      try {
+        const response = await request(
+          type ? "/api/sends/file/v2" : "/api/sends",
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${access_token}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              type,
+              name,
+              key: "encrypted-send-key",
+              deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+              ...(type
+                ? {
+                    fileLength: 4,
+                    file: { fileName: "encrypted-file-name" },
+                  }
+                : { text: { text: "encrypted-send-text", hidden: false } }),
+            }),
+          },
+        );
+        assert.ok(deactivated);
+        assert.equal(response.status, 401, await response.text());
+        assert.deepEqual(await snapshot(), before);
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
   test("keeps a file Send pending if the uploading device is revoked before publication", async () => {
     const owner = {
       authorization: `Bearer ${context.accessToken}`,

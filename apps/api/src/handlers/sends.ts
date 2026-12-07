@@ -7,8 +7,6 @@ import { CreateTextSendSchema, UpdateSendSchema } from "../schemas/sends";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
 import {
   activeSendRevisionQuery,
-  executeBatch,
-  revisionQuery,
   unclaimedSendRevisionQuery,
 } from "../services/db/batch";
 import { textColumnInJson } from "../services/db/json-array";
@@ -120,10 +118,15 @@ export const createTextSend = factory.createHandlers(
       await setSendPassword(send, password);
     }
 
-    await executeBatch(c.get("dbDialect"), [
-      db.insertInto("sends").values(send),
-      revisionQuery(db, user.id, ts),
-    ]);
+    if (
+      !(await sendsDb.createSend(
+        db,
+        c.get("dbDialect"),
+        c.get("payload"),
+        send,
+      ))
+    )
+      return errorResponse("Unauthorized", 401);
 
     return c.json(sendToResponse(send));
   },

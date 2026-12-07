@@ -10,7 +10,7 @@ import {
   getSendFileObjectKey,
   putBlobObject,
 } from "../services/blob-store";
-import { executeBatch, revisionQuery } from "../services/db/batch";
+import { createSend } from "../services/db/sends";
 import {
   isSendFilePublished,
   publishSendFileObject,
@@ -125,10 +125,8 @@ export const createFileSend = factory.createHandlers(
       await setSendPassword(send, password);
     }
 
-    await executeBatch(c.get("dbDialect"), [
-      db.insertInto("sends").values(send),
-      revisionQuery(db, user.id, ts),
-    ]);
+    if (!(await createSend(db, c.get("dbDialect"), c.get("payload"), send)))
+      return errorResponse("Unauthorized", 401);
 
     return c.json({
       fileUploadType: 0,

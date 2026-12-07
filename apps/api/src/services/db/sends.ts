@@ -7,6 +7,8 @@ import {
 } from "kysely";
 import type { DB, Sends } from "../../types/db";
 import { now } from "../../utils/time";
+import { sessionIdentityQuery, type SessionIdentity } from "../auth";
+import { isRevisionGuardFailure, revisionQuery } from "./batch";
 import type { D1Dialect } from "./d1-dialect";
 
 export async function getSendsByUserId(
@@ -44,9 +46,26 @@ export async function getSendById(
 
 export async function createSend(
   db: Kysely<DB>,
+  dialect: D1Dialect,
+  session: SessionIdentity,
   send: Insertable<Sends>,
-): Promise<void> {
-  await db.insertInto("sends").values(send).execute();
+): Promise<boolean> {
+  const activeSession = sessionIdentityQuery(db, session).select("id");
+  try {
+    await dialect.batch([
+      revisionQuery(
+        db,
+        session.sub,
+        send.created_at,
+        sql<boolean>`EXISTS ${activeSession}`,
+      ),
+      db.insertInto("sends").values(send),
+    ]);
+    return true;
+  } catch (error) {
+    if (isRevisionGuardFailure(error)) return false;
+    throw error;
+  }
 }
 
 export async function updateSend(
