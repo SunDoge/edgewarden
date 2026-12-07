@@ -1001,6 +1001,81 @@ test("publishes organization attachments only for the reserving member with a cu
   expect((await upload(third.url)).status).toBe(404);
 });
 
+test.each(["upload", "delete"] as const)(
+  "rejects an overlapping item edit after an attachment %s changes its revision",
+  async (operation) => {
+    const client = h.authenticated(owner.accessToken);
+    const path = `/api/ciphers/${shared}`;
+    const read = async () =>
+      expectJson<Cipher & { name: string }>(await client.request(path));
+    const edit = () => client.json(path, itemBody(), { method: "PUT" });
+    // Keep competing mutations in the same revision window without relying
+    // on how quickly the requests complete on the test machine.
+    await run(
+      "UPDATE ciphers SET updated_at=? WHERE id=?",
+      Math.floor(Date.now() / 1000) + 3600,
+      shared,
+    );
+    const reservation = await expectJson<{ attachmentId: string; url: string }>(
+      await client.json(`${path}/attachment/v2`, {
+        fileName: "encrypted-file-name",
+        key: "encrypted-file-key",
+        fileSize: 3,
+      }),
+    );
+    const upload = () =>
+      h.request(reservation.url, {
+        method: "POST",
+        body: new Uint8Array([1, 2, 3]),
+      });
+    const remove = () =>
+      client.request(`${path}/attachment/${reservation.attachmentId}`, {
+        method: "DELETE",
+      });
+    if (operation === "delete") expect((await upload()).status).toBe(201);
+    const before = await read();
+    const executeBatch = D1Dialect.prototype.batch;
+    let changed = false;
+    vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+      this: D1Dialect,
+      queries,
+    ) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (
+        !changed &&
+        statement?.sql.startsWith('update "ciphers"') &&
+        statement.parameters.includes(itemBody().name)
+      ) {
+        changed = true;
+        const response =
+          operation === "upload" ? await upload() : await remove();
+        expect(response.status, await response.text()).toBe(
+          operation === "upload" ? 201 : 200,
+        );
+      }
+      return executeBatch.call(this, queries);
+    });
+
+    const staleEdit = await edit();
+    expect(changed).toBe(true);
+    expect(staleEdit.status, await staleEdit.text()).toBe(409);
+    const after = await read();
+    expect(after.name).toBe(before.name);
+    expect(Date.parse(after.revisionDate)).toBe(
+      Date.parse(before.revisionDate) + 1000,
+    );
+    const updated = await expectJson<Cipher & { name: string }>(await edit());
+    expect(updated.name).toBe(itemBody().name);
+    expect(Date.parse(updated.revisionDate)).toBe(
+      Date.parse(after.revisionDate) + 1000,
+    );
+    expect(updated.attachments.map(({ id }) => id)).toEqual(
+      operation === "upload" ? [reservation.attachmentId] : [],
+    );
+  },
+);
+
 test("keeps attachments decryptable when an organization item changes its key", async () => {
   const admin = h.authenticated(owner.accessToken);
   const path = `/api/ciphers/${shared}`;

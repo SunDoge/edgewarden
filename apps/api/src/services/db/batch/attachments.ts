@@ -67,7 +67,8 @@ export function completePendingAttachmentUploadQuery(
 	`.compile(db);
 }
 
-// Attachment metadata and cipher revisions must be committed together so clients never observe a stale attachment list.
+// Advance both the sync revision and the compare-and-swap token so an edit
+// based on the earlier cipher cannot commit with a stale revision.
 export function attachmentCipherUpdateQuery(
   db: Kysely<DB>,
   cipherId: string,
@@ -77,7 +78,8 @@ export function attachmentCipherUpdateQuery(
 ) {
   return sql`
 		UPDATE ciphers
-		SET updated_at = MAX(updated_at + 1, ${timestamp})
+		SET updated_at = MAX(updated_at + 1, ${timestamp}),
+		    mutation_token = ${crypto.randomUUID()}
 		WHERE id = ${cipherId}
 		  AND EXISTS (
 			SELECT 1 FROM attachments
@@ -134,7 +136,8 @@ export function deletedAttachmentCipherUpdateQuery(
 ) {
   return sql`
 		UPDATE ciphers
-		SET updated_at = MAX(updated_at + 1, ${timestamp})
+		SET updated_at = MAX(updated_at + 1, ${timestamp}),
+		    mutation_token = ${deletionToken}
 		WHERE id = ${cipherId}
 		  AND EXISTS (
 			SELECT 1 FROM attachments
