@@ -195,7 +195,9 @@ in the official extension. The fixture registers the extension's device using
 the standard password grant so the server recognizes it. The extension then
 requests approval through its sign-in screen. The fixture approves from a
 separate authenticated device using the request's public key. The extension
-must then sign in and decrypt the synced item.
+must then sign in and decrypt the synced item. The probe also checks that
+the pending approval is visible on a fresh device-list request and disappears
+after approval.
 Combine with `--browser-extension-v2` for a V2 account.
 
 Use `--browser-extension-device-revocation` to sign in with two independent

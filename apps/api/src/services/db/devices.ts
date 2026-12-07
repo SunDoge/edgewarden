@@ -1,6 +1,7 @@
 import { type Kysely, type Selectable, sql } from "kysely";
 import type { DB, Devices } from "../../types/db";
 import { now } from "../../utils/time";
+import { AUTH_REQUEST_TTL_SECONDS } from "./auth-requests";
 
 export async function getDevice(
   db: Kysely<DB>,
@@ -41,6 +42,50 @@ export async function getDevicesByUserId(
     .selectAll()
     .where("user_id", "=", userId)
     .orderBy("updated_at", "desc")
+    .execute();
+}
+
+export function getDevicesWithPendingAuthRequests(
+  db: Kysely<DB>,
+  userId: string,
+) {
+  const cutoff = now() - AUTH_REQUEST_TTL_SECONDS;
+  return db
+    .selectFrom("devices as device")
+    .leftJoin("auth_requests as pending", (join) =>
+      // Select the newest request before checking its decision. A decision must
+      // not make an older request for the same device reappear in this list.
+      join
+        .on((eb) =>
+          eb(
+            "pending.id",
+            "=",
+            eb
+              .selectFrom("auth_requests as request")
+              .select("request.id")
+              .whereRef("request.user_id", "=", "device.user_id")
+              .whereRef(
+                "request.request_device_identifier",
+                "=",
+                "device.device_identifier",
+              )
+              .where("request.type", "in", [0, 1])
+              .where("request.creation_date", ">=", cutoff)
+              .orderBy("request.creation_date", "desc")
+              .orderBy(sql`request.rowid`, "desc")
+              .limit(1),
+          ),
+        )
+        .on("pending.approved", "is", null)
+        .on("pending.response_date", "is", null),
+    )
+    .where("device.user_id", "=", userId)
+    .selectAll("device")
+    .select([
+      "pending.id as pending_request_id",
+      "pending.creation_date as pending_request_created_at",
+    ])
+    .orderBy("device.updated_at", "desc")
     .execute();
 }
 

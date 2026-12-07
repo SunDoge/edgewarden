@@ -6,6 +6,7 @@ import { test, vi } from "vitest";
 import { createDatabase } from "../middleware/db";
 import { invalidateUserCache } from "../services/auth";
 import { encryptCredential } from "../services/credential-protection";
+import { AUTH_REQUEST_TTL_SECONDS } from "../services/db/auth-requests";
 import {
   DEFAULT_EMAIL_SETTINGS,
   EMAIL_SETTINGS_KEY,
@@ -18,6 +19,7 @@ import {
 } from "../services/login-attempts";
 import { runMaintenance } from "../services/maintenance";
 import { loadYubicoCredentials } from "../services/yubico-config";
+import { now, toIso } from "../utils/time";
 import { expectJson } from "./api-harness";
 
 export interface AccountSecurityScenarioContext {
@@ -2429,6 +2431,81 @@ export function registerAccountSecurityScenarios(
     });
     assert.equal(removed.status, 200, await removed.clone().text());
     assert.equal((await retrieveKeys(context.memberAccessToken)).status, 404);
+  });
+
+  test("lists only the newest eligible login request for each owned device", async () => {
+    const db = context.database;
+    const headers = { authorization: `Bearer ${context.memberAccessToken}` };
+    const identifier = crypto.randomUUID();
+    const timestamp = now();
+    const userId = async (email: string) => {
+      const user = await db
+        .prepare("SELECT id FROM users WHERE email=?")
+        .bind(email)
+        .first<{ id: string }>();
+      assert.ok(user);
+      return user.id;
+    };
+    const [memberId, ownerId] = await Promise.all([
+      userId(MEMBER_EMAIL),
+      userId(EMAIL),
+    ]);
+    const deviceId = crypto.randomUUID();
+    const addRequest = async (owner: string, type: number, createdAt: number) => {
+      const id = crypto.randomUUID();
+      await db
+        .prepare(
+          `INSERT INTO auth_requests
+           (id,user_id,type,request_device_identifier,request_device_type,access_code_hash,public_key,creation_date)
+           VALUES (?,?,?,?,14,'test-hash','test-public-key',?)`,
+        )
+        .bind(id, owner, type, identifier, createdAt)
+        .run();
+      return id;
+    };
+    const readDevice = async () => {
+      const list = await expectJson<{
+        data: {
+          id: string;
+          devicePendingAuthRequest: { id: string; creationDate: string } | null;
+        }[];
+      }>(await request("/api/devices", { headers }));
+      const device = list.data.find((entry) => entry.id === deviceId);
+      assert.ok(device);
+      return device.devicePendingAuthRequest;
+    };
+
+    await db
+      .prepare(
+        "INSERT INTO devices (id,user_id,device_identifier,name,type,created_at,updated_at) VALUES (?,?,?,'Device approval test',14,?,?)",
+      )
+      .bind(deviceId, memberId, identifier, timestamp, timestamp)
+      .run();
+    try {
+      await addRequest(memberId, 0, timestamp - AUTH_REQUEST_TTL_SECONDS - 1);
+      await addRequest(ownerId, 0, timestamp);
+      assert.equal(await readDevice(), null);
+      await addRequest(memberId, 0, timestamp - 1);
+      await addRequest(memberId, 1, timestamp - 1);
+      const latest = await addRequest(memberId, 0, timestamp - 1);
+      await addRequest(memberId, 2, timestamp);
+      assert.deepEqual(await readDevice(), {
+        id: latest,
+        creationDate: toIso(timestamp - 1),
+      });
+      await db
+        .prepare("UPDATE auth_requests SET approved=0,response_date=? WHERE id=?")
+        .bind(timestamp, latest)
+        .run();
+      assert.equal(await readDevice(), null);
+    } finally {
+      await db.batch([
+        db
+          .prepare("DELETE FROM auth_requests WHERE request_device_identifier=?")
+          .bind(identifier),
+        db.prepare("DELETE FROM devices WHERE id=?").bind(deviceId),
+      ]);
+    }
   });
 
   test("requires current user verification for authenticator secrets", async () => {

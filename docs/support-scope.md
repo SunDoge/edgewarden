@@ -200,6 +200,8 @@ Core scope includes:
   and can enroll and use PRF-enabled passkeys for V2 vault unlock. The official
   clients' waiting screen receives approval on the anonymous SignalR hub.
   It fetches the result separately using the request's access code.
+  The official device list includes the latest pending login approval for each
+  registered device and clears it when the request is decided or expires.
   Account-login passkey management accepts a master password hash or a
   one-time email code. Management challenges expire on account-session
   revocation or account-key rotation.

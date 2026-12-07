@@ -77,12 +77,22 @@ function schedulePushUnregistration(
 }
 
 export const listDevices = factory.createHandlers(async (c) => {
-  const devices = await devicesDb.getDevicesByUserId(
+  const devices = await devicesDb.getDevicesWithPendingAuthRequests(
     c.get("db"),
     c.get("user").id,
   );
   return c.json({
-    data: devices.map(deviceToResponse),
+    data: devices.map((device) => ({
+      ...deviceToResponse(device),
+      devicePendingAuthRequest:
+        device.pending_request_id !== null &&
+        device.pending_request_created_at !== null
+          ? {
+              id: device.pending_request_id,
+              creationDate: toIso(device.pending_request_created_at),
+            }
+          : null,
+    })),
     object: "list",
     continuationToken: null,
   });

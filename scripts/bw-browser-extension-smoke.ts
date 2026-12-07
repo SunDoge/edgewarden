@@ -436,8 +436,39 @@ export async function verifyBrowserExtension(
           page.getByTestId("login-with-device-button").press("Enter"),
         ]);
         assert.equal(createdRequest.status(), 200);
-        const { id: requestId, publicKey } = await createdRequest.json();
+        const { id: requestId, publicKey, requestDeviceIdentifier, creationDate } =
+          (await createdRequest.json()) as {
+            id: string;
+            publicKey: string;
+            requestDeviceIdentifier: string;
+            creationDate: string;
+          };
         assert(typeof requestId === "string" && typeof publicKey === "string");
+        const readPendingApproval = async () => {
+          const response = await fetch(new URL("/api/devices", server), {
+            headers: { authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(5_000),
+          });
+          assert.equal(response.status, 200);
+          const { data } = (await response.json()) as {
+            data: {
+              identifier: string;
+              devicePendingAuthRequest: {
+                id: string;
+                creationDate: string;
+              } | null;
+            }[];
+          };
+          const device = data.find(
+            ({ identifier }) => identifier === requestDeviceIdentifier,
+          );
+          assert(device, "Expected the registered extension in the device list");
+          return device.devicePendingAuthRequest;
+        };
+        assert.deepEqual(await readPendingApproval(), {
+          id: requestId,
+          creationDate,
+        });
         const approved = await fetch(
           new URL(`/api/auth-requests/${requestId}`, server),
           {
@@ -461,6 +492,7 @@ export async function verifyBrowserExtension(
           200,
           "The other device could not approve the request",
         );
+        assert.equal(await readPendingApproval(), null);
       } else {
         await submitPassword(page, password);
       }
