@@ -9,10 +9,12 @@ import {
   auditEventInsertQuery,
   auditRequestMetadata,
 } from "../../services/audit";
+import { sessionIdentityQuery } from "../../services/auth";
 import {
   conditionalCipherRevisionQuery,
   organizationCipherMembership,
 } from "../../services/ciphers/access";
+import { isRevisionGuardFailure, revisionQuery } from "../../services/db/batch";
 import { errorResponse } from "../../utils/response";
 import { now } from "../../utils/time";
 
@@ -23,17 +25,12 @@ export const purgeCiphers = factory.createHandlers(
     const user = c.get("user");
     const { organizationId } = c.req.valid("query");
     const db = c.get("db");
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const authorization = organizationId
-      ? organizationCipherMembership(db, user, organizationId, true).select(
-          "member.id",
-        )
-      : db
-          .selectFrom("users")
-          .select("id")
-          .where("id", "=", user.id)
-          .where("security_stamp", "=", user.security_stamp)
-          .where("status", "=", "active")
-          .where("deletion_requested_at", "is", null);
+      ? organizationCipherMembership(db, user, organizationId, true)
+          .select("member.id")
+          .where(({ exists }) => exists(session))
+      : session;
     if (organizationId && !(await authorization.executeTakeFirst()))
       return errorResponse("Organization not found", 404);
     if (!(await verifyAccountActionSecret(c, c.req.valid("json"))))
@@ -60,10 +57,34 @@ export const purgeCiphers = factory.createHandlers(
     const purgeQuery = organizationId
       ? purgeBaseQuery.where("org_id", "=", organizationId)
       : purgeBaseQuery.where("user_id", "=", user.id);
-    const [authorized] = await c.get("dbDialect").batch([
+    const authorized = sql<boolean>`EXISTS ${authorization}`;
+    const batch = c.get("dbDialect").batch([
       authorization,
-      purgeQuery.where(({ exists }) => exists(authorization)),
-      conditionalCipherRevisionQuery(db, committed, mutationToken, timestamp),
+      purgeQuery.where(authorized),
+      ...(organizationId
+        ? [
+            conditionalCipherRevisionQuery(
+              db,
+              committed,
+              mutationToken,
+              timestamp,
+            ),
+          ]
+        : [
+            revisionQuery(db, user.id, timestamp, authorized),
+            // Detach folder references from retained tombstones and shared views.
+            db
+              .updateTable("ciphers")
+              .set({ folder_id: null })
+              .where("user_id", "=", user.id)
+              .where("folder_id", "is not", null),
+            db
+              .updateTable("cipher_user_settings")
+              .set({ folder_id: null, updated_at: timestamp })
+              .where("user_id", "=", user.id)
+              .where("folder_id", "is not", null),
+            db.deleteFrom("folders").where("user_id", "=", user.id),
+          ]),
       auditEventInsertQuery(
         db,
         {
@@ -82,13 +103,15 @@ export const purgeCiphers = factory.createHandlers(
               : "email-otp",
           },
         },
-        sql<boolean>`EXISTS (
-          SELECT 1 FROM ciphers WHERE mutation_token = ${mutationToken}
-        )`,
+        organizationId ? sql<boolean>`${committed} IS NOT NULL` : authorized,
         timestamp,
       ),
     ]);
-    if (!authorized.rows.length)
+    const result = await batch.catch((error) => {
+      if (isRevisionGuardFailure(error)) return null;
+      throw error;
+    });
+    if (!result?.[0].rows.length)
       return errorResponse("Account or organization access changed.", 409);
     if (organizationId) c.set("organizationVaultMutation", organizationId);
     return new Response(null, { status: 200 });

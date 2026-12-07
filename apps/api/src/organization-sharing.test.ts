@@ -2278,6 +2278,103 @@ test("requires a confirmed full-access administrator to purge an organization", 
   ).toBe(200);
 });
 
+test.each(["populated", "folders only"])(
+  "clears the %s personal vault and preserves shared items",
+  async (vault) => {
+    const folderId = crypto.randomUUID();
+    const otherFolderId = crypto.randomUUID();
+    for (const [id, account] of [
+      [folderId, owner],
+      [otherFolderId, manager],
+    ] as const) {
+      await run(
+        "INSERT INTO folders (id,user_id,name,created_at,updated_at) VALUES (?,?,?,1,1)",
+        id,
+        account.userId,
+        "encrypted-folder",
+      );
+      await run(
+        "INSERT INTO cipher_user_settings (cipher_id,user_id,folder_id,favorite,updated_at) VALUES (?,?,?,1,1)",
+        shared,
+        account.userId,
+        id,
+      );
+    }
+    if (vault === "folders only")
+      await run("DELETE FROM ciphers WHERE id=?", owner.cipherId);
+    else
+      await run(
+        "UPDATE ciphers SET folder_id=? WHERE id=?",
+        folderId,
+        owner.cipherId,
+      );
+
+    const client = h.authenticated(owner.accessToken);
+    const revision = async () =>
+      expectJson<number>(await client.request("/api/accounts/revision-date"));
+    const before = await revision();
+    const response = await client.json("/api/ciphers/purge", {
+      masterPasswordHash: "sharing-password-hash",
+    });
+    expect(response.status, await response.text()).toBe(200);
+    expect(await revision()).toBeGreaterThan(before);
+    expect((await client.request(`/api/folders/${folderId}`)).status).toBe(404);
+    expect((await client.request(`/api/ciphers/${owner.cipherId}`)).status).toBe(
+      404,
+    );
+    const readShared = async (account: Account) =>
+      expectJson<{ folderId: string | null; favorite: boolean }>(
+        await h.authenticated(account.accessToken).request(`/api/ciphers/${shared}`),
+      );
+    expect(await readShared(owner)).toMatchObject({
+      folderId: null,
+      favorite: true,
+    });
+    expect(await readShared(manager)).toMatchObject({
+      folderId: otherFolderId,
+      favorite: true,
+    });
+  },
+);
+
+test.each(["personal", "organization"])(
+  "rejects the %s vault purge if the device session is revoked before commit",
+  async (scope) => {
+    const isOrganization = scope === "organization";
+    const before = await h.database
+      .prepare("SELECT revision_date FROM user_revisions WHERE user_id=?")
+      .bind(owner.userId)
+      .first();
+    const executeBatch = D1Dialect.prototype.batch;
+    const revoke = vi
+      .spyOn(D1Dialect.prototype, "batch")
+      .mockImplementationOnce(async function (this: D1Dialect, queries) {
+        await run("DELETE FROM devices WHERE user_id=?", owner.userId);
+        return executeBatch.call(this, queries);
+      });
+    const response = await h.authenticated(owner.accessToken).json(
+      isOrganization
+        ? `/api/ciphers/purge?organizationId=${org}`
+        : "/api/ciphers/purge",
+      { masterPasswordHash: "sharing-password-hash" },
+    );
+    expect(revoke).toHaveBeenCalled();
+    expect(response.status, await response.text()).toBe(409);
+    expect(
+      await h.database
+        .prepare("SELECT deleted_at FROM ciphers WHERE id=?")
+        .bind(isOrganization ? shared : owner.cipherId)
+        .first(),
+    ).toEqual({ deleted_at: null });
+    expect(
+      await h.database
+        .prepare("SELECT revision_date FROM user_revisions WHERE user_id=?")
+        .bind(owner.userId)
+        .first(),
+    ).toEqual(before);
+  },
+);
+
 test.each([
   "device registration",
   "device session stamp",

@@ -208,8 +208,10 @@ Core scope includes:
   mail provider. The code is scoped to the signed-in account, expires after
   five minutes, and succeeds once across standalone verification, personal API
   key management, account deletion, vault purge, account passkey management,
-  and verification to manage two-step login or view its recovery code. Purging
-  an organization requires a confirmed owner or administrator with full
+  and verification to manage two-step login or view its recovery code. Vault
+  purge rechecks the requesting session at commit time. A personal purge removes
+  personal items and folders, including folder assignments on shared items.
+  Purging an organization requires a confirmed owner or administrator with full
   collection access.
 - Account email verification and changes through the configured mail provider.
   Both the code request and the final change require an active device session
