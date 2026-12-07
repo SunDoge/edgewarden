@@ -1,3 +1,5 @@
+import { errorResponse } from "../utils/response";
+
 const DEFAULT_CONTENT_TYPE = "application/octet-stream";
 export const KV_MAX_OBJECT_BYTES = 25 * 1024 * 1024;
 
@@ -258,6 +260,39 @@ export async function getBlobObject(
   if (primary === "kv") return (await readKv()) ?? readR2();
   if (primary === "r2") return (await readR2()) ?? readKv();
   return null;
+}
+
+export async function downloadBlob(
+  env: CloudflareBindings,
+  context: Pick<ExecutionContext, "waitUntil">,
+  key: string,
+  authorize: () => Promise<Response | undefined>,
+  { missing, contentType }: { missing: string; contentType?: string },
+): Promise<Response> {
+  const stored = await getBlobObject(env, key).then(
+    (object) => ({ object }),
+    (error: unknown) => ({ error }),
+  );
+  const object = "object" in stored ? stored.object : null;
+  let body = object?.body;
+  try {
+    // Authorize after storage I/O and before handing any bytes to the caller.
+    const denied = await authorize();
+    if (denied) return denied;
+    if ("error" in stored) throw stored.error;
+    if (!object || !body) return errorResponse(missing, 404);
+    const response = new Response(body, {
+      headers: {
+        "Content-Type": contentType ?? object.contentType,
+        "Content-Length": String(object.size),
+        "Cache-Control": "private, no-store",
+      },
+    });
+    body = null;
+    return response;
+  } finally {
+    if (body) context.waitUntil(body.cancel().catch(() => undefined));
+  }
 }
 
 export async function deleteBlobObject(

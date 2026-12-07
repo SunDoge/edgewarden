@@ -3,6 +3,7 @@ import type { Selectable } from "kysely";
 import type { HonoEnv } from "../env";
 import { factory } from "../http/factory";
 import {
+  downloadBlob,
   getBlobObject,
   getStoredSendFileObjectKey,
 } from "../services/blob-store";
@@ -27,7 +28,7 @@ import {
   verifySendFileDownloadToken,
 } from "../utils/jwt";
 import { errorResponse } from "../utils/response";
-import { accountRevisionMillis, toIso } from "../utils/time";
+import { accountRevisionMillis, now, toIso } from "../utils/time";
 
 // ── Public sends router (unauthenticated APIs) ───────────────────────────────
 
@@ -179,29 +180,27 @@ export const downloadSendFile = factory.createHandlers(async (c) => {
   if (claims.sendId !== sendId || claims.fileId !== fileId) {
     return errorResponse("Token mismatch", 401);
   }
-  const send = await sendsDb.getSendById(c.get("db"), sendId);
-  if (
-    !send ||
-    send.type !== 1 ||
-    String(parseStoredSendData(send).id || "") !== fileId ||
-    send.disabled === 1 ||
-    (send.expiration_date !== null &&
-      send.expiration_date <= Math.floor(Date.now() / 1000)) ||
-    send.purge_token !== null ||
-    getStoredSendFileObjectKey(send, fileId) !== claims.storageKey ||
-    !(await matchesSendAccessPolicy(send, secret, claims.policy))
-  ) {
-    return errorResponse("Send file not found", 404);
-  }
-
-  const object = await getBlobObject(c.env, claims.storageKey);
-  if (!object) {
-    return errorResponse("Send file not found", 404);
-  }
-
-  c.header("Content-Type", object.contentType || "application/octet-stream");
-  c.header("Content-Length", String(object.size));
-  c.header("Cache-Control", "private, no-cache");
-
-  return c.body(object.body as any);
+  return downloadBlob(
+    c.env,
+    c.executionCtx,
+    claims.storageKey,
+    async () => {
+      const send = await sendsDb.getSendById(c.get("db"), sendId);
+      if (claims.exp <= now())
+        return errorResponse("Invalid or expired token", 401);
+      if (
+        !send ||
+        send.type !== 1 ||
+        String(parseStoredSendData(send).id || "") !== fileId ||
+        send.disabled === 1 ||
+        (send.expiration_date !== null && send.expiration_date <= now()) ||
+        send.purge_token !== null ||
+        getStoredSendFileObjectKey(send, fileId) !== claims.storageKey ||
+        !(await matchesSendAccessPolicy(send, secret, claims.policy))
+      ) {
+        return errorResponse("Send file not found", 404);
+      }
+    },
+    { missing: "Send file not found" },
+  );
 });

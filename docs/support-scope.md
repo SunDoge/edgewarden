@@ -216,9 +216,12 @@ Core scope includes:
   Edgewarden Web displays these dates in the browser's time zone and preserves
   them when the owner edits other Send fields.
   Lowering the access limit below its current count blocks new access without
-  changing the count.
+  changing the count. Issued links retain their allocated access when the
+  owner lowers the limit.
   Changing recipients or password protection, or disabling or re-enabling a
   Send, invalidates previously issued codes, access tokens and download links.
+  File downloads check the current Send policy and link expiration after
+  opening storage, before streaming bytes. Responses are marked `no-store`.
 - Optional password-hint email through the configured mail provider.
 - Official-client email verification of protected actions through the configured
   mail provider. The code is scoped to the signed-in account, expires after

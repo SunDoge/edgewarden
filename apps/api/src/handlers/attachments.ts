@@ -9,7 +9,7 @@ import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
 import { discardUnpublishedBlob } from "../services/blob-gc";
 import {
   createAttachmentUploadObjectKey,
-  getBlobObject,
+  downloadBlob,
   getBlobStorageMaxBytes,
   putBlobObject,
 } from "../services/blob-store";
@@ -543,40 +543,28 @@ export const downloadAttachment = factory.createHandlers(async (c) => {
   if (!secret || !token) return errorResponse("Download token required", 401);
   const claims = await verifyAttachmentDownloadToken(token, secret);
   if (!claims) return errorResponse("Invalid or expired download token", 401);
-  const stored = await getBlobObject(c.env, claims.storageKey).then(
-    (object) => ({ object }),
-    (error: unknown) => ({ error }),
+  return downloadBlob(
+    c.env,
+    c.executionCtx,
+    claims.storageKey,
+    async () => {
+      const allowed = await authorizedAttachmentDownloadQuery(
+        c.get("db"),
+        claims,
+        now(),
+      ).executeTakeFirst();
+      if (claims.exp <= now())
+        return errorResponse("Invalid or expired download token", 401);
+      if (!allowed && claims.emergencyAccessId)
+        return errorResponse("Emergency access is no longer approved.", 403);
+      if (!allowed?.attachment_id)
+        return errorResponse("Attachment not found", 404);
+    },
+    {
+      missing: "Attachment content not found",
+      contentType: "application/octet-stream",
+    },
   );
-  const object = "object" in stored ? stored.object : null;
-  let body = object?.body;
-  try {
-    // Storage reads can wait on I/O. Check current grants before releasing bytes.
-    const allowed = await authorizedAttachmentDownloadQuery(
-      c.get("db"),
-      claims,
-      now(),
-    ).executeTakeFirst();
-    if (claims.exp <= now())
-      return errorResponse("Invalid or expired download token", 401);
-    if (!allowed && claims.emergencyAccessId)
-      return errorResponse("Emergency access is no longer approved.", 403);
-    if (!allowed?.attachment_id)
-      return errorResponse("Attachment not found", 404);
-    if ("error" in stored) throw stored.error;
-    if (!object || !body)
-      return errorResponse("Attachment content not found", 404);
-    const response = new Response(body, {
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": String(object.size),
-        "Cache-Control": "private, no-store",
-      },
-    });
-    body = null;
-    return response;
-  } finally {
-    if (body) c.executionCtx.waitUntil(body.cancel().catch(() => undefined));
-  }
 });
 
 export const deleteAttachment = factory.createHandlers(
