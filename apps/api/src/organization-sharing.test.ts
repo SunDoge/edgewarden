@@ -261,6 +261,70 @@ test("persists archive dates sent with native cipher writes without changing oth
   expect((await read(memberClient, owner.cipherId)).archivedDate).toBeNull();
 });
 
+test("shares a vault batch larger than D1's per-statement parameter limit", async () => {
+  const ownerClient = h.authenticated(owner.accessToken);
+  const memberClient = h.authenticated(manager.accessToken);
+  const ids = Array.from({ length: 120 }, () => crypto.randomUUID());
+  await run(
+    "INSERT INTO ciphers (id,user_id,type,name,data,created_at,updated_at) SELECT value,?,2,'encrypted-note','{}',1,1 FROM json_each(?)",
+    owner.userId,
+    JSON.stringify(ids),
+  );
+  const share = () =>
+    ownerClient.json(
+      "/api/ciphers/share",
+      {
+        collectionIds: [allowed, hidden],
+        ciphers: ids.map((id) => ({ ...itemBody(), id, type: 2 })),
+      },
+      { method: "PUT" },
+    );
+
+  const attachmentPath = `/api/ciphers/${ids.at(-1)}/attachment`;
+  const pending = await expectJson<{ attachmentId: string }>(
+    await ownerClient.json(`${attachmentPath}/v2`, {
+      fileName: "encrypted-file-name",
+      key: "encrypted-file-key",
+      fileSize: 3,
+    }),
+  );
+  expect((await share()).status).toBe(409);
+  expect(
+    await h.database
+      .prepare(
+        "SELECT COUNT(*) AS count FROM ciphers WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))",
+      )
+      .bind(owner.userId, JSON.stringify(ids))
+      .first<number>("count"),
+  ).toBe(ids.length);
+  expect(
+    (
+      await ownerClient.request(`${attachmentPath}/${pending.attachmentId}`, {
+        method: "DELETE",
+      })
+    ).status,
+  ).toBe(200);
+
+  const result = await expectJson<{ data: Cipher[] }>(await share());
+  expect(result.data.map(({ id }) => id)).toEqual(ids);
+  expect(
+    result.data.every(
+      ({ collectionIds }) =>
+        collectionIds.length === 2 &&
+        collectionIds.includes(allowed) &&
+        collectionIds.includes(hidden),
+    ),
+  ).toBe(true);
+  const { ciphers } = await expectJson<{ ciphers: Cipher[] }>(
+    await memberClient.request("/api/sync"),
+  );
+  for (const id of ids) {
+    expect(ciphers.find((cipher) => cipher.id === id)?.collectionIds).toEqual([
+      allowed,
+    ]);
+  }
+});
+
 test("moves personal and shared items in one transaction without changing item revisions", async () => {
   const memberClient = h.authenticated(manager.accessToken);
   const ownerClient = h.authenticated(owner.accessToken);

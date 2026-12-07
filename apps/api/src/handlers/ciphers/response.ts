@@ -63,7 +63,7 @@ export async function loadCipherResponse(
 export async function loadCipherResponses(
   c: Context<HonoEnv>,
   ids: string[],
-  object: "cipher" | "cipherMini" = "cipher",
+  object: "cipher" | "cipherDetails" | "cipherMini" = "cipher",
 ) {
   if (!ids.length) return [];
   const user = c.get("user");

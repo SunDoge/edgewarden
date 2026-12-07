@@ -25,7 +25,7 @@ import type { EdgewardenBatchQuery } from "../../services/db/d1-dialect";
 import * as foldersDb from "../../services/db/folders";
 import { errorResponse } from "../../utils/response";
 import { now, optionalIsoToUnix } from "../../utils/time";
-import { prepareCipherAttachmentMutation } from "../../services/ciphers/attachment-mutation";
+import { prepareCipherAttachmentMutations } from "../../services/ciphers/attachment-mutation";
 import { loadCipherResponse } from "./response";
 
 // Mutation tokens bind follow-up collection and revision statements to the exact cipher update that committed.
@@ -131,10 +131,9 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
   // Keep revisions monotonic even when two writes happen in the same second.
   const ts = Math.max(now(), cipher.updated_at + 1);
   const mutationToken = crypto.randomUUID();
-  const attachmentMutation = await prepareCipherAttachmentMutation(
+  const attachmentMutation = await prepareCipherAttachmentMutations(
     db,
-    cipher,
-    body,
+    [{ cipher, body }],
     mutationToken,
     sharingPersonalCipher,
   );

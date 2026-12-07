@@ -396,6 +396,8 @@ Pending attachment uploads also block sharing. The official
 organization management view can upload attachments as an owner or
 administrator with full collection access. Renewing or completing those
 uploads requires the same permission.
+When sharing a batch, ownership and collection assignments change in one
+transaction. A pending upload on any selected item blocks the entire request.
 Creating or sharing an item rechecks write access to every destination
 collection in the transaction that commits the item and its collection links.
 Changing an item's collections also rechecks its current links and the
