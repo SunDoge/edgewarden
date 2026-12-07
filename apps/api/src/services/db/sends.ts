@@ -8,8 +8,12 @@ import {
 import type { DB, Sends } from "../../types/db";
 import { now } from "../../utils/time";
 import { sessionIdentityQuery, type SessionIdentity } from "../auth";
-import { isRevisionGuardFailure, revisionQuery } from "./batch";
-import type { D1Dialect } from "./d1-dialect";
+import {
+  isRevisionGuardFailure,
+  revisionQuery,
+  sendMutationRevisionQuery,
+} from "./batch";
+import type { D1Dialect, EdgewardenBatchQuery } from "./d1-dialect";
 
 export async function getSendsByUserId(
   db: Kysely<DB>,
@@ -64,6 +68,24 @@ export async function createSend(
     return true;
   } catch (error) {
     if (isRevisionGuardFailure(error)) return false;
+    throw error;
+  }
+}
+
+export async function mutateSends(
+  db: Kysely<DB>,
+  dialect: D1Dialect,
+  args: Parameters<typeof sendMutationRevisionQuery>[1],
+  queries: readonly EdgewardenBatchQuery[],
+) {
+  try {
+    const [, ...results] = await dialect.batch([
+      sendMutationRevisionQuery(db, args),
+      ...queries,
+    ]);
+    return results;
+  } catch (error) {
+    if (isRevisionGuardFailure(error)) return null;
     throw error;
   }
 }

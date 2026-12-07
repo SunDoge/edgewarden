@@ -5,10 +5,6 @@ import { factory } from "../http/factory";
 import { BulkIdsSchema } from "../schemas/ciphers";
 import { CreateTextSendSchema, UpdateSendSchema } from "../schemas/sends";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
-import {
-  activeSendRevisionQuery,
-  unclaimedSendRevisionQuery,
-} from "../services/db/batch";
 import { textColumnInJson } from "../services/db/json-array";
 import * as sendsDb from "../services/db/sends";
 import { setSendPassword } from "../services/sends/password";
@@ -144,32 +140,42 @@ export const deleteSends = factory.createHandlers(
     }
 
     const ts = now();
-    await c.get("dbDialect").batch([
-      activeSendRevisionQuery(db, user.id, ids, ts),
-      auditEventInsertQuery(
-        db,
-        {
-          actorUserId: user.id,
-          action: "send.delete.bulk",
-          category: "vault",
-          targetType: "send",
-          metadata: auditRequestMetadata(c.req.raw),
-        },
-        sql<boolean>`EXISTS (
+    const results = await sendsDb.mutateSends(
+      db,
+      c.get("dbDialect"),
+      {
+        session: c.get("payload"),
+        ids,
+        scope: "active",
+        timestamp: ts,
+      },
+      [
+        auditEventInsertQuery(
+          db,
+          {
+            actorUserId: user.id,
+            action: "send.delete.bulk",
+            category: "vault",
+            targetType: "send",
+            metadata: auditRequestMetadata(c.req.raw),
+          },
+          sql<boolean>`EXISTS (
 						SELECT 1 FROM sends
 						WHERE ${textColumnInJson("id", ids)}
 						  AND user_id = ${user.id}
 						  AND deletion_date > ${ts}
 					)`,
-        ts,
-      ),
-      db
-        .updateTable("sends")
-        .set({ deletion_date: ts, updated_at: ts })
-        .where(textColumnInJson("id", ids))
-        .where("user_id", "=", user.id)
-        .where("deletion_date", ">", ts),
-    ]);
+          ts,
+        ),
+        db
+          .updateTable("sends")
+          .set({ deletion_date: ts, updated_at: ts })
+          .where(textColumnInJson("id", ids))
+          .where("user_id", "=", user.id)
+          .where("deletion_date", ">", ts),
+      ],
+    );
+    if (!results) return errorResponse("Unauthorized", 401);
     return new Response(null, { status: 200 });
   },
 );
@@ -276,16 +282,26 @@ export const updateSend = factory.createHandlers(
     }
 
     const ts = now();
-    const [updatedResult] = await c.get("dbDialect").batch([
-      db
-        .updateTable("sends")
-        .set({ ...updateData, updated_at: ts })
-        .where("id", "=", sendId)
-        .where("user_id", "=", user.id)
-        .where("purge_token", "is", null),
-      unclaimedSendRevisionQuery(db, user.id, [sendId], ts),
-    ]);
-    if (updatedResult.numAffectedRows !== 1n)
+    const results = await sendsDb.mutateSends(
+      db,
+      c.get("dbDialect"),
+      {
+        session: c.get("payload"),
+        ids: [sendId],
+        scope: "unclaimed",
+        timestamp: ts,
+      },
+      [
+        db
+          .updateTable("sends")
+          .set({ ...updateData, updated_at: ts })
+          .where("id", "=", sendId)
+          .where("user_id", "=", user.id)
+          .where("purge_token", "is", null),
+      ],
+    );
+    if (!results) return errorResponse("Unauthorized", 401);
+    if (results[0].numAffectedRows !== 1n)
       return errorResponse("Send is being purged", 409);
 
     const updated = await sendsDb.getSendById(db, sendId);
@@ -301,33 +317,43 @@ export const deleteSend = factory.createHandlers(async (c) => {
   const sendId = send.id;
 
   const ts = now();
-  await c.get("dbDialect").batch([
-    activeSendRevisionQuery(db, user.id, [sendId], ts),
-    auditEventInsertQuery(
-      db,
-      {
-        actorUserId: user.id,
-        action: "send.delete",
-        category: "vault",
-        targetType: "send",
-        targetId: sendId,
-        metadata: auditRequestMetadata(c.req.raw),
-      },
-      sql<boolean>`EXISTS (
+  const results = await sendsDb.mutateSends(
+    db,
+    c.get("dbDialect"),
+    {
+      session: c.get("payload"),
+      ids: [sendId],
+      scope: "active",
+      timestamp: ts,
+    },
+    [
+      auditEventInsertQuery(
+        db,
+        {
+          actorUserId: user.id,
+          action: "send.delete",
+          category: "vault",
+          targetType: "send",
+          targetId: sendId,
+          metadata: auditRequestMetadata(c.req.raw),
+        },
+        sql<boolean>`EXISTS (
 					SELECT 1 FROM sends
 					WHERE id = ${sendId}
 					  AND user_id = ${user.id}
 					  AND deletion_date > ${ts}
 				)`,
-      ts,
-    ),
-    db
-      .updateTable("sends")
-      .set({ deletion_date: ts, updated_at: ts })
-      .where("id", "=", sendId)
-      .where("user_id", "=", user.id)
-      .where("deletion_date", ">", ts),
-  ]);
+        ts,
+      ),
+      db
+        .updateTable("sends")
+        .set({ deletion_date: ts, updated_at: ts })
+        .where("id", "=", sendId)
+        .where("user_id", "=", user.id)
+        .where("deletion_date", ">", ts),
+    ],
+  );
+  if (!results) return errorResponse("Unauthorized", 401);
   return new Response(null, { status: 200 });
 });
 
@@ -338,24 +364,34 @@ const removeSendAuthentication = factory.createHandlers(async (c) => {
   const sendId = send.id;
 
   const ts = now();
-  const [updatedResult] = await c.get("dbDialect").batch([
-    db
-      .updateTable("sends")
-      .set({
-        password_hash: null,
-        password_salt: null,
-        password_iterations: null,
-        password_algorithm: null,
-        auth_type: 2,
-        emails: null,
-        updated_at: ts,
-      })
-      .where("id", "=", sendId)
-      .where("user_id", "=", user.id)
-      .where("purge_token", "is", null),
-    unclaimedSendRevisionQuery(db, user.id, [sendId], ts),
-  ]);
-  if (updatedResult.numAffectedRows !== 1n)
+  const results = await sendsDb.mutateSends(
+    db,
+    c.get("dbDialect"),
+    {
+      session: c.get("payload"),
+      ids: [sendId],
+      scope: "unclaimed",
+      timestamp: ts,
+    },
+    [
+      db
+        .updateTable("sends")
+        .set({
+          password_hash: null,
+          password_salt: null,
+          password_iterations: null,
+          password_algorithm: null,
+          auth_type: 2,
+          emails: null,
+          updated_at: ts,
+        })
+        .where("id", "=", sendId)
+        .where("user_id", "=", user.id)
+        .where("purge_token", "is", null),
+    ],
+  );
+  if (!results) return errorResponse("Unauthorized", 401);
+  if (results[0].numAffectedRows !== 1n)
     return errorResponse("Send is being purged", 409);
 
   const updated = await sendsDb.getSendById(db, sendId);

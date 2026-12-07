@@ -153,9 +153,9 @@ Core scope includes:
 - Text and file Send, including passwords, recipient email verification with a
   configured mail provider, access limits, expiration, deletion, and public
   download flows. A file Send accepts one successful upload. Later attempts to
-  renew the upload or replace the published file are rejected. Creating a text
-  or file Send and publishing the file both recheck the device session before
-  committing. Successful text
+  renew the upload or replace the published file are rejected. Creating,
+  editing, or deleting a Send and publishing a file recheck the device session
+  in the transaction that commits the change. Successful text
   access or issuance of a file download link advances the owner's sync revision
   and notifies their clients of the updated access count. Editing a protected
   Send preserves its password when the client omits it or echoes the status marker.

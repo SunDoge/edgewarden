@@ -857,6 +857,129 @@ export function registerSendScenarios(context: SendScenarioContext): void {
     assert.ok(sync.sends.some((send) => send.id === context.sendId));
   });
 
+  test.each([
+    "edit",
+    "disable",
+    "remove-auth",
+    "remove-password",
+    "delete",
+    "bulk-delete",
+  ] as const)(
+    "rolls back Send %s when the device session ends before the batch",
+    async (operation) => {
+      const owner = {
+        authorization: `Bearer ${context.accessToken}`,
+        "content-type": "application/json",
+      };
+      const identifier = crypto.randomUUID();
+      const { access_token } = await expectJson<{ access_token: string }>(
+        await request("/identity/connect/token", {
+          method: "POST",
+          body: new URLSearchParams({
+            grant_type: "password",
+            username: context.email,
+            password: MASTER_PASSWORD_HASH,
+            deviceIdentifier: identifier,
+            deviceName: "Send mutation fixture",
+            deviceType: "14",
+          }),
+        }),
+      );
+      const { id: deviceId } = await expectJson<{ id: string }>(
+        await request(`/api/devices/identifier/${identifier}`, {
+          headers: owner,
+        }),
+      );
+      const { id: sendId } = await expectJson<{ id: string }>(
+        await request("/api/sends", {
+          method: "POST",
+          headers: owner,
+          body: JSON.stringify({
+            type: 0,
+            name: "encrypted-send-mutation-fixture",
+            key: "encrypted-key",
+            authType: 1,
+            password: `fixture-${crypto.randomUUID()}`,
+            text: { text: "encrypted-text" },
+            deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+          }),
+        }),
+      );
+      const snapshot = () =>
+        context.database
+          .prepare(`SELECT send.*,
+          (SELECT revision_date FROM user_revisions WHERE user_id = send.user_id) AS revision,
+          (SELECT COUNT(*) FROM audit_logs WHERE action = 'send.delete.bulk'
+            AND actor_user_id = send.user_id) AS bulk_delete_audits,
+          (SELECT COUNT(*) FROM audit_logs WHERE target_id = send.id) AS send_audits
+          FROM sends send WHERE send.id = ?`)
+          .bind(sendId)
+          .first();
+      const before = await snapshot();
+      const executeBatch = D1Dialect.prototype.batch;
+      let deactivated = false;
+      const spy = vi
+        .spyOn(D1Dialect.prototype, "batch")
+        .mockImplementation(async function (this: D1Dialect, queries) {
+          const changesSend = queries.some((query) =>
+            ("sql" in query ? query : query.compile()).sql.startsWith(
+              'update "sends"',
+            ),
+          );
+          if (!deactivated && changesSend) {
+            deactivated = true;
+            const response = await request(
+              `/api/devices/${deviceId}/deactivate`,
+              {
+                method: "POST",
+                headers: owner,
+              },
+            );
+            assert.equal(response.status, 200);
+          }
+          return executeBatch.call(this, queries);
+        });
+      try {
+        const sendPath = `/api/sends/${sendId}`;
+        const mutation = {
+          edit: {
+            path: sendPath,
+            method: "PUT",
+            body: { password: `fixture-${crypto.randomUUID()}` },
+          },
+          disable: { path: sendPath, method: "PUT", body: { disabled: true } },
+          "remove-auth": { path: `${sendPath}/remove-auth`, method: "PUT" },
+          "remove-password": {
+            path: `${sendPath}/remove-password`,
+            method: "PUT",
+          },
+          delete: { path: sendPath, method: "DELETE" },
+          "bulk-delete": {
+            path: "/api/edgewarden/sends/delete",
+            method: "POST",
+            body: { ids: [sendId] },
+          },
+        }[operation];
+        const response = await request(mutation.path, {
+          method: mutation.method,
+          headers: { ...owner, authorization: `Bearer ${access_token}` },
+          ...("body" in mutation
+            ? { body: JSON.stringify(mutation.body) }
+            : {}),
+        });
+        assert.ok(deactivated);
+        assert.equal(response.status, 401, await response.text());
+        assert.deepEqual(await snapshot(), before);
+      } finally {
+        spy.mockRestore();
+        await context.database
+          .prepare("DELETE FROM sends WHERE id = ?")
+          .bind(sendId)
+          .run();
+      }
+    },
+  );
+
   test("advances revision and audit once for concurrent Send deletion", async () => {
     const auth = {
       authorization: `Bearer ${context.accessToken}`,
