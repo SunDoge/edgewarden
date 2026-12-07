@@ -988,6 +988,78 @@ test.each(["device session", "ownership"] as const)(
   },
 );
 
+test("the official member list includes collection grants only when requested", async () => {
+  const client = h.authenticated(owner.accessToken);
+  const path = `/api/organizations/${org}/users`;
+  const read = async (query: string) => {
+    const { data } = await expectJson<{
+      data: { id: string; collections: { id: string }[] }[];
+    }>(await client.request(path + query));
+    return data.find((member) => member.id === managerMember)?.collections;
+  };
+  expect(await read("")).toEqual([]);
+  expect(await read("?includeCollections=false")).toEqual([]);
+  expect(await read("?includeCollections=true")).toMatchObject([
+    { id: allowed },
+  ]);
+  const detail = await expectJson<{ collections: { id: string }[] }>(
+    await client.request(`${path}/${managerMember}`),
+  );
+  expect(detail.collections).toMatchObject([{ id: allowed }]);
+});
+
+test("reads member and collection grants from the same D1 snapshot", async () => {
+  const client = h.authenticated(owner.accessToken);
+  const executeBatch = D1Dialect.prototype.batch;
+  const duringRead = vi
+    .spyOn(D1Dialect.prototype, "batch")
+    .mockImplementationOnce(async function (this: D1Dialect, queries) {
+      await h.database.batch([
+        h.database
+          .prepare("UPDATE org_members SET role='member' WHERE id=?")
+          .bind(managerMember),
+        h.database
+          .prepare(
+            "UPDATE collection_members SET collection_id=? WHERE org_member_id=?",
+          )
+          .bind(hidden, managerMember),
+      ]);
+      return executeBatch.call(this, queries);
+    });
+  const edited = await expectJson<{
+    type: number;
+    collections: { id: string }[];
+  }>(await client.request(`/api/organizations/${org}/users/${managerMember}`));
+  expect(duringRead).toHaveBeenCalledTimes(1);
+  const statements = duringRead.mock.calls[0]?.[0].map((query) =>
+    "sql" in query ? query.sql : query.compile().sql,
+  );
+  expect(statements).toEqual(
+    expect.arrayContaining([
+      expect.stringContaining('from "org_members"'),
+      expect.stringContaining('from "collection_members"'),
+    ]),
+  );
+  expect(edited).toMatchObject({ type: 2, collections: [{ id: hidden }] });
+});
+
+test("rechecks authorization when reading organization member details", async () => {
+  const client = h.authenticated(owner.accessToken);
+  const executeBatch = D1Dialect.prototype.batch;
+  const revoke = vi
+    .spyOn(D1Dialect.prototype, "batch")
+    .mockImplementationOnce(async function (this: D1Dialect, queries) {
+      await run("DELETE FROM devices WHERE user_id=?", owner.userId);
+      return executeBatch.call(this, queries);
+    });
+  const response = await client.request(
+    `/api/organizations/${org}/users/${managerMember}`,
+  );
+  expect(revoke).toHaveBeenCalled();
+  expect(response.status).toBe(404);
+  expect(await response.text()).not.toContain(managerMember);
+});
+
 test("native member details report account security status without revealing credentials", async () => {
   const admin = h.authenticated(owner.accessToken);
   const listPath = `/api/organizations/${org}/users`;

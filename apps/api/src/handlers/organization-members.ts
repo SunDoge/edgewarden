@@ -107,15 +107,37 @@ export const getInviteePublicKey = factory.createHandlers(
 );
 
 async function organizationMembers(
-  db: Kysely<DB>,
-  orgId: string,
-  memberId?: string,
+  c: Context<HonoEnv>,
+  {
+    memberId,
+    includeCollections = true,
+  }: { memberId?: string; includeCollections?: boolean } = {},
 ) {
-  const rows = await db
+  const db = c.get("db");
+  const orgId = c.get("orgMember").org_id;
+  const authorized = confirmedOrganizationActor(c);
+  const members = db
     .selectFrom("org_members as member")
+    .where("member.org_id", "=", orgId)
+    .$if(memberId !== undefined, (query) =>
+      query.where("member.id", "=", memberId ?? ""),
+    )
+    .where(({ exists }) => exists(authorized));
+  const details = members
     .leftJoin("users as account", "account.id", "member.user_id")
-    .selectAll("member")
-    .select(["account.name", "account.avatar_color", "account.yubikey_config"])
+    .select([
+      "member.id",
+      "member.user_id",
+      "member.email",
+      "member.role",
+      "member.status",
+      "member.prior_active_status",
+      "member.access_all",
+      "member.created_at",
+      "account.name",
+      "account.avatar_color",
+      "account.yubikey_config",
+    ])
     .select((eb) => [
       eb("account.master_password_hash", "!=", "").as("has_master_password"),
       eb
@@ -132,29 +154,26 @@ async function organizationMembers(
         ])
         .as("has_two_factor"),
     ])
-    .where("member.org_id", "=", orgId)
-    .$if(Boolean(memberId), (query) =>
-      query.where("member.id", "=", memberId ?? ""),
-    )
-    .orderBy("member.created_at")
-    .execute();
-  const accessRows = rows.length
-    ? await db
-        .selectFrom("collection_members")
-        .selectAll()
-        .where(
-          textColumnInJson(
-            "org_member_id",
-            rows.map((member) => member.id),
-          ),
-        )
-        .execute()
-    : [];
+    .orderBy("member.created_at");
+  const grants = db
+    .selectFrom("collection_members")
+    .select([
+      "org_member_id",
+      "collection_id",
+      "read_only",
+      "hide_passwords",
+      "manage",
+    ])
+    .where("org_member_id", "in", members.select("member.id"));
+  const [snapshot, access] = await c
+    .get("dbDialect")
+    .batch([details, ...(includeCollections ? [grants] : [])]);
+  if (!snapshot.rows.length) return null;
   const accessByMember = Map.groupBy(
-    accessRows,
+    access?.rows ?? [],
     (access) => access.org_member_id,
   );
-  return rows.map((member) => ({
+  return snapshot.rows.map((member) => ({
     id: member.id,
     userId: member.user_id,
     name: member.name,
@@ -179,7 +198,9 @@ async function organizationMembers(
   }));
 }
 
-type MemberDetails = Awaited<ReturnType<typeof organizationMembers>>[number];
+type MemberDetails = NonNullable<
+  Awaited<ReturnType<typeof organizationMembers>>
+>[number];
 
 const nativeMemberStatuses: Record<string, number> = {
   invited: 0,
@@ -202,19 +223,18 @@ function nativeOrganizationMember(member: MemberDetails, object: string) {
 }
 
 export const listOrganizationMembers = factory.createHandlers(async (c) => {
-  const data = await organizationMembers(
-    c.get("db"),
-    c.get("orgMember").org_id,
-  );
+  const data = await organizationMembers(c);
+  if (!data) return errorResponse("Organization not found", 404);
   return c.json({ data, object: "list", continuationToken: null });
 });
 
 export const listNativeOrganizationMembers = factory.createHandlers(
   async (c) => {
-    const members = await organizationMembers(
-      c.get("db"),
-      c.get("orgMember").org_id,
-    );
+    const members = await organizationMembers(c, {
+      includeCollections:
+        c.req.query("includeCollections")?.toLowerCase() === "true",
+    });
+    if (!members) return errorResponse("Organization not found", 404);
     return c.json({
       data: members.map((member) =>
         nativeOrganizationMember(member, "organizationUserUserDetails"),
@@ -240,8 +260,10 @@ export const listNativeOrganizationMemberSummaries = factory.createHandlers(
         "member.email",
       ])
       .where("member.org_id", "=", c.get("orgMember").org_id)
+      .where(({ exists }) => exists(confirmedOrganizationActor(c)))
       .orderBy("member.created_at")
       .execute();
+    if (!rows.length) return errorResponse("Organization not found", 404);
     return c.json({
       data: rows.map((member) => ({
         id: member.id,
@@ -259,11 +281,10 @@ export const listNativeOrganizationMemberSummaries = factory.createHandlers(
 );
 
 export const getNativeOrganizationMember = factory.createHandlers(async (c) => {
-  const [member] = await organizationMembers(
-    c.get("db"),
-    c.get("orgMember").org_id,
-    c.req.param("memberId") ?? "",
-  );
+  const members = await organizationMembers(c, {
+    memberId: c.req.param("memberId") ?? "",
+  });
+  const member = members?.[0];
   return member
     ? c.json(nativeOrganizationMember(member, "organizationUserDetails"))
     : errorResponse("Member not found", 404);

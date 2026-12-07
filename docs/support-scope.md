@@ -347,6 +347,9 @@ Basic organization support includes:
   The member list reports whether a linked account has a master password and
   two-step login enabled. A passkey used only for account login does not count
   as two-step login.
+  The official member list includes grants when requested with
+  `includeCollections=true`. Member details and grants share the same snapshot
+  with the requesting device's authorization.
 - Official clients can revoke, restore, or remove organization memberships
   individually or in bulk. Revocation preserves the prior invitation or
   membership state and the collection assignments for restoration. Removing
