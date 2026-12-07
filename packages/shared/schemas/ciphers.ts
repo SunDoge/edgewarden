@@ -302,7 +302,10 @@ export const BulkIdsSchema = v.object({
 
 export const MoveCiphersSchema = v.object({
   ids: v.pipe(v.array(v.pipe(v.string(), v.minLength(1))), v.minLength(1)),
-  folderId: v.nullable(v.string()),
+  folderId: v.pipe(
+    v.nullish(v.string(), null),
+    v.transform((value) => value?.trim() || null),
+  ),
 });
 
 export const CipherImportSchema = v.object({

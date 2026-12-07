@@ -2248,6 +2248,119 @@ test("rechecks collection, administrator and device permissions when downloading
   expect((await h.request(ownerUrl.url)).status).toBe(404);
 });
 
+test.each([{}, { folderId: "" }, { folderId: "  " }])(
+  "clears folder assignments with the official move payload %j",
+  async (destination) => {
+    const client = h.authenticated(manager.accessToken);
+    const { id: folderId } = await expectJson<{ id: string }>(
+      await client.json("/api/folders", { name: "source-folder" }),
+    );
+    const ids = [manager.cipherId, shared];
+    const move = (body: object) =>
+      client.json("/api/ciphers/move", { ids, ...body }, { method: "PUT" });
+    expect((await move({ folderId })).status).toBe(200);
+    const cleared = await move(destination);
+    expect(cleared.status, await cleared.text()).toBe(200);
+    for (const id of ids) {
+      const item = await expectJson<Cipher>(
+        await client.request(`/api/ciphers/${id}`),
+      );
+      expect(item.folderId).toBeNull();
+    }
+  },
+);
+
+test("returns a missing destination when a folder is removed before a bulk move commits", async () => {
+  const client = h.authenticated(manager.accessToken);
+  const { id: folderId } = await expectJson<{ id: string }>(
+    await client.json("/api/folders", { name: "destination-folder" }),
+  );
+  const revision = () =>
+    client.request("/api/accounts/revision-date").then(expectJson<number>);
+  const before = await revision();
+  const executeBatch = D1Dialect.prototype.batch;
+  const removeFolder = vi
+    .spyOn(D1Dialect.prototype, "batch")
+    .mockImplementationOnce(async function (this: D1Dialect, queries) {
+      await run(
+        "DELETE FROM folders WHERE id=? AND user_id=?",
+        folderId,
+        manager.userId,
+      );
+      return executeBatch.call(this, queries);
+    });
+  const ids = [manager.cipherId, shared];
+  const response = await client.json(
+    "/api/ciphers/move",
+    { ids, folderId },
+    { method: "PUT" },
+  );
+  expect(removeFolder).toHaveBeenCalled();
+  expect(response.status, await response.text()).toBe(404);
+  expect(await revision()).toEqual(before);
+  for (const id of ids) {
+    const item = await expectJson<Cipher>(
+      await client.request(`/api/ciphers/${id}`),
+    );
+    expect(item.folderId).toBeNull();
+  }
+});
+
+test("moves recoverable trashed items without changing the trash state", async () => {
+  const client = h.authenticated(manager.accessToken);
+  const { id: folderId } = await expectJson<{ id: string }>(
+    await client.json("/api/folders", { name: "trash-destination" }),
+  );
+  const timestamp = Math.floor(Date.now() / 1000);
+  await run(
+    "UPDATE ciphers SET deleted_at=?,purge_after=? WHERE id IN (?,?)",
+    timestamp,
+    timestamp + 3_600,
+    manager.cipherId,
+    shared,
+  );
+  const response = await client.json(
+    "/api/ciphers/move",
+    { ids: [manager.cipherId, shared], folderId },
+    { method: "PUT" },
+  );
+  expect(response.status, await response.text()).toBe(200);
+  const snapshot = await expectJson<{ ciphers: Cipher[] }>(
+    await client.request("/api/sync"),
+  );
+  for (const id of [manager.cipherId, shared]) {
+    expect(snapshot.ciphers.find((item) => item.id === id)).toMatchObject({
+      folderId,
+      deletedDate: new Date(timestamp * 1_000).toISOString(),
+    });
+  }
+  await run(
+    "UPDATE ciphers SET purge_after=? WHERE id IN (?,?)",
+    timestamp,
+    manager.cipherId,
+    shared,
+  );
+  expect(
+    (
+      await client.json(
+        "/api/ciphers/move",
+        { ids: [manager.cipherId, shared], folderId: null },
+        { method: "PUT" },
+      )
+    ).status,
+  ).toBe(200);
+  const retained = await h.database
+    .prepare(`SELECT folder_id FROM ciphers WHERE id=?
+      UNION ALL
+      SELECT folder_id FROM cipher_user_settings WHERE cipher_id=? AND user_id=?`)
+    .bind(manager.cipherId, shared, manager.userId)
+    .all();
+  expect(retained.results).toEqual([
+    { folder_id: folderId },
+    { folder_id: folderId },
+  ]);
+});
+
 test("requires a confirmed full-access administrator to purge an organization", async () => {
   const purge = (account: Account) =>
     h

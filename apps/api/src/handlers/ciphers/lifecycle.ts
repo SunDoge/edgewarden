@@ -177,7 +177,8 @@ function cipherArchiveOperation(archive: boolean) {
       { archivedAt: archive ? timestamp : null },
       timestamp,
     );
-    if (!changed) return errorResponse("Invalid or expired session", 401);
+    if (changed.status !== "updated")
+      return errorResponse("Invalid or expired session", 401);
     const response = await loadCipherResponse(c, cipher.id);
     if (!response || response.deletedDate !== null)
       return errorResponse("Cipher changed while updating archive state", 409);

@@ -166,6 +166,8 @@ Core scope includes:
   preserving each item's encrypted-data revision. Deleting a folder moves
   its items to the unfiled list. Edgewarden Web can move a selection of
   personal and shared items to a personal folder in one request.
+  The official move API accepts an empty or omitted destination to clear
+  folder assignments, including for recoverable items in the trash.
   Folder writes, bulk moves, and archive changes recheck the account and
   device session in the same D1 batch as the sync revision.
 - Encrypted attachments backed by R2, with KV available as a constrained

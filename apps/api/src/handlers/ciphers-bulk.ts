@@ -5,7 +5,6 @@ import { factory } from "../http/factory";
 import { BulkIdsSchema, MoveCiphersSchema } from "../schemas/ciphers";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
 import { writableOrganizationCipherMembership } from "../services/ciphers/access";
-import * as foldersDb from "../services/db/folders";
 import { textColumnInJson } from "../services/db/json-array";
 import { errorResponse } from "../utils/response";
 import { now } from "../utils/time";
@@ -123,11 +122,10 @@ export const moveCiphers = factory.createHandlers(
   vValidator("json", MoveCiphersSchema),
   async (c) => {
     const { ids, folderId } = c.req.valid("json");
-    const userId = c.get("user").id;
-    const db = c.get("db");
-    if (folderId && !(await foldersDb.getFolderById(db, folderId, userId)))
+    const result = await updateCipherViews(c, ids, { folderId }, now());
+    if (result.status === "missing-folder")
       return errorResponse("Folder not found", 404);
-    if (!(await updateCipherViews(c, ids, { folderId }, now())))
+    if (result.status === "invalid-session")
       return errorResponse("Invalid or expired session", 401);
     return new Response(null, { status: 200 });
   },
@@ -147,11 +145,12 @@ function bulkArchiveOperation(archive: boolean) {
         },
         timestamp,
       );
-      if (!changed) return errorResponse("Invalid or expired session", 401);
+      if (changed.status !== "updated")
+        return errorResponse("Invalid or expired session", 401);
       return c.json({
         object: "list",
         continuationToken: null,
-        data: await loadCipherResponses(c, changed),
+        data: await loadCipherResponses(c, changed.ids),
       });
     },
   );
