@@ -22,6 +22,7 @@ export async function uploadVaultAttachment(
   cipher: { id: string; key: string | null },
   file: File,
   ownerKeys: VaultOwnerKeys | CoseVaultKey,
+  options?: { allowEmpty: boolean; lastKnownRevisionDate: string },
 ): Promise<void> {
   let item = cipher;
   let keys: VaultOwnerKeys;
@@ -41,8 +42,17 @@ export async function uploadVaultAttachment(
     file,
     keys.encKey,
     keys.macKey,
+    options,
   );
-  const created = await createAttachmentApi(cipher.id, prepared.metadata);
+  const created = await createAttachmentApi(
+    cipher.id,
+    options
+      ? {
+          ...prepared.metadata,
+          lastKnownRevisionDate: options.lastKnownRevisionDate,
+        }
+      : prepared.metadata,
+  );
   try {
     await uploadAttachmentApi(created.url, prepared.encryptedData);
   } catch (error) {
@@ -50,6 +60,29 @@ export async function uploadVaultAttachment(
       () => undefined,
     );
     throw error;
+  }
+}
+
+export async function upgradeLegacyVaultAttachment(
+  cipher: { id: string; key: string | null; revisionDate: string },
+  attachment: { id: string; fileName: string; _keys: AttachmentKeys },
+  ownerKeys: VaultOwnerKeys | CoseVaultKey,
+): Promise<boolean> {
+  const encrypted = await downloadAttachmentApi(cipher.id, attachment.id);
+  const bytes = await decryptAttachmentFile(encrypted, attachment._keys);
+  await uploadVaultAttachment(
+    cipher,
+    new File([toBufferSource(bytes)], attachment.fileName),
+    ownerKeys,
+    { allowEmpty: true, lastKnownRevisionDate: cipher.revisionDate },
+  );
+  // Keep the replacement if deleting the original fails or its outcome is
+  // unknown. The caller refreshes the list and surfaces the partial result.
+  try {
+    await deleteAttachmentApi(cipher.id, attachment.id);
+    return true;
+  } catch {
+    return false;
   }
 }
 

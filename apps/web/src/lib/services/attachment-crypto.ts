@@ -32,8 +32,9 @@ export async function prepareAttachment(
   file: File,
   userEnc: Uint8Array,
   userMac: Uint8Array,
+  options?: { allowEmpty: boolean },
 ): Promise<PreparedAttachment> {
-  if (!file.name || file.size < 1)
+  if (!file.name || (!options?.allowEmpty && file.size < 1))
     throw new Error(m.ui_attachments_cannot_be_empty());
   const itemKeys = await cipherKeys(cipher, userEnc, userMac);
   const raw = crypto.getRandomValues(new Uint8Array(64));

@@ -63,6 +63,17 @@ test.each([
       favorite: false,
       archivedDate,
       deletedDate: null,
+      attachments: [
+        {
+          id: "legacy-attachment",
+          fileName: "Legacy file.txt",
+          size: 20,
+          sizeName: "20 Bytes",
+          key: null,
+          object: "attachment",
+          _keys: { enc: new Uint8Array(32), mac: new Uint8Array(32) },
+        },
+      ],
     } as VaultCipher;
     const manager = createVaultItemManager({
       activeFolder: () => null,
@@ -84,6 +95,7 @@ test.each([
         onCloneToPersonal: vi.fn(),
         onDelete: vi.fn(),
         onAttachmentUpload: vi.fn(),
+        onAttachmentUpgrade: vi.fn(),
         onAttachmentDelete: vi.fn(),
       },
     });
@@ -95,5 +107,10 @@ test.each([
     );
     expect(screen.queryByTitle("Edit")).not.toBeInTheDocument();
     expect(screen.queryByTitle("Delete")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "Upgrade encryption for Legacy file.txt",
+      }),
+    ).not.toBeInTheDocument();
   },
 );

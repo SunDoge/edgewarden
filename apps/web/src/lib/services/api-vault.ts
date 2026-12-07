@@ -185,7 +185,12 @@ export async function hardDeleteCiphersApi(ids: string[]): Promise<void> {
 
 export async function createAttachmentApi(
   cipherId: string,
-  payload: { fileName: string; key: string; fileSize: number },
+  payload: {
+    fileName: string;
+    key: string;
+    fileSize: number;
+    lastKnownRevisionDate?: string;
+  },
 ): Promise<{ attachmentId: string; url: string }> {
   return rpcJson(
     await rpc.api.ciphers[":id"].attachment.v2.$post({

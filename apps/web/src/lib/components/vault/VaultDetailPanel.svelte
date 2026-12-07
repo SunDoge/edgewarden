@@ -43,6 +43,7 @@
     onCloneToPersonal,
     onAttachmentUpload,
     onAttachmentDownload,
+    onAttachmentUpgrade,
     onAttachmentDelete,
   }: {
     visible: boolean;
@@ -68,6 +69,7 @@
     onCloneToPersonal: () => void;
     onAttachmentUpload: (event: Event) => void;
     onAttachmentDownload: (attachment: VaultAttachment) => void;
+    onAttachmentUpgrade: (attachment: VaultAttachment) => void;
     onAttachmentDelete: (attachment: VaultAttachment) => void;
   } = $props();
 </script>
@@ -113,6 +115,7 @@
             onShare: onEdit,
             onDelete,
             onAttachmentUpload,
+            onAttachmentUpgrade,
             onAttachmentDelete,
           }}
         />

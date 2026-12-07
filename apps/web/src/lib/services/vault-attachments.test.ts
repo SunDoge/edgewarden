@@ -25,6 +25,7 @@ vi.mock("./attachment-crypto", () => ({
 
 import {
   downloadVaultAttachment,
+  upgradeLegacyVaultAttachment,
   uploadVaultAttachment,
 } from "./vault-attachments";
 
@@ -82,5 +83,73 @@ describe("vault attachment actions", () => {
       }),
     ).resolves.toEqual({ bytes, fileName: "safe.txt" });
     expect(mocks.decrypt).toHaveBeenCalledWith(encrypted, keys);
+  });
+
+  describe("upgrading a legacy attachment", () => {
+    const item = { ...cipher, revisionDate: "2026-12-07T00:00:00.000Z" };
+    const legacy = {
+      id: "legacy-attachment",
+      fileName: "original.txt",
+      _keys: { enc: ownerKeys.encKey, mac: ownerKeys.macKey },
+    };
+    const replacement = { attachmentId: "replacement", url: "/upload" };
+    const metadata = {
+      fileName: "encrypted",
+      key: "encrypted-key",
+      fileSize: 4,
+    };
+    beforeEach(() => {
+      mocks.download.mockResolvedValue(new Uint8Array([1]));
+      mocks.decrypt.mockResolvedValue(new Uint8Array());
+      mocks.prepare.mockResolvedValue({
+        metadata,
+        encryptedData: new Uint8Array([4, 5]),
+      });
+      mocks.create.mockResolvedValue(replacement);
+      mocks.upload.mockResolvedValue(undefined);
+      mocks.remove.mockResolvedValue(undefined);
+    });
+
+    it("preserves an empty legacy file and deletes it only after the replacement is uploaded", async () => {
+      await expect(
+        upgradeLegacyVaultAttachment(item, legacy, ownerKeys),
+      ).resolves.toBe(true);
+      expect(mocks.download).toHaveBeenCalledWith(item.id, legacy.id);
+      const file = mocks.prepare.mock.calls[0][1] as File;
+      expect({ name: file.name, size: file.size }).toEqual({
+        name: legacy.fileName,
+        size: 0,
+      });
+      expect(mocks.prepare.mock.calls[0][4]).toMatchObject({
+        allowEmpty: true,
+      });
+      expect(mocks.create).toHaveBeenCalledWith(item.id, {
+        ...metadata,
+        lastKnownRevisionDate: item.revisionDate,
+      });
+      expect(mocks.remove).toHaveBeenCalledExactlyOnceWith(item.id, legacy.id);
+      expect(mocks.upload.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.remove.mock.invocationCallOrder[0],
+      );
+    });
+
+    it("keeps the original if uploading the replacement fails", async () => {
+      mocks.upload.mockRejectedValue(new Error("upload failed"));
+      await expect(
+        upgradeLegacyVaultAttachment(item, legacy, ownerKeys),
+      ).rejects.toThrow("upload failed");
+      expect(mocks.remove).toHaveBeenCalledExactlyOnceWith(
+        item.id,
+        replacement.attachmentId,
+      );
+    });
+
+    it("retains the uploaded replacement if deleting the original fails", async () => {
+      mocks.remove.mockRejectedValue(new Error("delete failed"));
+      await expect(
+        upgradeLegacyVaultAttachment(item, legacy, ownerKeys),
+      ).resolves.toBe(false);
+      expect(mocks.remove).toHaveBeenCalledExactlyOnceWith(item.id, legacy.id);
+    });
   });
 });

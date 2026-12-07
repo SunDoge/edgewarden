@@ -311,6 +311,7 @@
     onCloneToPersonal={() => withSelectedItem(itemManager.cloneToPersonal)}
     onAttachmentUpload={attachmentManager.upload}
     onAttachmentDownload={(attachment) => withSelectedItem(() => attachmentManager.download(attachment))}
+    onAttachmentUpgrade={(attachment) => withSelectedItem(() => attachmentManager.upgrade(attachment))}
     onAttachmentDelete={(attachment) => withSelectedItem(() => attachmentManager.requestDelete(attachment))}
   />
 </div>

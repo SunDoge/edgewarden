@@ -66,6 +66,7 @@
       onCloneToPersonal: () => void;
       onDelete: () => void;
       onAttachmentUpload: (event: Event) => void;
+      onAttachmentUpgrade: (attachment: VaultAttachment) => void;
       onAttachmentDelete: (attachment: VaultAttachment) => void;
     };
     onAttachmentDownload: (attachment: VaultAttachment) => void;
@@ -357,6 +358,22 @@
                 <p class="truncate text-sm font-medium">{attachment.fileName}</p>
                 <p class="text-xs text-muted-foreground">{attachment.sizeName}</p>
               </div>
+              {#if editable && !item.deletedDate && attachment.key === null}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={attachmentBusy !== null}
+                  aria-busy={attachmentBusy === `upgrade:${attachment.id}`}
+                  aria-label={m.ui_upgrade_attachment_encryption_value({ value0: attachment.fileName })}
+                  onclick={() => editable?.onAttachmentUpgrade(attachment)}
+                >
+                  {#if attachmentBusy === `upgrade:${attachment.id}`}
+                    <Spinner data-icon="inline-start" />
+                  {/if}
+                  {m.ui_upgrade_attachment_encryption()}
+                </Button>
+              {/if}
               <Button
                 type="button"
                 variant="ghost"

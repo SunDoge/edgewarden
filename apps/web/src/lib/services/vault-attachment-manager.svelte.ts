@@ -4,6 +4,7 @@ import { deleteAttachmentApi } from "./api-vault";
 import {
   downloadVaultAttachment,
   saveVaultAttachment,
+  upgradeLegacyVaultAttachment,
   uploadVaultAttachment,
 } from "./vault-attachments";
 import type { VaultAttachment, VaultCipher } from "./vault-types";
@@ -33,7 +34,8 @@ export function createVaultAttachmentManager(options: {
     } catch {
       await syncVaultData();
     }
-    options.select(vault.ciphers.find((cipher) => cipher.id === id) ?? null);
+    if (options.selected()?.id === id)
+      options.select(vault.ciphers.find((cipher) => cipher.id === id) ?? null);
   }
 
   return {
@@ -80,6 +82,46 @@ export function createVaultAttachmentManager(options: {
       } catch (caught) {
         toast.error(
           m.ui_unable_to_download_attachment_value({
+            value0: errorDetail(caught),
+          }),
+        );
+      } finally {
+        busy = null;
+      }
+    },
+    async upgrade(attachment: VaultAttachment) {
+      const cipher = options.selected();
+      if (
+        busy ||
+        !cipher ||
+        cipher.deletedDate ||
+        cipher.readOnly ||
+        !cipher.attachments?.some(
+          ({ id, key }) => id === attachment.id && key === null,
+        )
+      )
+        return;
+      const ownerKey = getVaultOwnerKey(cipher.organizationId);
+      if (!ownerKey) {
+        toast.error(m.ui_keys_are_not_ready_unlock_your_vault_again());
+        return;
+      }
+      busy = `upgrade:${attachment.id}`;
+      try {
+        const removedOriginal = await upgradeLegacyVaultAttachment(
+          cipher,
+          attachment,
+          ownerKey.algorithm === "legacy"
+            ? { encKey: ownerKey.encKey, macKey: ownerKey.macKey }
+            : ownerKey,
+        );
+        if (removedOriginal)
+          toast.success(m.ui_attachment_encryption_upgraded());
+        else toast.warning(m.ui_attachment_upgrade_original_not_removed());
+        await refresh(cipher.id);
+      } catch (caught) {
+        toast.error(
+          m.ui_unable_to_upgrade_attachment_value({
             value0: errorDetail(caught),
           }),
         );
