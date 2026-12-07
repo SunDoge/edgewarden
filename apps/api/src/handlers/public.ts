@@ -447,6 +447,23 @@ export const getVersion = factory.createHandlers(async (c) =>
   }),
 );
 
+export const getAlive = factory.createHandlers(async (c) => {
+  c.header("Cache-Control", "no-store");
+  try {
+    await c.env.DB.prepare("SELECT 1").first();
+    return c.json(new Date().toISOString());
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: "health.liveness.failed",
+        path: c.req.path,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return c.json({ status: "unavailable" }, 503);
+  }
+});
+
 export const getHealth = factory.createHandlers(async (c) => {
   try {
     if (!getSafeJwtSecret(c.env) || !c.env.DATA_ENCRYPTION_SECRET) {

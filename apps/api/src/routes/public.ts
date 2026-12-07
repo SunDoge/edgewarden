@@ -28,6 +28,7 @@ import {
   revokeToken,
 } from "../handlers/identity";
 import {
+  getAlive,
   getConfig,
   getHealth,
   getVersion,
@@ -112,5 +113,8 @@ export const publicRouter = new Hono<HonoEnv>()
   .post("/api/two-factor/send-email-login", ...sendEmailTwoFactorLogin)
   .get("/config", ...getConfig)
   .get("/api/config", ...getConfig)
+  .get("/alive", ...getAlive)
+  .get("/api/alive", ...getAlive)
+  .get("/identity/alive", ...getAlive)
   .get("/api/health", ...getHealth)
   .get("/api/version", ...getVersion);

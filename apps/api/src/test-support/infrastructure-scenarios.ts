@@ -83,6 +83,41 @@ export function registerInfrastructureScenarios(
     });
   });
 
+  test("reports the current UTC timestamp on Bitwarden and Vaultwarden probes", async () => {
+    for (const path of ["/alive", "/api/alive", "/identity/alive"]) {
+      const start = Date.now();
+      const response = await request(path);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      const timestamp = await response.json<string>();
+      assert.equal(new Date(timestamp).toISOString(), timestamp);
+      assert.ok(
+        Date.parse(timestamp) >= start && Date.parse(timestamp) <= Date.now(),
+      );
+      const head = await request(path, { method: "HEAD" });
+      assert.equal(head.status, 200);
+      assert.equal(await head.text(), "");
+    }
+  });
+
+  test("returns 503 from the liveness probe when D1 is unavailable", async () => {
+    const bindings = getBindings();
+    const database = bindings.DB;
+    bindings.DB = {
+      prepare() {
+        throw new Error("Simulated D1 outage");
+      },
+    } as unknown as D1Database;
+    try {
+      const response = await request("/alive");
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.deepEqual(await response.json(), { status: "unavailable" });
+    } finally {
+      bindings.DB = database;
+    }
+  });
+
   test("reports readiness only when database and blob storage are available", async () => {
     const ready = await request("/api/health");
     assert.equal(ready.status, 200, await ready.clone().text());

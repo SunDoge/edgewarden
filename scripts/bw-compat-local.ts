@@ -318,6 +318,29 @@ async function waitForServer(
   });
 }
 
+async function verifyLiveness() {
+  for (const path of ["/alive", "/api/alive", "/identity/alive"]) {
+    const response = await fetch(`${server}${path}`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (
+      !response.ok ||
+      !response.headers.get("content-type")?.includes("application/json")
+    ) {
+      throw new Error(
+        `Local liveness probe ${path} did not return JSON (HTTP ${response.status})`,
+      );
+    }
+    const timestamp = await response.json();
+    if (
+      typeof timestamp !== "string" ||
+      !Number.isFinite(Date.parse(timestamp))
+    ) {
+      throw new Error(`Local liveness probe ${path} did not return a timestamp`);
+    }
+  }
+}
+
 async function register(email: string, adminPassword?: string, mismatch = false) {
   const iterations = 600_000;
   const masterKey = await deriveMasterKey(password, email, iterations);
@@ -653,6 +676,7 @@ try {
     workerStartupError = error;
   });
   await waitForServer(worker, () => workerStartupError);
+  await verifyLiveness();
   const owner = demo || browserExtensionV2 || desktopV2 || androidV2 || webVaultV2
     ? null
     : await register(email, bootstrapSecret, repairV1KeyPair);

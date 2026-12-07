@@ -13,6 +13,7 @@ export function isDemoRuntime(env: object): boolean {
 // Explicit allowlist: some GETs issue upload tokens. New routes fail closed.
 const reads = [
   /^\/(?:api\/)?config$/,
+  /^\/(?:(?:api|identity)\/)?alive$/,
   /^\/api\/(?:health|version|sync|collections|policies)$/,
   /^\/api\/accounts\/(?:profile|keys|revision-date|organizations)$/,
   /^\/api\/ciphers(?:\/[\da-f-]+(?:\/details)?)?$/,

@@ -8,6 +8,11 @@
 4. Deploy normally. `pnpm deploy` resolves D1, validates the exact generated Wrangler configuration with a dry run, applies pending migrations, publishes only after they succeed, and waits for `/api/health` to report ready. `deploy:kv` does the same with the KV configuration. The health probe checks required secrets, the selected attachment backend, D1, and the newest schema contract. It retries briefly for edge propagation and fails the deployment command if the new release never becomes healthy.
 5. Run the compatibility smoke test and verify Web Vault login, sync, and attachment download.
 
+Bitwarden and Vaultwarden monitors can use `GET /alive`, `GET /api/alive`,
+or `GET /identity/alive`. These paths return the current UTC timestamp as a
+JSON string after checking the D1 connection. They also accept `HEAD`.
+Use `/api/health` for deployment readiness checks.
+
 After the first real deployment, never rewrite an applied migration. Add a new numbered migration, run `pnpm --filter @edgewarden/api db:codegen` to regenerate `apps/api/src/types/db.d.ts`, and test both a fresh schema and an upgrade from the preceding release.
 
 Migrations run before the new Worker becomes active, so every migration must remain compatible with the currently deployed Worker. Use expand/backfill/contract across releases instead of dropping or renaming a live column in one release. `pnpm check` enforces ordered migration filenames and rejects common destructive SQL operations. Wrangler rolls back the failing migration itself and D1 Time Travel remains available for operator recovery, but neither replaces an application backup before a risky upgrade.
