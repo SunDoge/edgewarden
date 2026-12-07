@@ -265,6 +265,52 @@ export async function verifyWebVault({
     await recipient
       .getByText("Import complete. Folders: 0. Items: 1.", { exact: true })
       .waitFor();
+    const sameNamedFolders = Array.from({ length: 2 }, () => ({
+      id: crypto.randomUUID(),
+      name: "Shared folder name",
+    }));
+    await recipient.locator('input[type="file"]').setInputFiles({
+      name: "same-named-folders.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(
+        JSON.stringify({
+          encrypted: false,
+          folders: sameNamedFolders,
+          items: sameNamedFolders.map(({ id }) => ({
+            folderId: id,
+            name: "Identical note",
+            type: 2,
+            secureNote: { type: 0 },
+          })),
+        }),
+      ),
+    });
+    const [importSync] = await Promise.all([
+      recipient.waitForResponse(
+        (response: { url(): string }) =>
+          new URL(response.url()).pathname === "/api/sync",
+      ),
+      recipient
+        .getByRole("button", { name: "Import data", exact: true })
+        .click(),
+      recipient
+        .getByText("Import complete. Folders: 2. Items: 2.", { exact: true })
+        .waitFor(),
+    ]);
+    const syncedImport: {
+      folders: { id: string }[];
+      ciphers: { folderId: string | null }[];
+    } = await importSync.json();
+    assert.equal(syncedImport.folders.length, 2);
+    assert.deepEqual(
+      syncedImport.ciphers
+        .flatMap(({ folderId }) => (folderId ? [folderId] : []))
+        .sort(),
+      syncedImport.folders.map(({ id }) => id).sort(),
+    );
+    console.log(
+      "[web vault] Kept both folders and their item links when importing same-named folders",
+    );
     await recipient
       .getByRole("link", { name: "My vault", exact: true })
       .click();

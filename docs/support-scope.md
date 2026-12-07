@@ -280,7 +280,8 @@ Core scope includes:
 - Bitwarden JSON import and export. Unencrypted and password-protected JSON are
   supported; password-protected files support PBKDF2-SHA256 and Argon2id.
   Edgewarden Web can transfer personal vaults with either account key format.
-  JSON transfers preserve archive status and folder links.
+  JSON transfers preserve archive status and folder links, including when
+  distinct folders share the same name.
   Personal item and folder imports recheck the account and device session in
   the same transaction that commits the data and sync revision. ZIP attachment
   uploads run after that transaction and can be retried.

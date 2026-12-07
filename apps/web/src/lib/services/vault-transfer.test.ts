@@ -650,7 +650,51 @@ describe("vault import and export", () => {
     ]);
   });
 
-  it("reuses an existing folder and coalesces duplicate incoming folder names", async () => {
+  it("preserves distinct same-named folders in a Bitwarden JSON import", async () => {
+    const incoming = parseVaultImport(
+      JSON.stringify({
+        folders: [
+          { id: "source-a", name: "Work" },
+          { id: "source-b", name: "Work" },
+        ],
+        items: ["source-a", "source-b"].map((folderId) => ({
+          folderId,
+          type: CipherType.Login,
+          name: "Same name and credentials",
+          login: { username: "alice", password: "secret" },
+        })),
+      }),
+      "json",
+    );
+    const result = deduplicateTransferDocument(incoming, {
+      folders: [{ id: "existing-work", name: "Work" }],
+      items: [{ ...incoming.items[0], folderId: "existing-work" }],
+      warnings: [],
+    });
+    expect(result.duplicateItems).toBe(0);
+    expect(result.duplicateFolders).toBe(0);
+    const encKey = crypto.getRandomValues(new Uint8Array(32));
+    const macKey = crypto.getRandomValues(new Uint8Array(32));
+    for (const document of [result.document, result.completeDocument]) {
+      const payload = await encryptTransferDocument(document, {
+        algorithm: "legacy",
+        encKey,
+        macKey,
+      });
+      expect(payload.folders).toHaveLength(2);
+      expect(payload.folders.map(({ id }) => id)).toEqual([
+        undefined,
+        undefined,
+      ]);
+      expect(payload.folderRelationships).toEqual([
+        { key: 0, value: 0 },
+        { key: 1, value: 1 },
+      ]);
+      expect(payload.ciphers).toHaveLength(2);
+    }
+  });
+
+  it("coalesces folder rows that explicitly reuse the same destination ID", async () => {
     const encKey = crypto.getRandomValues(new Uint8Array(32));
     const macKey = crypto.getRandomValues(new Uint8Array(32));
     const payload = await encryptTransferDocument(

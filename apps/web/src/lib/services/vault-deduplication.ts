@@ -224,12 +224,12 @@ function projectAttachments(value: unknown): unknown[] {
  */
 export function cipherContentFingerprint(
   item: VaultRecord,
-  folderName?: string | null,
+  folder?: string | null,
 ): string {
   const type = Number(item.type) || CipherType.Login;
   return JSON.stringify(
     canonicalize({
-      folder: folderName || undefined,
+      folder: folder || undefined,
       organizationId: item.organizationId ?? null,
       collectionIds: Array.isArray(item.collectionIds)
         ? [...item.collectionIds].map(String).sort()
