@@ -37,6 +37,7 @@ beforeEach(() => {
 test("shows a Send link error for an incomplete official fragment", async () => {
   history.replaceState({}, "", "/#/send/access-id/");
   renderComponent(Page, {});
+  await vi.dynamicImportSettled();
   expect(await screen.findByText(/Unable to open Send/i)).toBeVisible();
   expect(mocks.goto).not.toHaveBeenCalled();
   expect(mocks.settings).not.toHaveBeenCalled();
