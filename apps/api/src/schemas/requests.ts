@@ -223,13 +223,13 @@ const excludedGlobalDomains = v.array(
 );
 
 export const DomainSettingsSchema = v.looseObject({
-  equivalentDomains: v.optional(equivalentDomains),
-  EquivalentDomains: v.optional(equivalentDomains),
-  customEquivalentDomains: v.optional(customEquivalentDomains),
-  CustomEquivalentDomain: v.optional(customEquivalentDomains),
-  CustomEquivalentDomains: v.optional(customEquivalentDomains),
-  excludedGlobalEquivalentDomains: v.optional(excludedGlobalDomains),
-  ExcludedGlobalEquivalentDomains: v.optional(excludedGlobalDomains),
-  globalEquivalentDomains: v.optional(excludedGlobalDomains),
-  GlobalEquivalentDomains: v.optional(excludedGlobalDomains),
+  equivalentDomains: v.nullish(equivalentDomains),
+  EquivalentDomains: v.nullish(equivalentDomains),
+  customEquivalentDomains: v.nullish(customEquivalentDomains),
+  CustomEquivalentDomain: v.nullish(customEquivalentDomains),
+  CustomEquivalentDomains: v.nullish(customEquivalentDomains),
+  excludedGlobalEquivalentDomains: v.nullish(excludedGlobalDomains),
+  ExcludedGlobalEquivalentDomains: v.nullish(excludedGlobalDomains),
+  globalEquivalentDomains: v.nullish(excludedGlobalDomains),
+  GlobalEquivalentDomains: v.nullish(excludedGlobalDomains),
 });

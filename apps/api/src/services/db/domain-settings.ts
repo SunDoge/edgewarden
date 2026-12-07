@@ -1,4 +1,4 @@
-import type { CompiledQuery, Kysely, Selectable } from "kysely";
+import type { Kysely, Selectable, Updateable } from "kysely";
 import type { DB, DomainSettings } from "../../types/db";
 import { now } from "../../utils/time";
 
@@ -16,30 +16,33 @@ export function getDomainSettingsQuery(db: Kysely<DB>, userId: string) {
     .where("user_id", "=", userId);
 }
 
+export type DomainSettingsPatch = Partial<
+  Pick<
+    Updateable<DomainSettings>,
+    | "equivalent_domains"
+    | "custom_equivalent_domains"
+    | "excluded_global_equivalent_domains"
+  >
+>;
+
 export function upsertDomainSettingsQuery(
   db: Kysely<DB>,
   userId: string,
-  equivalentDomains: string,
-  customEquivalentDomains: string,
-  excludedGlobalEquivalentDomains: string,
+  patch: DomainSettingsPatch,
   timestamp = now(),
-): CompiledQuery {
+) {
   return db
     .insertInto("domain_settings")
     .values({
       user_id: userId,
-      equivalent_domains: equivalentDomains,
-      custom_equivalent_domains: customEquivalentDomains,
-      excluded_global_equivalent_domains: excludedGlobalEquivalentDomains,
+      ...patch,
       updated_at: timestamp,
     })
     .onConflict((oc) =>
       oc.column("user_id").doUpdateSet({
-        equivalent_domains: equivalentDomains,
-        custom_equivalent_domains: customEquivalentDomains,
-        excluded_global_equivalent_domains: excludedGlobalEquivalentDomains,
+        ...patch,
         updated_at: timestamp,
       }),
     )
-    .compile();
+    .returningAll();
 }

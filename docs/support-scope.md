@@ -302,6 +302,8 @@ Core scope includes:
 - Equivalent-domain settings and generated Bitwarden global domain rules.
   Vault sync includes enabled global rules. The settings endpoint also shows
   disabled rules, and edits send a settings refresh notification.
+  An explicit `null` clears the corresponding setting. Partial updates preserve
+  omitted settings and verify the requesting session when committing.
 - Bitwarden JSON import and export. Unencrypted and password-protected JSON are
   supported; password-protected files support PBKDF2-SHA256 and Argon2id.
   Edgewarden Web can transfer personal vaults with either account key format.

@@ -1,10 +1,12 @@
 import { vValidator } from "@hono/valibot-validator";
 import type { Context } from "hono";
+import { type Selectable, sql } from "kysely";
 import type { InferOutput } from "valibot";
 import type { HonoEnv } from "../env";
 import { factory } from "../http/factory";
 import { DomainSettingsSchema } from "../schemas/requests";
-import { executeBatch, revisionQuery } from "../services/db/batch";
+import { sessionIdentityQuery } from "../services/auth";
+import { isRevisionGuardFailure, revisionQuery } from "../services/db/batch";
 import * as domainSettingsDb from "../services/db/domain-settings";
 import {
   buildDomainsResponse,
@@ -14,6 +16,8 @@ import {
   normalizeExcludedGlobalTypes,
   parseStoredDomainSettings,
 } from "../services/domain-rules";
+import type { DomainSettings } from "../types/db";
+import { errorResponse } from "../utils/response";
 import { now } from "../utils/time";
 
 function firstPresent(
@@ -26,13 +30,10 @@ function firstPresent(
   return undefined;
 }
 
-// GET /api/settings/domains
-export const getDomains = factory.createHandlers(async (c) => {
-  const user = c.get("user");
-  const db = c.get("db");
-
-  const settings = await domainSettingsDb.getDomainSettings(db, user.id);
-
+function domainsResponse(
+  settings: Selectable<DomainSettings> | null,
+  omitExcludedGlobals = false,
+) {
   const {
     equivalentDomains,
     customEquivalentDomains,
@@ -45,14 +46,24 @@ export const getDomains = factory.createHandlers(async (c) => {
         excludedGlobalEquivalentDomains: [],
       };
 
+  return buildDomainsResponse(
+    equivalentDomains,
+    customEquivalentDomains,
+    excludedGlobalEquivalentDomains,
+    { omitExcludedGlobals },
+  );
+}
+
+// GET /api/settings/domains
+export const getDomains = factory.createHandlers(async (c) => {
+  const settings = await domainSettingsDb.getDomainSettings(
+    c.get("db"),
+    c.get("user").id,
+  );
   return c.json(
-    buildDomainsResponse(
-      equivalentDomains,
-      customEquivalentDomains,
-      excludedGlobalEquivalentDomains,
-      {
-        omitExcludedGlobals: c.req.query("excluded")?.toLowerCase() === "false",
-      },
+    domainsResponse(
+      settings,
+      c.req.query("excluded")?.toLowerCase() === "false",
     ),
   );
 });
@@ -64,13 +75,6 @@ const updateDomainsHandler = async (
 ) => {
   const user = c.get("user");
   const db = c.get("db");
-
-  const current = await domainSettingsDb.getDomainSettings(db, user.id);
-  const currentSettings = current ? parseStoredDomainSettings(current) : null;
-  const currentCustomEquivalentDomains =
-    currentSettings?.customEquivalentDomains ?? [];
-  const currentExcludedGlobalEquivalentDomains =
-    currentSettings?.excludedGlobalEquivalentDomains ?? [];
 
   const equivalentDomainsRaw = firstPresent(payload, [
     "equivalentDomains",
@@ -88,44 +92,46 @@ const updateDomainsHandler = async (
     "GlobalEquivalentDomains",
   ]);
 
-  const customEquivalentDomains =
-    customEquivalentDomainsRaw === undefined
-      ? equivalentDomainsRaw === undefined
-        ? currentCustomEquivalentDomains
-        : normalizeCustomEquivalentDomains(
-            normalizeEquivalentDomains(equivalentDomainsRaw),
-          )
-      : normalizeCustomEquivalentDomains(customEquivalentDomainsRaw);
-
-  const equivalentDomains = customRulesToActiveEquivalentDomains(
-    customEquivalentDomains,
-  );
-
-  const excludedGlobalEquivalentDomains =
-    excludedGlobalEquivalentDomainsRaw === undefined
-      ? currentExcludedGlobalEquivalentDomains
-      : normalizeExcludedGlobalTypes(excludedGlobalEquivalentDomainsRaw);
-
+  const patch: domainSettingsDb.DomainSettingsPatch = {};
+  if (
+    customEquivalentDomainsRaw !== undefined ||
+    equivalentDomainsRaw !== undefined
+  ) {
+    const rules = normalizeCustomEquivalentDomains(
+      customEquivalentDomainsRaw === undefined
+        ? normalizeEquivalentDomains(equivalentDomainsRaw)
+        : customEquivalentDomainsRaw,
+    );
+    patch.custom_equivalent_domains = JSON.stringify(rules);
+    patch.equivalent_domains = JSON.stringify(
+      customRulesToActiveEquivalentDomains(rules),
+    );
+  }
+  if (excludedGlobalEquivalentDomainsRaw !== undefined) {
+    patch.excluded_global_equivalent_domains = JSON.stringify(
+      normalizeExcludedGlobalTypes(excludedGlobalEquivalentDomainsRaw),
+    );
+  }
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
   const timestamp = now();
-  await executeBatch(c.get("dbDialect"), [
-    domainSettingsDb.upsertDomainSettingsQuery(
-      db,
-      user.id,
-      JSON.stringify(equivalentDomains),
-      JSON.stringify(customEquivalentDomains),
-      JSON.stringify(excludedGlobalEquivalentDomains),
-      timestamp,
-    ),
-    revisionQuery(db, user.id, timestamp),
-  ]);
-
-  return c.json(
-    buildDomainsResponse(
-      equivalentDomains,
-      customEquivalentDomains,
-      excludedGlobalEquivalentDomains,
-    ),
-  );
+  try {
+    const [, saved] = await c
+      .get("dbDialect")
+      .batch([
+        revisionQuery(db, user.id, timestamp, sql<boolean>`EXISTS ${session}`),
+        domainSettingsDb.upsertDomainSettingsQuery(
+          db,
+          user.id,
+          patch,
+          timestamp,
+        ),
+      ]);
+    return c.json(domainsResponse(saved.rows[0] ?? null));
+  } catch (error) {
+    if (isRevisionGuardFailure(error))
+      return errorResponse("Invalid or expired session", 401);
+    throw error;
+  }
 };
 
 export const updateDomains = factory.createHandlers(
