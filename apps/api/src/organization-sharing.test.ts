@@ -739,6 +739,101 @@ test("bulk lifecycle operations include writable shared items and return restore
   expect(retained?.purge_after).toBe(retained?.deleted_at);
 });
 
+test("retrying a single restore returns the current item without changing its revision", async () => {
+  const client = h.authenticated(owner.accessToken);
+  const readRevision = async () =>
+    expectJson<number>(await client.request("/api/accounts/revision-date"));
+  const paths = [
+    { id: owner.cipherId, suffix: "", object: "cipherDetails" },
+    { id: shared, suffix: "-admin", object: "cipherMini" },
+  ];
+  for (const { id, suffix, object } of paths) {
+    const path = `/api/ciphers/${id}`;
+    const put = (action: string) =>
+      client.request(`${path}/${action}${suffix}`, { method: "PUT" });
+    expect((await put("delete")).status).toBe(200);
+    const first = await expectJson<Cipher>(await put("restore"));
+    const revision = await readRevision();
+    const retried = await expectJson<Cipher>(await put("restore"));
+    expect(retried).toMatchObject({
+      id,
+      object,
+      deletedDate: null,
+      revisionDate: first.revisionDate,
+    });
+    expect(await readRevision()).toBe(revision);
+  }
+});
+
+test.each([
+  ["single personal", "trash"],
+  ["single personal", "restore"],
+  ["single personal", "delete"],
+  ["mixed bulk", "trash"],
+  ["mixed bulk", "restore"],
+  ["mixed bulk", "delete"],
+  ["admin bulk", "trash"],
+  ["admin bulk", "restore"],
+  ["admin bulk", "delete"],
+] as const)(
+  "rechecks the requesting device before %s %s",
+  async (scope, operation) => {
+    const client = h.authenticated(owner.accessToken);
+    const individual = scope === "single personal";
+    const admin = scope === "admin bulk";
+    const ids = individual
+      ? [owner.cipherId]
+      : admin
+        ? [shared]
+        : [owner.cipherId, shared];
+    const path = individual ? `/api/ciphers/${owner.cipherId}` : "/api/ciphers";
+    const suffix = admin ? "-admin" : "";
+    const body = admin ? { ids, organizationId: org } : { ids };
+    const change = (subpath: string, method: string) =>
+      individual
+        ? client.request(`${path}${subpath}`, { method })
+        : client.json(`${path}${subpath}`, body, { method });
+    if (operation === "restore")
+      expect((await change(`/delete${suffix}`, "PUT")).status).toBe(200);
+    const snapshot = () =>
+      h.database
+        .prepare(`SELECT ciphers.id, deleted_at, purge_after, updated_at, mutation_token,
+        (SELECT revision_date FROM user_revisions WHERE user_id = ?) AS owner_revision,
+        (SELECT revision_date FROM user_revisions WHERE user_id = ?) AS member_revision
+        FROM ciphers WHERE id IN (?, ?) ORDER BY id`)
+        .bind(owner.userId, manager.userId, owner.cipherId, shared)
+        .all();
+    const before = (await snapshot()).results;
+    const emitPush = vi.spyOn(pushRelay, "publishUserVaultPushes");
+    const batch = D1Dialect.prototype.batch;
+    let revoked = false;
+    vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+      this: D1Dialect,
+      queries,
+    ) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (!revoked && statement && /^update "ciphers"/i.test(statement.sql)) {
+        revoked = true;
+        await run("DELETE FROM devices WHERE user_id = ?", owner.userId);
+      }
+      return batch.call(this, queries);
+    });
+
+    const response =
+      operation === "delete"
+        ? await change(admin ? "/admin" : "", "DELETE")
+        : await change(
+            `/${operation === "trash" ? "delete" : "restore"}${suffix}`,
+            "PUT",
+          );
+    expect(revoked).toBe(true);
+    expect(response.status, await response.text()).toBe(401);
+    expect((await snapshot()).results).toEqual(before);
+    expect(emitPush).not.toHaveBeenCalled();
+  },
+);
+
 test("separates organization collection administration from personal vault access", async () => {
   const actor = h.authenticated(manager.accessToken);
   const catalog = `/api/organizations/${org}/collections`;

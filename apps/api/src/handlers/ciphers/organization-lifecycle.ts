@@ -7,6 +7,7 @@ import {
   auditEventInsertQuery,
   auditRequestMetadata,
 } from "../../services/audit";
+import { sessionIdentityQuery } from "../../services/auth";
 import {
   bulkCipherMutationClaimQuery,
   conditionalCipherRevisionQuery,
@@ -33,6 +34,7 @@ function organizationCipherLifecycle(
       const db = c.get("db");
       const user = c.get("user");
       const timestamp = now();
+      const session = sessionIdentityQuery(db, c.get("payload")).select("id");
       const membership = organizationCipherMembership(
         db,
         user,
@@ -78,10 +80,13 @@ function organizationCipherLifecycle(
         .select("id")
         .where("org_id", "=", organizationId)
         .where("mutation_token", "=", mutationToken);
-      const [claimed, changed, attachments] = await c.get("dbDialect").batch([
+      const dialect = c.get("dbDialect");
+      const [claimed, changed, attachments, , , active] = await dialect.batch([
         bulkCipherMutationClaimQuery(db, candidates, mutationToken, {
           organizationId,
-        }).where(({ exists }) => exists(membership)),
+        })
+          .where(({ exists }) => exists(membership))
+          .where(({ exists }) => exists(session)),
         db
           .updateTable("ciphers")
           .set({
@@ -124,7 +129,10 @@ function organizationCipherLifecycle(
           sql<boolean>`EXISTS ${committed}`,
           timestamp,
         ),
+        session,
       ]);
+      if (!active.rows.length)
+        return errorResponse("Invalid or expired session", 401);
       if (claimed.numAffectedRows !== BigInt(candidates.length))
         return errorResponse("Cipher or organization access changed", 409);
       c.set("organizationVaultMutation", organizationId);

@@ -158,6 +158,9 @@ Core scope includes:
   Trash entries stop appearing after 30 days. Scheduled maintenance advances
   the affected accounts' revisions so official clients refresh their trash.
   Edgewarden retains the encrypted records and files for instance recovery.
+  Retrying an individual restore returns the current item without advancing
+  its sync revision again. Trash, restore, and permanent deletion recheck the
+  requesting account and device session in the same batch as the mutation.
   Bulk archive and unarchive return the changed items for the client's
   local vault update, with shared items scoped to the requesting member.
   Edgewarden Web verifies the master password locally before opening a

@@ -4,6 +4,7 @@ import { LIMITS } from "../config";
 import { factory } from "../http/factory";
 import { BulkIdsSchema, MoveCiphersSchema } from "../schemas/ciphers";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
+import { sessionIdentityQuery } from "../services/auth";
 import { writableOrganizationCipherMembership } from "../services/ciphers/access";
 import { textColumnInJson } from "../services/db/json-array";
 import { errorResponse } from "../utils/response";
@@ -21,6 +22,7 @@ function bulkCipherLifecycle(operation: "trash" | "restore" | "delete") {
       const timestamp = now();
       const mutationToken = crypto.randomUUID();
       const restoring = operation === "restore";
+      const session = sessionIdentityQuery(db, c.get("payload")).select("id");
       const membership = writableOrganizationCipherMembership(
         db,
         user,
@@ -32,7 +34,7 @@ function bulkCipherLifecycle(operation: "trash" | "restore" | "delete") {
         .select(["id", "user_id", "org_id"])
         .where(textColumnInJson("id", ids))
         .where("mutation_token", "=", mutationToken);
-      const [changed] = await c.get("dbDialect").batch([
+      const [changed, , , checkedSession] = await c.get("dbDialect").batch([
         db
           .updateTable("ciphers")
           .set({
@@ -46,6 +48,7 @@ function bulkCipherLifecycle(operation: "trash" | "restore" | "delete") {
             mutation_token: mutationToken,
           })
           .where(textColumnInJson("id", ids))
+          .where(({ exists }) => exists(session))
           .where((eb) =>
             eb.or([eb("user_id", "=", user.id), eb.exists(membership)]),
           )
@@ -94,7 +97,10 @@ function bulkCipherLifecycle(operation: "trash" | "restore" | "delete") {
           sql<boolean>`EXISTS ${committed}`,
           timestamp,
         ),
+        session,
       ]);
+      if (!checkedSession.rows.length)
+        return errorResponse("Invalid or expired session", 401);
       const organizations = new Set(
         changed.rows.flatMap(({ org_id }) => (org_id ? [org_id] : [])),
       );
