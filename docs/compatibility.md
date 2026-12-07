@@ -55,6 +55,8 @@ Both revocation and removal must hide the shared item on the next sync and
 block an already issued download link while leaving the member's personal
 vault accessible. Restoration must return the original read-only grant and
 allow the CLI to decrypt and download the original attachment again.
+The probe repeats the authenticated upload request after publication and checks
+that the original attachment can still be decrypted after the retry.
 
 To verify a writable collection grant with hidden passwords, run the same
 fixture with the newer official CLI:

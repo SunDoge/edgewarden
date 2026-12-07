@@ -62,9 +62,10 @@ export async function parseDirectUploadPayload(
   const contentType = request.headers.get("content-type") || "";
 
   if (contentType.includes("multipart/form-data")) {
-    const formData = await request.formData();
-    const file = formData.get("data") as File | null;
-    if (!file) {
+    const formData = await request.formData().catch(() => null);
+    if (!formData) return errorResponse("Invalid multipart upload", 400);
+    const file = formData.get("data");
+    if (!file || typeof file === "string") {
       return errorResponse(missingBodyMessage, 400);
     }
     if (file.size > maxFileSize) {

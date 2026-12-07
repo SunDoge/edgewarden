@@ -217,14 +217,39 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
   if (!token && !authenticatedUser && c.req.method === "POST") return next();
   if (!token && !authenticatedUser)
     return errorResponse("Upload token required", 401);
+  const db = c.get("db");
   const pendingWithoutToken = token
     ? null
     : await attachmentUploadsDb.getPendingAttachmentUpload(
-        c.get("db"),
+        db,
         String(c.req.param("attachmentId") ?? ""),
         String(c.req.param("id") ?? ""),
         now(),
       );
+  if (!token && authenticatedUser && !pendingWithoutToken) {
+    // Native clients post directly with their session token. A completed
+    // upload removes its reservation, so acknowledge an authorized retry
+    // from the published row without reading or replacing its bytes.
+    const completed = await writableAttachmentCipherQuery(
+      db,
+      c.req.param("id") ?? "",
+      authenticatedUser.id,
+      now(),
+      authenticatedUser.security_stamp,
+      { device: attachmentSessionDevice(c.get("payload")) },
+    )
+      .innerJoin(
+        "attachments as attachment",
+        "attachment.cipher_id",
+        "cipher.id",
+      )
+      .where("attachment.id", "=", c.req.param("attachmentId") ?? "")
+      .where("attachment.deleted_at", "is", null)
+      .executeTakeFirst();
+    return completed
+      ? new Response(null, { status: 201 })
+      : errorResponse("Attachment not found", 404);
+  }
   const claims = token
     ? await verifyAttachmentUploadToken(token, secret)
     : pendingWithoutToken && authenticatedUser
@@ -247,7 +272,6 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
     claims.attachmentId !== c.req.param("attachmentId")
   )
     return errorResponse("Invalid or expired upload token", 401);
-  const db = c.get("db");
   const timestamp = now();
   const pending =
     pendingWithoutToken ??

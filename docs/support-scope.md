@@ -158,8 +158,9 @@ Core scope includes:
   compatibility backend. Attachment uploads are scoped to the reserving
   account. A signed upload URL rechecks its issuing session and write access
   before publishing. Another active device of the same account can request a
-  fresh URL for a pending upload. Download links recheck
-  current account and device sessions and the item's access grants before
+  fresh URL for a pending upload. An authenticated retry after publication
+  acknowledges the existing attachment and preserves its bytes. Download links
+  recheck current account and device sessions and the item's access grants before
   returning bytes. Deletion and upload cancellation also recheck the device
   session when committing the change. Delete responses return
   the updated item so official clients can refresh their local state.

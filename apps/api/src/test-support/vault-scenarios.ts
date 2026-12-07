@@ -3131,6 +3131,19 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
     );
     assert.equal(wrongSize.status, 400);
 
+    const textInsteadOfFile = new FormData();
+    textInsteadOfFile.set("data", "not an uploaded file");
+    assert.equal(
+      (
+        await request(uploadUrl.pathname, {
+          method: "POST",
+          headers: auth,
+          body: textInsteadOfFile,
+        })
+      ).status,
+      400,
+    );
+
     const uploadForm = new FormData();
     uploadForm.set("data", new File([encryptedBytes], "attachment.bin"));
     const delayedTime =
@@ -3169,6 +3182,38 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
       body: encryptedBytes,
     });
     assert.equal(replay.status, 201);
+
+    const current = await expectJson<{ revisionDate: string }>(
+      await request(cipherPath, { headers: auth }),
+    );
+    const retryForm = new FormData();
+    retryForm.set(
+      "data",
+      new File([new Uint8Array(encryptedBytes.length)], "attachment.bin"),
+    );
+    const directReplay = await request(uploadUrl.pathname, {
+      method: "POST",
+      headers: auth,
+      body: retryForm,
+    });
+    assert.equal(directReplay.status, 201, await directReplay.clone().text());
+    assert.equal(
+      (
+        await expectJson<{ revisionDate: string }>(
+          await request(cipherPath, { headers: auth }),
+        )
+      ).revisionDate,
+      current.revisionDate,
+    );
+    const missingUpload = await request(
+      `${cipherPath}/attachment/${crypto.randomUUID()}`,
+      {
+        method: "POST",
+        headers: auth,
+        body: retryForm,
+      },
+    );
+    assert.equal(missingUpload.status, 404);
 
     const downloaded = await request(
       `/api/ciphers/${context.cipherId}/attachment/${metadata.attachmentId}`,

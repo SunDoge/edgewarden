@@ -856,6 +856,31 @@ async function verifyOrganization(
       apiSession(email),
       apiSession(memberEmail),
     ]);
+    const retryAttachmentUpload = (headers: { authorization: string }) => {
+      const body = new FormData();
+      body.set(
+        "data",
+        new File([new Uint8Array(originalBytes.byteLength)], fileName),
+      );
+      return request(
+        `/api/ciphers/${visibleItem}/attachment/${sharedAttachment.id}`,
+        {
+          method: "POST",
+          headers,
+          body,
+        },
+      );
+    };
+    assertEqual(
+      (await retryAttachmentUpload(ownerHeaders)).status,
+      201,
+      "Authorized direct attachment retry",
+    );
+    assertEqual(
+      (await retryAttachmentUpload(memberHeaders)).status,
+      403,
+      "Read-only member cannot upload an attachment",
+    );
     const memberPath = `/api/organizations/${orgId}/users/${member.id}`;
     const membership = await request(memberPath, { headers: ownerHeaders });
     assertEqual(
