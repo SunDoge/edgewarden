@@ -217,6 +217,9 @@ Core scope includes:
 - Account deletion from the login screen using a confirmation link sent to the
   account’s registered email address. The last active owner of an organization
   must add another owner, transfer ownership, or delete the organization first.
+  Account deletion removes the account's devices and unregisters them from
+  the Push Relay. Removing all devices also unregisters every device removed
+  by the database transaction.
 - TOTP and Steam Guard data stored in vault items.
 - Account two-step login with authenticator TOTP, WebAuthn/passkeys, YubiKey
   OTP, or email through a configured provider, including recovery codes and

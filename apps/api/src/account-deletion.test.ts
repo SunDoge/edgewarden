@@ -1,6 +1,7 @@
-import { afterAll, beforeAll, expect, test } from "vitest";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { createDatabase } from "./middleware/db";
 import { generateAccessToken } from "./services/auth";
+import { D1Dialect } from "./services/db/d1-dialect";
 import {
   createApiTestHarness,
   type ApiTestHarness,
@@ -137,6 +138,157 @@ async function fixture() {
   };
 }
 
+async function addPushDevice(
+  db: Awaited<ReturnType<typeof createDatabase>>["db"],
+  userId: string,
+) {
+  const pushId = crypto.randomUUID();
+  await db
+    .insertInto("devices")
+    .values({
+      id: crypto.randomUUID(),
+      user_id: userId,
+      device_identifier: pushId,
+      name: "Fixture phone",
+      type: 0,
+      push_uuid: pushId,
+      push_token: "fixture-notification-token",
+      created_at: 1,
+      updated_at: 1,
+    })
+    .execute();
+  return pushId;
+}
+
+function capturePushRelay() {
+  const bindings = harness.bindings as CloudflareBindings & {
+    PUSH_INSTALLATION_ID?: string;
+    PUSH_INSTALLATION_KEY?: string;
+  };
+  const { PUSH_INSTALLATION_ID, PUSH_INSTALLATION_KEY } = bindings;
+  Object.assign(bindings, {
+    PUSH_INSTALLATION_ID: "test-push-installation",
+    PUSH_INSTALLATION_KEY: "test-push-key",
+  });
+  vi.stubGlobal("caches", { default: null });
+  const deliveries: { path: string; id?: string }[] = [];
+  const mock = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === "identity.bitwarden.com") {
+        return Response.json({
+          access_token: "fixture-relay-token",
+          expires_in: 600,
+        });
+      }
+      deliveries.push({
+        path: url.pathname,
+        id: JSON.parse(String(init?.body)).id,
+      });
+      return new Response(null, { status: 200 });
+    });
+  return {
+    deliveries,
+    restore() {
+      mock.mockRestore();
+      vi.unstubAllGlobals();
+      Object.assign(bindings, { PUSH_INSTALLATION_ID, PUSH_INSTALLATION_KEY });
+    },
+  };
+}
+
+test("a former sole owner can delete their account after deleting the organization", async () => {
+  const f = await fixture();
+  const pushId = await addPushDevice(f.db, f.ownerId);
+  const unrelated = await addPushDevice(f.db, f.memberId);
+  const relay = capturePushRelay();
+  try {
+    const authorization = { masterPasswordHash: hash };
+    const options = { method: "DELETE" };
+    expect(
+      (await f.admin.json("/api/accounts", authorization, options)).status,
+    ).toBe(409);
+    expect(relay.deliveries).toEqual([]);
+    expect(
+      (
+        await f.admin.json(
+          `/api/organizations/${f.orgId}`,
+          authorization,
+          options,
+        )
+      ).status,
+    ).toBe(204);
+    expect(
+      (await f.admin.json("/api/accounts", authorization, options)).status,
+    ).toBe(204);
+    expect(relay.deliveries.slice(-2)).toEqual([
+      { path: "/push/send", id: undefined },
+      { path: "/push/delete", id: pushId },
+    ]);
+    expect((await f.admin.request("/api/accounts/profile")).status).toBe(401);
+    expect(
+      await f.db
+        .selectFrom("devices")
+        .select("push_uuid")
+        .where("user_id", "=", f.ownerId)
+        .execute(),
+    ).toEqual([]);
+    expect(
+      await f.db
+        .selectFrom("devices")
+        .select("push_uuid")
+        .where("user_id", "=", f.memberId)
+        .execute(),
+    ).toEqual([{ push_uuid: unrelated }]);
+  } finally {
+    relay.restore();
+  }
+});
+
+test("removing all devices unregisters devices added before its deletion batch", async () => {
+  const f = await fixture();
+  const firstId = await addPushDevice(f.db, f.ownerId);
+  const relay = capturePushRelay();
+  const executeBatch = D1Dialect.prototype.batch;
+  let lateId: string | undefined;
+  const hook = vi
+    .spyOn(D1Dialect.prototype, "batch")
+    .mockImplementation(async function (this: D1Dialect, queries) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (
+        !lateId &&
+        statement &&
+        /^update "?users"?/i.test(statement.sql.trim())
+      ) {
+        lateId = await addPushDevice(f.db, f.ownerId);
+      }
+      return executeBatch.call(this, queries);
+    });
+  try {
+    expect(
+      (
+        await f.admin.json(
+          "/api/edgewarden/devices",
+          { masterPasswordHash: hash },
+          { method: "DELETE" },
+        )
+      ).status,
+    ).toBe(200);
+    expect(lateId).toBeTruthy();
+    expect(
+      relay.deliveries
+        .filter(({ path }) => path === "/push/delete")
+        .map(({ id }) => id)
+        .sort(),
+    ).toEqual([firstId, lateId].sort());
+  } finally {
+    hook.mockRestore();
+    relay.restore();
+  }
+});
+
 test("deleting a regular member preserves the main account's organization and hides the user", async () => {
   const f = await fixture();
   expect((await f.remove()).status).toBe(204);
@@ -185,9 +337,19 @@ test("deleting a regular member preserves the main account's organization and hi
 
 test("retrying deletion does not falsely report organization ownership", async () => {
   const f = await fixture();
-  expect((await f.remove()).status).toBe(204);
-  const retry = await f.remove();
-  expect(retry.status, await retry.text()).toBe(204);
+  const pushId = await addPushDevice(f.db, f.memberId);
+  const relay = capturePushRelay();
+  try {
+    expect((await f.remove()).status).toBe(204);
+    const retry = await f.remove();
+    expect(retry.status, await retry.text()).toBe(204);
+    expect(relay.deliveries).toEqual([
+      { path: "/push/send", id: undefined },
+      { path: "/push/delete", id: pushId },
+    ]);
+  } finally {
+    relay.restore();
+  }
   expect(
     await f.db
       .selectFrom("audit_logs")

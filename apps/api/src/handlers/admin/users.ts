@@ -12,6 +12,10 @@ import {
   deleteAccountData,
   lastOrganizationOwnerMessage,
 } from "../../services/account-deletion";
+import {
+  notifyRevokedAccountSessions,
+  schedulePushUnregistration,
+} from "../../services/account-logout";
 import { verifyAdminPassword } from "../../services/admin-auth";
 import {
   auditEventInsertQuery,
@@ -135,7 +139,18 @@ export const deleteAdminUser = factory.createHandlers(
       },
     );
     if (!result) return errorResponse(lastOrganizationOwnerMessage, 409);
-    invalidateUserCache(targetId);
+    if (result.previousSecurityStamp) {
+      notifyRevokedAccountSessions(
+        c,
+        targetId,
+        result.previousSecurityStamp,
+        null,
+        result.pushRegistrationIds,
+      );
+    } else {
+      invalidateUserCache(targetId);
+      schedulePushUnregistration(c, result.pushRegistrationIds);
+    }
     return new Response(null, { status: 204 });
   },
 );

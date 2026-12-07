@@ -359,6 +359,14 @@ export async function unregisterPushDevice(
 ): Promise<boolean> {
   const send = await connectPushRelay(env, options);
   if (!send) return false;
+  await deletePushRegistration(send, pushUuid);
+  return true;
+}
+
+async function deletePushRegistration(
+  send: NonNullable<Awaited<ReturnType<typeof connectPushRelay>>>,
+  pushUuid: string,
+) {
   // The current server reads the registration ID from the JSON body. Some
   // relays still expose the older path used by Vaultwarden.
   if (
@@ -366,7 +374,28 @@ export async function unregisterPushDevice(
   ) {
     await send(`/push/delete/${encodeURIComponent(pushUuid)}`, {});
   }
-  return true;
+}
+
+export async function unregisterPushDevices(
+  env: WorkerBindings,
+  pushUuids: readonly (string | null)[],
+) {
+  const ids = [...new Set(pushUuids.filter((id): id is string => Boolean(id)))];
+  if (!ids.length) return;
+  const send = await connectPushRelay(env);
+  if (!send) return;
+  const batchSize = 4;
+  for (let index = 0; index < ids.length; index += batchSize) {
+    await Promise.all(
+      ids
+        .slice(index, index + batchSize)
+        .map((id) =>
+          deletePushRegistration(send, id).catch((error) =>
+            logPushRelayFailure("push.device.unregister.failed", error),
+          ),
+        ),
+    );
+  }
 }
 
 export async function syncPushOrganizationRegistrations(

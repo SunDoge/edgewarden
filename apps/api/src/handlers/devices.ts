@@ -1,7 +1,5 @@
 import { vValidator } from "@hono/valibot-validator";
-import type { Context } from "hono";
 import { type Selectable, sql } from "kysely";
-import type { HonoEnv } from "../env";
 import { factory } from "../http/factory";
 import { redactedValidationHook } from "../middleware/validation";
 import { VerifyPasswordSchema } from "../schemas/accounts";
@@ -17,6 +15,7 @@ import {
 import {
   notifyAccountLogout,
   notifyRevokedDeviceSessions,
+  schedulePushUnregistration,
 } from "../services/account-logout";
 import { verifyAccountActionSecret } from "../services/account-action-verification";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
@@ -38,7 +37,6 @@ import {
   logPushRelayFailure,
   pushDeviceRegistrationFromDatabase,
   resolvePushRelayStatus,
-  unregisterPushDevice,
 } from "../services/push-relay";
 import type { Devices } from "../types/db";
 import { decodeBase64Url } from "../utils/base64-url";
@@ -63,23 +61,6 @@ function deviceToResponse(device: Selectable<Devices>) {
     ),
     object: "device",
   };
-}
-
-function schedulePushUnregistration(
-  c: Context<HonoEnv>,
-  pushUuids: Array<string | null>,
-): void {
-  const ids = pushUuids.filter((id): id is string => Boolean(id));
-  if (!ids.length) return;
-  c.executionCtx.waitUntil(
-    Promise.all(
-      ids.map((id) =>
-        unregisterPushDevice(c.env, id).catch((error) =>
-          logPushRelayFailure("push.device.unregister.failed", error),
-        ),
-      ),
-    ),
-  );
 }
 
 export const listDevices = factory.createHandlers(async (c) => {
@@ -691,14 +672,8 @@ export const deleteAllDevices = factory.createHandlers(
     )
       return c.json({ error: "Invalid password" }, 400);
     const userId = user.id;
-    const pushDevices = await db
-      .selectFrom("devices")
-      .select("push_uuid")
-      .where("user_id", "=", userId)
-      .where("push_uuid", "is not", null)
-      .execute();
     const securityStamp = crypto.randomUUID();
-    const [claimed] = await c
+    const [claimed, , , removed] = await c
       .get("dbDialect")
       .batch([
         conditionalAllDevicesDeletionClaimQuery(
@@ -713,11 +688,7 @@ export const deleteAllDevices = factory.createHandlers(
       ]);
     if (claimed.numAffectedRows !== 1n)
       return errorResponse("Account security changed by another request", 409);
-    notifyAccountLogout(c);
-    schedulePushUnregistration(
-      c,
-      pushDevices.map(({ push_uuid }) => push_uuid),
-    );
+    notifyAccountLogout(c, removed.rows.map(({ push_uuid }) => push_uuid));
     return new Response(null, { status: 200 });
   },
 );

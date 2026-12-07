@@ -1,4 +1,4 @@
-import type { D1Dialect, EdgewardenBatchQuery } from "./db/d1-dialect";
+import type { D1Dialect } from "./db/d1-dialect";
 import { type Kysely, sql } from "kysely";
 import type { DB } from "../types/db";
 import { now } from "../utils/time";
@@ -7,6 +7,8 @@ import { type AuditEventInput, auditEventInsertQuery } from "./audit";
 export interface AccountDeletionResult {
   ciphers: number;
   sends: number;
+  pushRegistrationIds: (string | null)[];
+  previousSecurityStamp: string | null;
 }
 
 export const lastOrganizationOwnerMessage =
@@ -54,10 +56,12 @@ export async function deleteAccountData(
       not(
         exists(
           selectFrom("org_members as owned")
+            .innerJoin("organizations as org", "org.id", "owned.org_id")
             .select("owned.id")
             .where("owned.user_id", "=", userId)
             .where("owned.role", "=", "owner")
             .where("owned.status", "=", "confirmed")
+            .where("org.deletion_requested_at", "is", null)
             .where(({ not, exists, selectFrom }) =>
               not(
                 exists(
@@ -80,7 +84,20 @@ export async function deleteAccountData(
         ),
       ),
     );
-  const statements: EdgewardenBatchQuery[] = [
+  const deleteDevices = db
+    .deleteFrom("devices")
+    .where("user_id", "=", userId)
+    .returning("push_uuid");
+  const [
+    previous,
+    deletedUser,
+    deletedCiphers,
+    deletedSends,
+    ,
+    ,
+    deletedDevices,
+  ] = await dialect.batch([
+    db.selectFrom("users").select("security_stamp").where("id", "=", userId),
     authorization
       ? claim
           .where("email", "=", authorization.email)
@@ -113,23 +130,23 @@ export async function deleteAccountData(
       .deleteFrom("org_members")
       .where("user_id", "=", userId)
       .where(({ exists }) => exists(ownsDeletion)),
-  ];
-  if (auditEvent)
-    statements.push(
-      auditEventInsertQuery(
-        db,
-        auditEvent,
-        sql<boolean>`EXISTS (
+    deleteDevices.where(({ exists }) => exists(ownsDeletion)),
+    ...(auditEvent
+      ? [
+          auditEventInsertQuery(
+            db,
+            auditEvent,
+            sql<boolean>`EXISTS (
 					SELECT 1 FROM users
 					WHERE id = ${userId}
 					  AND security_stamp = ${deletionToken}
 					  AND deletion_requested_at = ${timestamp}
 				)`,
-        timestamp,
-      ),
-    );
-  const [deletedUser, deletedCiphers, deletedSends] =
-    await dialect.batch(statements);
+            timestamp,
+          ),
+        ]
+      : []),
+  ]);
   if (deletedUser.numAffectedRows !== 1n) {
     if (authorization) return null;
     // A retained tombstone is already deleted, not an organization owner.
@@ -151,10 +168,19 @@ export async function deleteAccountData(
         .where("deleted_email", "is", null)
         .execute();
     }
-    return deleted ? { ciphers: 0, sends: 0 } : null;
+    if (!deleted) return null;
+    const staleDevices = await deleteDevices.execute();
+    return {
+      ciphers: 0,
+      sends: 0,
+      pushRegistrationIds: staleDevices.map(({ push_uuid }) => push_uuid),
+      previousSecurityStamp: null,
+    };
   }
   return {
     ciphers: Number(deletedCiphers.numAffectedRows ?? 0n),
     sends: Number(deletedSends.numAffectedRows ?? 0n),
+    pushRegistrationIds: deletedDevices.rows.map(({ push_uuid }) => push_uuid),
+    previousSecurityStamp: previous.rows[0]?.security_stamp ?? null,
   };
 }

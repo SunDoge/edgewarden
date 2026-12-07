@@ -53,7 +53,13 @@ export const deleteAccount = factory.createHandlers(
       { email: user.email, securityStamp: user.security_stamp },
     );
     if (!result) return errorResponse(lastOrganizationOwnerMessage, 409);
-    notifyRevokedAccountSessions(c, user.id, user.security_stamp);
+    notifyRevokedAccountSessions(
+      c,
+      user.id,
+      user.security_stamp,
+      null,
+      result.pushRegistrationIds,
+    );
     return new Response(null, { status: 204 });
   },
 );
@@ -140,7 +146,13 @@ export const confirmAccountDeletion = factory.createHandlers(
         ? errorResponse(lastOrganizationOwnerMessage, 409)
         : invalid();
     }
-    notifyRevokedAccountSessions(c, userId, proof.sstamp);
+    notifyRevokedAccountSessions(
+      c,
+      userId,
+      proof.sstamp,
+      null,
+      result.pushRegistrationIds,
+    );
     return c.body(null, 200);
   },
 );

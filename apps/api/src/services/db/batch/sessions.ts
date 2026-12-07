@@ -70,14 +70,18 @@ export function conditionalAllDevicesDeletionQuery(
   userId: string,
   securityStamp: string,
 ) {
-  return sql`
-		DELETE FROM devices
-		WHERE user_id = ${userId}
-		  AND EXISTS (
-		    SELECT 1 FROM users
-		    WHERE id = ${userId} AND security_stamp = ${securityStamp}
-		  )
-	`.compile(db);
+  return db
+    .deleteFrom("devices")
+    .where("user_id", "=", userId)
+    .where(({ exists, selectFrom }) =>
+      exists(
+        selectFrom("users")
+          .select("id")
+          .where("id", "=", userId)
+          .where("security_stamp", "=", securityStamp),
+      ),
+    )
+    .returning("push_uuid");
 }
 
 export function conditionalTwoFactorCredentialDeletionQuery(
