@@ -148,7 +148,8 @@ Core scope includes:
   before publishing. Another active device of the same account can request a
   fresh URL for a pending upload. Download links recheck
   current account and device sessions and the item's access grants before
-  returning bytes. Delete responses return
+  returning bytes. Deletion and upload cancellation also recheck the device
+  session when committing the change. Delete responses return
   the updated item so official clients can refresh their local state.
   Publishing or deleting an attachment advances the item's revision and
   rejects competing edits that were already using the earlier item state.

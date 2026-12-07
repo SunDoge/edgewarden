@@ -542,7 +542,11 @@ export const deleteAttachment = factory.createHandlers(async (c) => {
     user.id,
     now(),
     user.security_stamp,
-    { allowTrashed: true, organizationAdmin },
+    {
+      allowTrashed: true,
+      organizationAdmin,
+      device: attachmentSessionDevice(c.get("payload")),
+    },
   );
   // The official client cancels a failed direct upload through the ordinary
   // attachment delete endpoint. Pending and published rows cannot coexist.

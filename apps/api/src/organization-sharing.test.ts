@@ -1076,6 +1076,90 @@ test.each(["upload", "delete"] as const)(
   },
 );
 
+test.each([
+  {
+    operation: "cancel a pending upload",
+    organizationAdmin: false,
+    publish: false,
+  },
+  {
+    operation: "delete a published attachment",
+    organizationAdmin: false,
+    publish: true,
+  },
+  {
+    operation: "delete an organization attachment as admin",
+    organizationAdmin: true,
+    publish: true,
+  },
+])(
+  "cannot $operation when the device is revoked before commit",
+  async ({ organizationAdmin, publish }) => {
+    const client = h.authenticated(owner.accessToken);
+    const cipherId = organizationAdmin ? shared : owner.cipherId;
+    const path = `/api/ciphers/${cipherId}/attachment`;
+    const { attachmentId, url } = await expectJson<{
+      attachmentId: string;
+      url: string;
+    }>(
+      await client.json(`${path}/v2`, {
+        adminRequest: organizationAdmin,
+        fileName: "encrypted-file-name",
+        key: "encrypted-file-key",
+        fileSize: 3,
+      }),
+    );
+    if (publish) {
+      const uploaded = await h.request(url, {
+        method: "POST",
+        body: new Uint8Array([1, 2, 3]),
+      });
+      expect(uploaded.status).toBe(201);
+    }
+
+    const snapshot = () =>
+      h.database
+        .prepare(`SELECT
+      (SELECT id FROM attachment_uploads WHERE id=?) AS pending,
+      (SELECT json_array(storage_key, deleted_at, deletion_token) FROM attachments WHERE id=?) AS attachment,
+      (SELECT json_array(updated_at, mutation_token) FROM ciphers WHERE id=?) AS item_version,
+      (SELECT revision_date FROM user_revisions WHERE user_id=?) AS sync_revision,
+      (SELECT COUNT(*) FROM audit_logs WHERE target_id=? AND action='attachment.delete') AS audit_count`)
+        .bind(attachmentId, attachmentId, cipherId, owner.userId, attachmentId)
+        .first();
+    const before = await snapshot();
+    const executeBatch = D1Dialect.prototype.batch;
+    let revoked = false;
+    vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+      this: D1Dialect,
+      queries,
+    ) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (
+        !revoked &&
+        statement?.sql.startsWith('delete from "attachment_uploads"')
+      ) {
+        revoked = true;
+        await run(
+          "UPDATE devices SET session_stamp=? WHERE user_id=? AND device_identifier=?",
+          crypto.randomUUID(),
+          owner.userId,
+          `backup-${owner.userId}`,
+        );
+      }
+      return executeBatch.call(this, queries);
+    });
+    const response = await client.request(
+      `${path}/${attachmentId}${organizationAdmin ? "/admin" : ""}`,
+      { method: "DELETE" },
+    );
+    expect(revoked).toBe(true);
+    expect(response.status, await response.text()).toBe(404);
+    expect(await snapshot()).toEqual(before);
+  },
+);
+
 test("keeps attachments decryptable when an organization item changes its key", async () => {
   const admin = h.authenticated(owner.accessToken);
   const path = `/api/ciphers/${shared}`;
