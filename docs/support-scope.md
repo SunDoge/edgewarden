@@ -355,8 +355,9 @@ Bitwarden flexible-collections parity.
 
 Sharing preserves attachment metadata atomically with the item. Edgewarden Web
 rewraps attachment metadata when sharing gives an unkeyed item its first item
-key. Upgrade any legacy attachments encrypted directly with the personal vault
-key before sharing. Pending attachment uploads also block sharing. The official
+key. During sharing, Edgewarden Web upgrades legacy attachments encrypted with
+the personal vault key and verifies the item has not been edited elsewhere.
+Pending attachment uploads also block sharing. The official
 organization management view can upload attachments as an owner or
 administrator with full collection access. Renewing or completing those
 uploads requires the same permission.

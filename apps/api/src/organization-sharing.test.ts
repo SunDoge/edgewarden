@@ -1939,6 +1939,39 @@ async function attachment(
   return id;
 }
 const metadata = { fileName: "org-encrypted-filename", key: "org-wrapped-key" };
+
+test("an attachment upgrade only removes the original while its replacement is published", async () => {
+  const original = await attachment(owner.cipherId, null);
+  const replacement = await attachment();
+  const foreign = await attachment(target.cipherId);
+  await run(
+    "UPDATE attachments SET storage_key = 'foreign-published' WHERE id = ?",
+    foreign,
+  );
+  const client = h.authenticated(owner.accessToken);
+  const finish = (replacementId: string) =>
+    client.request(
+      `/api/ciphers/${owner.cipherId}/attachment/${original}?replacementId=${replacementId}`,
+      { method: "DELETE" },
+    );
+  for (const id of [crypto.randomUUID(), original, foreign, replacement]) {
+    expect((await finish(id)).status).toBe(409);
+    expect(
+      await h.database
+        .prepare("SELECT deleted_at FROM attachments WHERE id = ?")
+        .bind(original)
+        .first(),
+    ).toEqual({ deleted_at: null });
+  }
+
+  await run(
+    "UPDATE attachments SET storage_key = 'published' WHERE id = ?",
+    replacement,
+  );
+  const result = await expectJson<{ cipher: Cipher }>(await finish(replacement));
+  expect(result.cipher.attachments?.map(({ id }) => id)).toEqual([replacement]);
+});
+
 async function share(bulk: boolean, cipher: Record<string, unknown>) {
   const client = h.authenticated(owner.accessToken);
   return bulk

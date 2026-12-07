@@ -285,6 +285,7 @@
     visible={mobileDetailOpen}
     isCreating={itemState.isCreating}
     isEditing={itemState.isEditing}
+    saving={itemState.saving}
     bind:editor={itemState.editor}
     selectedItem={itemState.selected}
     folders={vault.folders}

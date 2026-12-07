@@ -108,14 +108,14 @@ export function createVaultAttachmentManager(options: {
       }
       busy = `upgrade:${attachment.id}`;
       try {
-        const removedOriginal = await upgradeLegacyVaultAttachment(
+        const replacementId = await upgradeLegacyVaultAttachment(
           cipher,
           attachment,
           ownerKey.algorithm === "legacy"
             ? { encKey: ownerKey.encKey, macKey: ownerKey.macKey }
             : ownerKey,
         );
-        if (removedOriginal)
+        if (replacementId)
           toast.success(m.ui_attachment_encryption_upgraded());
         else toast.warning(m.ui_attachment_upgrade_original_not_removed());
         await refresh(cipher.id);

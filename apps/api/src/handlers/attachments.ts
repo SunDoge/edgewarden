@@ -1,5 +1,6 @@
 import { vValidator } from "@hono/valibot-validator";
 import { sql } from "kysely";
+import * as v from "valibot";
 import { LIMITS } from "../config";
 import { factory } from "../http/factory";
 import { redactedValidationHook } from "../middleware/validation";
@@ -527,81 +528,110 @@ export const downloadAttachment = factory.createHandlers(async (c) => {
   });
 });
 
-export const deleteAttachment = factory.createHandlers(async (c) => {
-  const cipher = c.get("cipher");
-  const user = c.get("user");
-  const id = c.req.param("attachmentId");
-  if (!id) return errorResponse("Attachment id required", 400);
-  const db = c.get("db");
-  const organizationAdmin = Boolean(c.get("organizationCipherAdminGuard"));
-  const ts = Math.max(now(), cipher.updated_at + 1);
-  const deletionToken = crypto.randomUUID();
-  const authorized = writableAttachmentCipherQuery(
-    db,
-    cipher.id,
-    user.id,
-    now(),
-    user.security_stamp,
-    {
-      allowTrashed: true,
-      organizationAdmin,
-      device: attachmentSessionDevice(c.get("payload")),
-    },
-  );
-  // The official client cancels a failed direct upload through the ordinary
-  // attachment delete endpoint. Pending and published rows cannot coexist.
-  const [cancelled, deleted] = await c.get("dbDialect").batch([
-    db
-      .deleteFrom("attachment_uploads")
-      .where("id", "=", id)
-      .where("cipher_id", "=", cipher.id)
-      .where("uploader_id", "=", user.id)
-      .where("security_stamp", "=", user.security_stamp)
-      .where("organization_admin", "=", Number(organizationAdmin))
-      .where(({ exists }) => exists(authorized)),
-    db
-      .updateTable("attachments")
-      .set({ deleted_at: ts, deletion_token: deletionToken })
-      .where("id", "=", id)
-      .where("cipher_id", "=", cipher.id)
-      .where("deleted_at", "is", null)
-      .where(({ exists }) => exists(authorized))
-      .where(c.get("organizationCipherAdminGuard") ?? sql<boolean>`true`),
-    deletedAttachmentCipherUpdateQuery(
-      c.get("db"),
+export const deleteAttachment = factory.createHandlers(
+  vValidator(
+    "query",
+    v.object({ replacementId: v.optional(v.pipe(v.string(), v.uuid())) }),
+  ),
+  async (c) => {
+    const cipher = c.get("cipher");
+    const user = c.get("user");
+    const id = c.req.param("attachmentId");
+    if (!id) return errorResponse("Attachment id required", 400);
+    const { replacementId } = c.req.valid("query");
+    const db = c.get("db");
+    const organizationAdmin = Boolean(c.get("organizationCipherAdminGuard"));
+    const ts = Math.max(now(), cipher.updated_at + 1);
+    const deletionToken = crypto.randomUUID();
+    const authorized = writableAttachmentCipherQuery(
+      db,
       cipher.id,
-      id,
-      deletionToken,
-      ts,
-    ),
-    deletedAttachmentRevisionQuery(c.get("db"), id, deletionToken, ts),
-    auditEventInsertQuery(
-      c.get("db"),
+      user.id,
+      now(),
+      user.security_stamp,
       {
-        actorUserId: c.get("user").id,
-        action: "attachment.delete",
-        category: "vault",
-        targetType: "attachment",
-        targetId: id,
-        metadata: {
-          ...auditRequestMetadata(c.req.raw),
-          cipherId: cipher.id,
-        },
+        allowTrashed: true,
+        organizationAdmin,
+        device: attachmentSessionDevice(c.get("payload")),
       },
-      sql<boolean>`EXISTS (
+    );
+    // The official client cancels a failed direct upload through the ordinary
+    // attachment delete endpoint. Pending and published rows cannot coexist.
+    const [cancelled, deleted] = await c.get("dbDialect").batch([
+      db
+        .deleteFrom("attachment_uploads")
+        .where("id", "=", id)
+        .where("cipher_id", "=", cipher.id)
+        .where("uploader_id", "=", user.id)
+        .where("security_stamp", "=", user.security_stamp)
+        .where("organization_admin", "=", Number(organizationAdmin))
+        .$if(Boolean(replacementId), (query) =>
+          query.where(sql<boolean>`false`),
+        )
+        .where(({ exists }) => exists(authorized)),
+      db
+        .updateTable("attachments")
+        .set({ deleted_at: ts, deletion_token: deletionToken })
+        .where("id", "=", id)
+        .where("cipher_id", "=", cipher.id)
+        .where("deleted_at", "is", null)
+        .where(({ eb, exists }) =>
+          replacementId
+            ? eb.and([
+                eb("key", "is", null),
+                exists(
+                  db
+                    .selectFrom("attachments as replacement")
+                    .select("replacement.id")
+                    .where("replacement.id", "=", replacementId)
+                    .where("replacement.cipher_id", "=", cipher.id)
+                    .where("replacement.key", "is not", null)
+                    .where("replacement.storage_key", "is not", null)
+                    .where("replacement.deleted_at", "is", null),
+                ),
+              ])
+            : sql<boolean>`true`,
+        )
+        .where(({ exists }) => exists(authorized))
+        .where(c.get("organizationCipherAdminGuard") ?? sql<boolean>`true`),
+      deletedAttachmentCipherUpdateQuery(
+        c.get("db"),
+        cipher.id,
+        id,
+        deletionToken,
+        ts,
+      ),
+      deletedAttachmentRevisionQuery(c.get("db"), id, deletionToken, ts),
+      auditEventInsertQuery(
+        c.get("db"),
+        {
+          actorUserId: c.get("user").id,
+          action: "attachment.delete",
+          category: "vault",
+          targetType: "attachment",
+          targetId: id,
+          metadata: {
+            ...auditRequestMetadata(c.req.raw),
+            cipherId: cipher.id,
+          },
+        },
+        sql<boolean>`EXISTS (
 					SELECT 1 FROM attachments
 					WHERE id = ${id} AND deletion_token = ${deletionToken}
 				)`,
-      ts,
-    ),
-  ]);
-  if (cancelled.numAffectedRows !== 1n && deleted.numAffectedRows !== 1n)
-    return errorResponse("Attachment not found", 404);
-  const updated = await loadCipherResponse(c, cipher.id);
-  return updated
-    ? c.json({
-        cipher: { ...updated, object: "cipherMini" },
-        object: "deleteAttachment",
-      })
-    : errorResponse("Cipher access changed after attachment deletion", 409);
-});
+        ts,
+      ),
+    ]);
+    if (cancelled.numAffectedRows !== 1n && deleted.numAffectedRows !== 1n)
+      return replacementId
+        ? errorResponse("Attachment or its replacement changed", 409)
+        : errorResponse("Attachment not found", 404);
+    const updated = await loadCipherResponse(c, cipher.id);
+    return updated
+      ? c.json({
+          cipher: { ...updated, object: "cipherMini" },
+          object: "deleteAttachment",
+        })
+      : errorResponse("Cipher access changed after attachment deletion", 409);
+  },
+);

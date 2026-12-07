@@ -549,7 +549,7 @@
   "ui_unable_to_download_attachment_value": "附件下载失败：{value0}",
   "ui_unable_to_delete_attachment_value": "附件删除失败：{value0}",
   "ui_upgrade_attachment_encryption": "升级加密",
-  "ui_upgrade_legacy_attachments_before_sharing": "分享此条目前，请先升级旧附件的加密。",
+  "ui_item_changed_reopen_before_sharing": "此条目已更改，请重新打开后再分享。",
   "ui_upgrade_attachment_encryption_value": "升级 {value0} 的加密",
   "ui_attachment_encryption_upgraded": "附件加密已升级",
   "ui_attachment_upgrade_original_not_removed": "已保存升级后的副本，原附件可能仍在列表中。",

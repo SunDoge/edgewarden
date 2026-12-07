@@ -32,7 +32,10 @@ export async function syncVault(): Promise<{
 
 export async function fetchCipherApi(id: string): Promise<CipherResponse> {
   return rpcJson(
-    await rpc.api.ciphers[":id"].$get({ param: { id } }),
+    await rpc.api.ciphers[":id"].$get(
+      { param: { id } },
+      { init: { cache: "no-store" } },
+    ),
   ) as unknown as Promise<CipherResponse>;
 }
 
@@ -253,10 +256,12 @@ export async function downloadAttachmentBytes(
 export async function deleteAttachmentApi(
   cipherId: string,
   attachmentId: string,
+  replacementId?: string,
 ): Promise<void> {
   rpcVoid(
     await rpc.api.ciphers[":id"].attachment[":attachmentId"].$delete({
       param: { id: cipherId, attachmentId },
+      query: { replacementId },
     }),
   );
 }

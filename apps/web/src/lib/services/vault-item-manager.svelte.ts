@@ -49,6 +49,7 @@ interface VaultItemManagerState {
   editor: VaultEditorForm;
   deleteDialogOpen: boolean;
   busy: boolean;
+  saving: boolean;
 }
 
 export function createVaultItemManager(options: {
@@ -63,6 +64,7 @@ export function createVaultItemManager(options: {
     editor: createVaultEditorForm(),
     deleteDialogOpen: false,
     busy: false,
+    saving: false,
   });
 
   const resolveOwnerKey: CipherOwnerKeyResolver = (organizationId) =>
@@ -103,11 +105,19 @@ export function createVaultItemManager(options: {
   }
 
   async function save() {
+    if (state.saving) return;
+    const editor = state.editor;
+    const selected = state.selected;
+    const upgrading =
+      selected &&
+      selected.organizationId !== editor.organizationId &&
+      selected.attachments?.some(({ key }) => key === null);
+    state.saving = true;
     let saved: Awaited<ReturnType<typeof saveVaultCipher>>;
     try {
       saved = await saveVaultCipher({
-        editor: state.editor,
-        selectedItem: state.selected,
+        editor,
+        selectedItem: selected,
         isCreating: state.isCreating,
         isEditing: state.isEditing,
         resolveOwnerKey,
@@ -115,15 +125,20 @@ export function createVaultItemManager(options: {
       });
     } catch (caught) {
       toast.error(m.ui_unable_to_save_value({ value0: errorDetail(caught) }));
+      if (upgrading) await refreshCipher(selected.id, "upsert").catch(() => {});
       return;
+    } finally {
+      state.saving = false;
     }
 
     toast.success(
       m.vault_saved_to_server({ time: formatTime(saved.revisionDate) }),
     );
-    state.isCreating = false;
-    state.isEditing = false;
-    state.selected = null;
+    if (state.editor === editor) {
+      state.isCreating = false;
+      state.isEditing = false;
+      state.selected = null;
+    }
     try {
       await refreshCipher(saved.id, "upsert");
     } catch {

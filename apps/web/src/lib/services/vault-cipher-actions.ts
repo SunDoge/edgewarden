@@ -22,6 +22,7 @@ import { buildCipherPayload } from "#lib/services/cipher-draft.ts";
 import { vaultCipherToEditorForm } from "#lib/services/vault-editor.ts";
 import {
   downloadVaultAttachment,
+  upgradeLegacyAttachmentsForSharing,
   uploadVaultAttachment,
 } from "#lib/services/vault-attachments.ts";
 import type { VaultCipher } from "#lib/services/vault-types.ts";
@@ -129,9 +130,6 @@ export async function saveVaultCipher({
     selectedItem && resolveVaultOwnerKey?.(selectedItem.organizationId);
   if (selectedItem?.readOnly)
     throw new Error(m.ui_this_organization_item_is_read_only());
-  const movingAttachments = ownershipChanged ? selectedItem?.attachments : null;
-  if (movingAttachments?.some(({ key }) => key === null))
-    throw new Error(m.ui_upgrade_legacy_attachments_before_sharing());
   const destination = {
     ...payload,
     reprompt: restricted ? selectedItem.reprompt : editor.reprompt ? 1 : 0,
@@ -180,6 +178,23 @@ export async function saveVaultCipher({
       });
   if (isCreating) return createCipherApi(encryptedPayload);
   if (isEditing && selectedItem) {
+    let itemForSave = selectedItem;
+    if (
+      ownershipChanged &&
+      selectedItem.attachments?.some(({ key }) => key === null)
+    ) {
+      const original = resolveOwnerKey(selectedItem.organizationId);
+      const sourceKey =
+        v2AwareSource ??
+        (original && { algorithm: "legacy" as const, ...original });
+      if (!sourceKey)
+        throw new Error(m.ui_the_original_owner_s_key_is_unavailable());
+      itemForSave = await upgradeLegacyAttachmentsForSharing(
+        selectedItem,
+        sourceKey,
+      );
+    }
+    const movingAttachments = ownershipChanged ? itemForSave.attachments : null;
     let attachments2: CipherInput["attachments2"];
     // A keyed item keeps its item key when shared. An unkeyed item gets a
     // new item key, so its existing file keys and names must be rewrapped.
@@ -212,7 +227,7 @@ export async function saveVaultCipher({
     const saved = await updateCipherApi(selectedItem.id, {
       ...encryptedPayload,
       ...(attachments2 ? { attachments2 } : {}),
-      lastKnownRevisionDate: selectedItem.revisionDate,
+      lastKnownRevisionDate: itemForSave.revisionDate,
     });
     // The update endpoint leaves organization collection links untouched, so
     // assignment edits go through the dedicated collections endpoint. The

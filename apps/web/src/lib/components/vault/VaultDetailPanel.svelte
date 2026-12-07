@@ -23,6 +23,7 @@
     visible,
     isCreating,
     isEditing,
+    saving,
     editor = $bindable(),
     selectedItem,
     folders,
@@ -49,6 +50,7 @@
     visible: boolean;
     isCreating: boolean;
     isEditing: boolean;
+    saving: boolean;
     editor: VaultEditorDraft;
     selectedItem: VaultCipher | null;
     folders: VaultFolder[];
@@ -80,7 +82,7 @@
     : 'hidden'} absolute inset-0 z-10 w-full flex-col overflow-y-auto border-l bg-background p-4 md:static md:flex md:w-96 md:shrink-0 md:p-6"
 >
   <div class="mb-4 md:hidden">
-    <Button variant="ghost" size="sm" onclick={onBack}><ArrowLeft />{m.ui_back_to_list()}</Button>
+    <Button variant="ghost" size="sm" onclick={onBack} disabled={saving}><ArrowLeft />{m.ui_back_to_list()}</Button>
   </div>
   {#key isCreating ? "create" : isEditing ? `edit-${selectedItem?.id ?? "new"}` : (selectedItem?.id ?? (isSyncing ? "syncing" : "empty"))}
     <div class="min-h-0 flex-1" transition:fade={{ duration: 140 }}>
@@ -89,6 +91,7 @@
           bind:form={editor}
           {isCreating}
           {isEditing}
+          {saving}
           restrictFields={Boolean(isEditing && selectedItem?.hidePasswords)}
           {folders}
           {organizations}

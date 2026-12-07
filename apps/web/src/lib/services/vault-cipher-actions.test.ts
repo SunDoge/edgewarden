@@ -19,6 +19,7 @@ const cipher = vi.hoisted(() => ({
 const attachments = vi.hoisted(() => ({
   download: vi.fn(),
   upload: vi.fn(),
+  upgrade: vi.fn(),
 }));
 
 vi.mock("./api-vault", () => ({
@@ -61,6 +62,7 @@ vi.mock("./vault-editor", () => ({
 vi.mock("./vault-attachments", () => ({
   downloadVaultAttachment: attachments.download,
   uploadVaultAttachment: attachments.upload,
+  upgradeLegacyAttachmentsForSharing: attachments.upgrade,
 }));
 
 import {
@@ -178,9 +180,9 @@ describe("vault cipher actions", () => {
     });
   });
 
-  it.each([false, true])(
-    "keeps a shared attachment decryptable when an unkeyed item gets its own key (sealed=%s)",
-    async (sealed) => {
+  it.each([[false, false], [true, false], [false, true]])(
+    "keeps a shared attachment decryptable when an unkeyed item gets its own key (sealed=%s, upgrading=%s)",
+    async (sealed, upgrading) => {
       const actual =
         await vi.importActual<typeof import("./cipher-crypto")>(
           "./cipher-crypto",
@@ -211,6 +213,11 @@ describe("vault cipher actions", () => {
         revisionDate: "2026-12-07T00:00:00.000Z",
         attachments: [attachment],
       };
+      const updated = {
+        ...item,
+        revisionDate: "2026-12-07T00:00:02.000Z",
+      };
+      if (upgrading) attachments.upgrade.mockResolvedValueOnce(updated);
       const content = new TextEncoder().encode("Attachment file content");
       const personalKey = makeV2AccountKey();
       const encryptedFile = await encryptBwFileData(
@@ -223,7 +230,9 @@ describe("vault cipher actions", () => {
           organizationId: "organization-id",
           collectionIds: ["collection-id"],
         } as never,
-        selectedItem: item as never,
+        selectedItem: (upgrading
+          ? { ...item, attachments: [{ ...attachment, id: "legacy-id", key: null }] }
+          : item) as never,
         isCreating: false,
         isEditing: true,
         resolveOwnerKey: () => organizationKey,
@@ -234,7 +243,10 @@ describe("vault cipher actions", () => {
       const [id, transferred] = api.update.mock.calls[0];
       expect(id).toBe(item.id);
       expect(transferred.data != null).toBe(sealed);
-      expect(transferred.lastKnownRevisionDate).toBe(item.revisionDate);
+      expect(transferred.lastKnownRevisionDate).toBe(
+        upgrading ? updated.revisionDate : item.revisionDate,
+      );
+      expect(attachments.upgrade).toHaveBeenCalledTimes(upgrading ? 1 : 0);
       const payload = {
         ...transferred,
         id,

@@ -35,6 +35,7 @@
     form = $bindable(),
     isCreating,
     isEditing,
+    saving,
     restrictFields = false,
     folders,
     organizations,
@@ -46,6 +47,7 @@
     form: VaultEditorForm;
     isCreating: boolean;
     isEditing: boolean;
+    saving: boolean;
     restrictFields?: boolean;
     folders: FolderOption[];
     organizations: OrganizationOption[];
@@ -114,17 +116,17 @@
   }
 </script>
 
-<div class="flex flex-col gap-6">
+<div class="flex flex-col gap-6" aria-busy={saving}>
   <div class="flex items-center justify-between">
     <h3 class="text-lg font-semibold text-foreground">
       {isCreating ? m.ui_new_item() : m.ui_edit_item()}
     </h3>
-    <Button variant="ghost" size="sm" onclick={onCancel}>{m.login_cancel()}</Button>
+    <Button variant="ghost" size="sm" onclick={onCancel} disabled={saving}>{m.login_cancel()}</Button>
   </div>
 
   <Separator />
 
-  <Field.Group>
+  <Field.Group inert={saving}>
     {#if isCreating}
       <Field.Field
         ><Field.Label>{m.ui_item_type()}</Field.Label><Select.Root
@@ -437,7 +439,7 @@
   </Field.Group>
 
   <div class="flex gap-2 pt-2">
-    <Button onclick={onSave} class="flex-1">{m.ui_save()}</Button>
-    {#if isEditing}<Button onclick={onDelete} variant="destructive">{m.ui_delete()}</Button>{/if}
+    <Button onclick={onSave} class="flex-1" disabled={saving}>{saving ? m.ui_saving() : m.ui_save()}</Button>
+    {#if isEditing}<Button onclick={onDelete} variant="destructive" disabled={saving}>{m.ui_delete()}</Button>{/if}
   </div>
 </div>

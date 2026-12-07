@@ -8,13 +8,19 @@ const mocks = vi.hoisted(() => ({
   decrypt: vi.fn(),
   prepare: vi.fn(),
   safeName: vi.fn(),
+  fetch: vi.fn(),
+  openCipher: vi.fn(),
 }));
 
 vi.mock("./api-vault", () => ({
   createAttachmentApi: mocks.create,
   deleteAttachmentApi: mocks.remove,
   downloadAttachmentApi: mocks.download,
+  fetchCipherApi: mocks.fetch,
   uploadAttachmentApi: mocks.upload,
+}));
+vi.mock("./vault-hydration", () => ({
+  decryptVaultCipher: mocks.openCipher,
 }));
 
 vi.mock("./attachment-crypto", () => ({
@@ -25,6 +31,7 @@ vi.mock("./attachment-crypto", () => ({
 
 import {
   downloadVaultAttachment,
+  upgradeLegacyAttachmentsForSharing,
   upgradeLegacyVaultAttachment,
   uploadVaultAttachment,
 } from "./vault-attachments";
@@ -113,7 +120,7 @@ describe("vault attachment actions", () => {
     it("preserves an empty legacy file and deletes it only after the replacement is uploaded", async () => {
       await expect(
         upgradeLegacyVaultAttachment(item, legacy, ownerKeys),
-      ).resolves.toBe(true);
+      ).resolves.toBe(replacement.attachmentId);
       expect(mocks.download).toHaveBeenCalledWith(item.id, legacy.id);
       const file = mocks.prepare.mock.calls[0][1] as File;
       expect({ name: file.name, size: file.size }).toEqual({
@@ -127,7 +134,11 @@ describe("vault attachment actions", () => {
         ...metadata,
         lastKnownRevisionDate: item.revisionDate,
       });
-      expect(mocks.remove).toHaveBeenCalledExactlyOnceWith(item.id, legacy.id);
+      expect(mocks.remove).toHaveBeenCalledExactlyOnceWith(
+        item.id,
+        legacy.id,
+        replacement.attachmentId,
+      );
       expect(mocks.upload.mock.invocationCallOrder[0]).toBeLessThan(
         mocks.remove.mock.invocationCallOrder[0],
       );
@@ -148,8 +159,50 @@ describe("vault attachment actions", () => {
       mocks.remove.mockRejectedValue(new Error("delete failed"));
       await expect(
         upgradeLegacyVaultAttachment(item, legacy, ownerKeys),
-      ).resolves.toBe(false);
-      expect(mocks.remove).toHaveBeenCalledExactlyOnceWith(item.id, legacy.id);
+      ).resolves.toBeNull();
+      expect(mocks.remove).toHaveBeenCalledExactlyOnceWith(
+        item.id,
+        legacy.id,
+        replacement.attachmentId,
+      );
     });
+
+    it.each([false, true])(
+      "only adopts the new item revision if no other fields changed (concurrent edit=%s)",
+      async (concurrentEdit) => {
+        const sourceKey = { algorithm: "legacy" as const, ...ownerKeys };
+        const original = {
+          ...item,
+          notes: "encrypted-original",
+          attachments: [{ ...legacy, key: null }],
+        };
+        const upgraded = {
+          ...original,
+          notes: concurrentEdit ? "encrypted-other-edit" : original.notes,
+          revisionDate: "2026-12-07T00:00:02.000Z",
+          attachments: [{ id: replacement.attachmentId, key: "encrypted-key" }],
+        };
+        mocks.fetch
+          .mockResolvedValueOnce(original)
+          .mockResolvedValueOnce(upgraded);
+        mocks.openCipher.mockResolvedValueOnce(upgraded);
+        const sharing = upgradeLegacyAttachmentsForSharing(
+          original as never,
+          sourceKey,
+        );
+        if (concurrentEdit) {
+          await expect(sharing).rejects.toThrow("This item changed");
+          expect(mocks.openCipher).not.toHaveBeenCalled();
+        } else {
+          await expect(sharing).resolves.toEqual(upgraded);
+          expect(mocks.openCipher).toHaveBeenCalledWith(upgraded, sourceKey);
+        }
+        expect(mocks.remove).toHaveBeenCalledWith(
+          item.id,
+          legacy.id,
+          replacement.attachmentId,
+        );
+      },
+    );
   });
 });
