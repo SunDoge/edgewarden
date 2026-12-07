@@ -213,21 +213,24 @@ export async function verifyBrowserExtension(
     verifyNewDevice = false,
     verifyDeviceLogin = false,
     verifyWebsitePasskey = false,
+    verifyDeviceRevocation = false,
   }: {
     verifyNewDevice?: boolean;
     verifyDeviceLogin?: boolean;
     verifyWebsitePasskey?: boolean;
+    verifyDeviceRevocation?: boolean;
   } = {},
 ) {
   const url = new URL(server);
   assert(url.protocol === "https:" && url.hostname === "127.0.0.1");
   assert(
-    !verifyNewDevice || !verifyDeviceLogin,
-    "Run new-device email verification and known-device login separately",
-  );
-  assert(
-    !verifyWebsitePasskey || (!verifyNewDevice && !verifyDeviceLogin),
-    "Run the website passkey probe separately from the device login probes",
+    [
+      verifyNewDevice,
+      verifyDeviceLogin,
+      verifyWebsitePasskey,
+      verifyDeviceRevocation,
+    ].filter(Boolean).length <= 1,
+    "Run each extension verification mode separately",
   );
   const extensionDirectory = process.env.BW_BROWSER_EXTENSION;
   const playwright = process.env.BW_PLAYWRIGHT_PACKAGES;
@@ -305,11 +308,8 @@ export async function verifyBrowserExtension(
     ? await createNewDeviceEmailFixture(url, email, token, masterPasswordHash)
     : null;
 
-  const profile = await mkdtemp(
-    join(tmpdir(), "edgewarden-extension-profile-"),
-  );
-  try {
-    const context = await chromium.launchPersistentContext(profile, {
+  function launchProfile(profile: string) {
+    return chromium.launchPersistentContext(profile, {
       channel: "chromium",
       headless: false,
       locale: "en-US",
@@ -319,52 +319,71 @@ export async function verifyBrowserExtension(
         `--ignore-certificate-errors-spki-list=${fingerprint}`,
       ],
     });
-    try {
-      if (!verifyDeviceLogin) {
-        // Chromium can disable unpacked extensions on runtime.reload unless the
-        // browser's developer mode is on. Only this disposable profile is changed.
-        const browserTab = await context.newPage();
-        await browserTab.goto("chrome://extensions/");
-        await browserTab.locator("#devMode").click();
-        await browserTab.goto("about:blank");
-      }
-      const worker =
-        context.serviceWorkers()[0] ??
-        (await context.waitForEvent("serviceworker"));
-      const popup = new URL(popupPath, worker.url()).href;
-      let page = await context.newPage();
-      page.setDefaultTimeout(15_000);
-      await page.goto(verifyDeviceLogin ? `${popup}#/login` : popup);
+  }
 
-      const emailInput = page.getByRole("textbox", { name: /email address/i });
-      const defaultManagerPrompt = page.locator(
-        "autofill-default-password-manager-prompt",
-      );
-      const skip = defaultManagerPrompt.getByRole("button", {
-        name: /^(skip|skip for now)$/i,
+  async function openSelfHostedPopup(
+    context: Awaited<ReturnType<typeof launchProfile>>,
+    deviceLogin: boolean,
+  ) {
+    if (!deviceLogin) {
+      // Chromium can disable unpacked extensions on runtime.reload unless the
+      // browser's developer mode is on. Only this disposable profile is changed.
+      const browserTab = await context.newPage();
+      await browserTab.goto("chrome://extensions/");
+      await browserTab.locator("#devMode").click();
+      await browserTab.goto("about:blank");
+    }
+    const worker =
+      context.serviceWorkers()[0] ??
+      (await context.waitForEvent("serviceworker"));
+    // Seed only the dismissal preferences for the introductory screens in this
+    // new profile. The test still uses the extension's own server and login forms.
+    await worker.evaluate(() => {
+      const { chrome } = globalThis as unknown as {
+        chrome: {
+          storage: {
+            local: { set(values: Record<string, boolean>): Promise<void> };
+          };
+        };
+      };
+      return chrome.storage.local.set({
+        global_vaultBrowserIntroCarousel_introCarouselDismissed: true,
+        global_vaultBrowserDefaultPasswordManagerPrompt_defaultPasswordManagerPromptDismissed: true,
       });
-      const intro = page
-        .locator("app-intro-carousel")
-        .getByRole("button", { name: "Log in", exact: true });
-      await emailInput.or(skip).or(intro).first().waitFor({ state: "visible" });
-      if (await skip.isVisible()) await skip.press("Enter");
-      await emailInput.or(intro).first().waitFor({ state: "visible" });
-      if (await intro.isVisible()) {
-        await intro.press("Enter");
-        await page.goto(`${popup}#/login`);
-      }
-      await emailInput.waitFor({ state: "visible" });
+    });
+    const popup = new URL(popupPath, worker.url()).href;
+    const page = await context.newPage();
+    page.setDefaultTimeout(15_000);
+    await page.goto(`${popup}#/login`);
 
-      await page
-        .locator('environment-selector button[aria-haspopup="menu"]')
-        .press("Enter");
-      await page.getByRole("menuitem", { name: /self-hosted/i }).press("Enter");
-      await page
-        .locator("#self_hosted_env_settings_form_input_base_url")
-        .fill(server);
-      await page
-        .getByRole("button", { name: "Save", exact: true })
-        .press("Enter");
+    const emailInput = page.getByRole("textbox", { name: /email address/i });
+    await emailInput.waitFor({ state: "visible" });
+
+    await page
+      .locator('environment-selector button[aria-haspopup="menu"]')
+      .press("Enter");
+    await page.getByRole("menuitem", { name: /self-hosted/i }).press("Enter");
+    await page
+      .locator("#self_hosted_env_settings_form_input_base_url")
+      .fill(server);
+    await page
+      .getByRole("button", { name: "Save", exact: true })
+      .press("Enter");
+    return { popup, page, emailInput };
+  }
+
+  const profile = await mkdtemp(
+    join(tmpdir(), "edgewarden-extension-profile-"),
+  );
+  try {
+    const context = await launchProfile(profile);
+    try {
+      const {
+        popup,
+        page: initialPopup,
+        emailInput,
+      } = await openSelfHostedPopup(context, verifyDeviceLogin);
+      let page = initialPopup;
       const knownDeviceUrl = new URL("/api/devices/knowndevice", server).href;
       if (verifyDeviceLogin) {
         // Register the extension's own identifier through the same password
@@ -386,10 +405,27 @@ export async function verifyBrowserExtension(
           { times: 1 },
         );
       }
-      await emailInput.fill(email);
-      await page
-        .getByRole("button", { name: "Continue", exact: true })
-        .press("Enter");
+      async function continueWithEmail(
+        nextPage: typeof page,
+        input: typeof emailInput,
+      ) {
+        await input.fill(email);
+        await nextPage
+          .getByRole("button", { name: "Continue", exact: true })
+          .press("Enter");
+      }
+      async function submitPassword(nextPage: typeof page, value: string) {
+        await nextPage.locator('input[type="password"]').fill(value);
+        await nextPage
+          .getByRole("button", {
+            name: /log in with master password|^log in$/i,
+          })
+          .press("Enter");
+      }
+      const [deviceDiscovery] = await Promise.all([
+        verifyDeviceRevocation ? page.waitForRequest(knownDeviceUrl) : null,
+        continueWithEmail(page, emailInput),
+      ]);
       if (verifyDeviceLogin) {
         const [createdRequest] = await Promise.all([
           page.waitForResponse(
@@ -426,12 +462,7 @@ export async function verifyBrowserExtension(
           "The other device could not approve the request",
         );
       } else {
-        await page.locator('input[type="password"]').fill(password);
-        await page
-          .getByRole("button", {
-            name: /log in with master password|^log in$/i,
-          })
-          .press("Enter");
+        await submitPassword(page, password);
       }
       if (deviceEmail) {
         const verificationCode = page.locator("#verificationCode");
@@ -481,6 +512,115 @@ export async function verifyBrowserExtension(
           }
         }, `The extension did not reopen to ${path} after restarting`);
         page.setDefaultTimeout(15_000);
+      }
+
+      if (verifyDeviceRevocation) {
+        const removedIdentifier =
+          deviceDiscovery?.headers()["x-device-identifier"];
+        assert(removedIdentifier && removedIdentifier !== approverDevice);
+        const retainedProfile = await mkdtemp(
+          join(tmpdir(), "edgewarden-extension-retained-"),
+        );
+        try {
+          const retained = await launchProfile(retainedProfile);
+          try {
+            const {
+              popup: retainedPopup,
+              page: retainedPage,
+              emailInput: retainedEmail,
+            } = await openSelfHostedPopup(retained, false);
+            const [discovery] = await Promise.all([
+              retainedPage.waitForRequest(knownDeviceUrl),
+              continueWithEmail(retainedPage, retainedEmail),
+            ]);
+            const retainedIdentifier =
+              discovery.headers()["x-device-identifier"];
+            assert(
+              retainedIdentifier &&
+                ![removedIdentifier, approverDevice].includes(
+                  retainedIdentifier,
+                ),
+            );
+            await submitPassword(retainedPage, password);
+            await retainedPage.waitForURL(/#\/tabs\//);
+            await retainedPage.goto(`${retainedPopup}#/tabs/vault`);
+            await retainedPage
+              .getByText(fixtureName, { exact: true })
+              .first()
+              .waitFor({ state: "visible" });
+
+            const headers = {
+              authorization: `Bearer ${token}`,
+              "content-type": "application/json",
+            };
+            const listed = await fetch(new URL("/api/devices", server), {
+              headers,
+            });
+            assert.equal(listed.status, 200);
+            const { data: devices } = (await listed.json()) as {
+              data: { id: string; identifier: string }[];
+            };
+            const removed = devices.find(
+              ({ identifier }) => identifier === removedIdentifier,
+            );
+            assert(
+              removed &&
+                devices.some(
+                  ({ identifier }) => identifier === retainedIdentifier,
+                ),
+              "Both extension devices must be registered",
+            );
+            await Promise.all([
+              page.waitForEvent("close"),
+              fetch(new URL(`/api/devices/${removed.id}/deactivate`, server), {
+                method: "POST",
+                headers,
+              }).then(async (response) => {
+                assert(
+                  response.ok,
+                  `Device deactivation returned HTTP ${response.status}`,
+                );
+                await response.body?.cancel();
+              }),
+            ]);
+            await reopenPopup("/login", (popupPage) =>
+              popupPage.getByRole("textbox", { name: /email address/i }),
+            );
+            await page
+              .getByText(fixtureName, { exact: true })
+              .first()
+              .waitFor({ state: "hidden" });
+
+            const nextName = "Item synced after another device was deactivated";
+            const nextItem = await fetch(new URL("/api/ciphers", server), {
+              method: "POST",
+              headers,
+              body: JSON.stringify(
+                await encryptedLogin(
+                  nextName,
+                  fixtureUsername,
+                  fixturePassword,
+                  fixtureUrl,
+                  vaultKey,
+                ),
+              ),
+            });
+            assert.equal(nextItem.status, 200);
+            await nextItem.body?.cancel();
+            await retainedPage
+              .getByText(nextName, { exact: true })
+              .first()
+              .waitFor({ state: "visible" });
+            console.log(
+              "[bw extension] Deactivated extension signed out while the other extension stayed signed in and decrypted a new synced item",
+            );
+          } finally {
+            await retained.close();
+          }
+        } finally {
+          await rm(retainedProfile, { recursive: true, force: true });
+        }
+        return;
       }
 
       if (verifyWebsitePasskey) {
