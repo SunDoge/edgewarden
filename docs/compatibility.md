@@ -144,10 +144,14 @@ Run the same command with `--browser-extension-v2` to use a V2 account
 created with Edgewarden Web's registration keys and a sealed login item.
 Both modes use a disposable browser profile, local Worker, and synthetic
 account. The extension signs in through its self-hosted screen, decrypts a
-synced item, and autofills both fields of a matching login form. The harness
+synced item, and locks and reopens the vault with the master password. It also
+autofills both fields of a matching login form. The harness
 decrypts the extension's new and edited items with Edgewarden's vault code,
 checks that the deleted item reaches the trash, and compares a downloaded
 attachment with the original file.
+At the end of the password-login run, a separate device changes the master
+password. The extension must sign out on its own, then sign in with the new
+password and decrypt the original fixture item.
 Both the CLI and Chromium probes also check that archive and unarchive
 update the client's local vault immediately after the mutation.
 
@@ -249,7 +253,7 @@ Run these checks against staging before publishing a release:
 | Client | Required checks |
 | --- | --- |
 | `bw` CLI | Run the automated smoke test above |
-| Browser extension | Run the Chromium password, device-login, and new-device verification modes with V1 and V2 accounts. Check lock/unlock, sync, create/edit/delete, autofill, and attachments. |
+| Browser extension | Run the Chromium password, device-login, and new-device verification modes with V1 and V2 accounts. Check lock/unlock, sync, create/edit/delete, autofill, attachments, and automatic sign-out after a password change. |
 | Desktop | Run both Linux desktop smoke test modes above for password login, TOTP, lock/unlock, sync, and attachments |
 | Android | Run the V1 and V2 Android smoke test modes for password login, sync, SSH-key items, attachment download, TOTP, and recovery |
 | iOS | Password login, sync, attachment download, passkey/2FA |

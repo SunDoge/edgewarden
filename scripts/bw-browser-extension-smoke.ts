@@ -12,6 +12,8 @@ import {
 import {
   bytesToBase64,
   decryptBw,
+  deriveMasterKey,
+  deriveMasterPasswordHash,
   encryptBw,
 } from "../apps/web/src/lib/services/crypto.ts";
 import {
@@ -20,6 +22,7 @@ import {
   unwrapVaultKey,
   type VaultSymmetricKey,
   vaultCoseKeyId,
+  wrapVaultKeyForPassword,
 } from "../apps/web/src/lib/services/vault-v2-crypto.ts";
 
 import {
@@ -304,11 +307,19 @@ export async function verifyBrowserExtension(
       ],
     });
     try {
+      if (!verifyDeviceLogin) {
+        // Chromium can disable unpacked extensions on runtime.reload unless the
+        // browser's developer mode is on. Only this disposable profile is changed.
+        const browserTab = await context.newPage();
+        await browserTab.goto("chrome://extensions/");
+        await browserTab.locator("#devMode").click();
+        await browserTab.goto("about:blank");
+      }
       const worker =
         context.serviceWorkers()[0] ??
         (await context.waitForEvent("serviceworker"));
       const popup = new URL(popupPath, worker.url()).href;
-      const page = await context.newPage();
+      let page = await context.newPage();
       page.setDefaultTimeout(15_000);
       await page.goto(verifyDeviceLogin ? `${popup}#/login` : popup);
 
@@ -434,6 +445,55 @@ export async function verifyBrowserExtension(
         `[bw extension] ${manifest.version} signed in ${verifyDeviceLogin ? "with device" : "with password"} and decrypted the synced ${vaultKey.algorithm === "legacy" ? "V1" : "V2"} item`,
       );
       if (verifyDeviceLogin) return;
+
+      async function reopenPopup(
+        path: string,
+        ready: (popupPage: typeof page) => {
+          waitFor(options: { timeout: number }): Promise<void>;
+        },
+      ) {
+        await waitForCondition(async () => {
+          if (page.isClosed()) page = await context.newPage();
+          try {
+            await page.goto(`${popup}#${path}`, { timeout: 1_000 });
+            await ready(page).waitFor({ timeout: 1_000 });
+            return true;
+          } catch (error) {
+            if (
+              page.isClosed() ||
+              /ERR_BLOCKED_BY_CLIENT|Timeout/i.test(String(error))
+            )
+              return false;
+            throw error;
+          }
+        }, `The extension did not reopen to ${path} after restarting`);
+        page.setDefaultTimeout(15_000);
+      }
+
+      await page
+        .getByRole("button", { name: `Bitwarden account ${email}` })
+        .press("Enter");
+      await Promise.all([
+        page.waitForEvent("close"),
+        page
+          .getByRole("button", { name: "Lock now", exact: true })
+          .press("Enter"),
+      ]);
+      await reopenPopup("/lock", (popupPage) =>
+        popupPage.getByRole("button", { name: "Unlock", exact: true }),
+      );
+      const lockedItem = page.getByText(fixtureName, { exact: true }).first();
+      await lockedItem.waitFor({ state: "hidden" });
+      await page.locator('input[type="password"]').fill(password);
+      await page
+        .getByRole("button", { name: "Unlock", exact: true })
+        .press("Enter");
+      await page.waitForURL(/#\/tabs\//);
+      await page.goto(`${popup}#/tabs/vault`);
+      await lockedItem.waitFor({ state: "visible" });
+      console.log(
+        "[bw extension] Locked and reopened the synced vault with the master password",
+      );
 
       await page.goto(`${popup}#/autofill`);
       await page.locator("#autofillOnPageLoad").check();
@@ -590,6 +650,69 @@ export async function verifyBrowserExtension(
       console.log(
         "[bw extension] Created, edited, and moved an item to the trash",
       );
+
+      if (!verifyNewDevice) {
+        const nextPassword = `Fixture-${crypto.randomUUID()}`;
+        const masterKey = await deriveMasterKey(nextPassword, email, 600_000);
+        const nextHash = await deriveMasterPasswordHash(
+          masterKey,
+          nextPassword,
+        );
+        const protectedKey = await wrapVaultKeyForPassword(vaultKey, masterKey);
+        const kdf = { kdfType: 0, iterations: 600_000 };
+        await Promise.all([
+          fetch(new URL("/api/accounts/password", server), {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${token}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              masterPasswordHash,
+              authenticationData: {
+                kdf,
+                salt: email,
+                masterPasswordAuthenticationHash: nextHash,
+              },
+              unlockData: {
+                kdf,
+                salt: email,
+                masterKeyWrappedUserKey: protectedKey,
+              },
+            }),
+          }).then(async (response) => {
+            assert.equal(
+              response.status,
+              200,
+              "Password change did not complete",
+            );
+            await response.body?.cancel();
+          }),
+          page.waitForEvent("close"),
+        ]);
+        await reopenPopup("/login", (popupPage) =>
+          popupPage.getByRole("textbox", { name: /email address/i }),
+        );
+        await page.getByRole("textbox", { name: /email address/i }).fill(email);
+        await page
+          .getByRole("button", { name: "Continue", exact: true })
+          .press("Enter");
+        await page.locator('input[type="password"]').fill(nextPassword);
+        await page
+          .getByRole("button", {
+            name: /log in with master password|^log in$/i,
+          })
+          .press("Enter");
+        await page.waitForURL(/#\/tabs\//);
+        await page.goto(`${popup}#/tabs/vault`);
+        await page
+          .getByText(fixtureName, { exact: true })
+          .first()
+          .waitFor({ state: "visible" });
+        console.log(
+          "[bw extension] Signed out after a remote password change and decrypted the vault after signing in again",
+        );
+      }
     } finally {
       await context.close();
     }
