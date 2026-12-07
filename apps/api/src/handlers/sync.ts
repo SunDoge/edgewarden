@@ -417,7 +417,7 @@ async function buildSyncPayload(
         equivalentDomains,
         customEquivalentDomains,
         excludedGlobalEquivalentDomains,
-        { omitExcludedGlobals: true },
+        { omitExcludedGlobals: true, expandCustomDomains: true },
       );
 
   telemetry.currentStage = "presentation";

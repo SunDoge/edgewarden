@@ -34,6 +34,12 @@ async function fixture() {
     account,
     put: (body: object) => client.json(path, body, { method: "PUT" }),
     read: async () => expectJson<Domains>(await client.request(path)),
+    sync: async () =>
+      (
+        await expectJson<{ domains: Domains }>(
+          await client.request("/api/sync"),
+        )
+      ).domains,
   };
 }
 
@@ -57,6 +63,51 @@ test("accepts null to clear either equivalent-domain setting", async () => {
     200,
   );
   expect(excludedTypes(await read())).toEqual([]);
+});
+
+test("saving the official settings response cannot turn global domains into custom rules", async () => {
+  const { put, read, sync } = await fixture();
+  const custom = [
+    ["apple.com", "example.net"],
+    ["example.net", "example.org"],
+  ];
+  const globalType = 1;
+  const saved = await expectJson<Domains>(
+    await put({ equivalentDomains: custom }),
+  );
+  const settings = await read();
+  const matchingBefore = await sync();
+  expect(matchingBefore.equivalentDomains.flat()).toContain("icloud.com");
+
+  // The official settings page resubmits its custom groups when disabling a global rule.
+  await expectJson<Domains>(
+    await put({
+      equivalentDomains: settings.equivalentDomains,
+      excludedGlobalEquivalentDomains: [globalType],
+    }),
+  );
+  const matchingAfter = await sync();
+  expect(matchingAfter.equivalentDomains.flat()).not.toContain("icloud.com");
+  expect(
+    matchingAfter.globalEquivalentDomains.some(
+      ({ type }) => type === globalType,
+    ),
+  ).toBe(false);
+  expect(saved.equivalentDomains).toEqual(custom);
+  expect(settings.equivalentDomains).toEqual(custom);
+  expect((await read()).equivalentDomains).toEqual(custom);
+});
+
+test("returns editable groups for rows saved without extended custom domain settings", async () => {
+  const { account, read } = await fixture();
+  const groups = [["apple.com", "example.net"]];
+  await harness.database
+    .prepare(
+      "INSERT INTO domain_settings (user_id, equivalent_domains, updated_at) VALUES (?, ?, ?)",
+    )
+    .bind(account.userId, JSON.stringify(groups), Math.floor(Date.now() / 1000))
+    .run();
+  expect((await read()).equivalentDomains).toEqual(groups);
 });
 
 test("concurrent partial updates to distinct domain settings are both saved", async () => {

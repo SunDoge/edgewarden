@@ -301,7 +301,8 @@ Core scope includes:
   `fido2Credentials` payload.
 - Equivalent-domain settings and generated Bitwarden global domain rules.
   Vault sync includes enabled global rules. The settings endpoint also shows
-  disabled rules, and edits send a settings refresh notification.
+  disabled rules and returns the saved custom groups for editing. Sync expands
+  matches using the enabled rules. Edits send a settings refresh notification.
   An explicit `null` clears the corresponding setting. Partial updates preserve
   omitted settings and verify the requesting session when committing.
 - Bitwarden JSON import and export. Unencrypted and password-protected JSON are
