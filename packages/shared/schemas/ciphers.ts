@@ -1,5 +1,5 @@
 import * as v from "valibot";
-import { NativeDateSchema } from "./dates";
+import { NativeDateSchema } from "./dates.ts";
 
 const LastKnownRevisionDateSchema = v.optional(
   // Normalize native-client dates before optimistic concurrency checks.
