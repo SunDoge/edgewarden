@@ -205,6 +205,9 @@ attachment with the original file.
 At the end of the password-login run, a separate device changes the master
 password. The extension must sign out on its own, then sign in with the new
 password and decrypt the original fixture item.
+Use `--browser-extension-password-change` to run this sequence by itself and
+verify that the old master password hint was cleared. It also works with
+`--browser-extension-v2`.
 Both the CLI and Chromium probes also check that archive and unarchive
 update the client's local vault immediately after the mutation.
 

@@ -201,12 +201,14 @@ export async function verifyBrowserExtension(
     verifyWebsitePasskey = false,
     verifyDeviceRevocation = false,
     verifyLegacyAttachment = false,
+    verifyPasswordChange = false,
   }: {
     verifyNewDevice?: boolean;
     verifyDeviceLogin?: boolean;
     verifyWebsitePasskey?: boolean;
     verifyDeviceRevocation?: boolean;
     verifyLegacyAttachment?: boolean;
+    verifyPasswordChange?: boolean;
   } = {},
 ) {
   const url = new URL(server);
@@ -218,6 +220,7 @@ export async function verifyBrowserExtension(
       verifyWebsitePasskey,
       verifyDeviceRevocation,
       verifyLegacyAttachment,
+      verifyPasswordChange,
     ].filter(Boolean).length <= 1,
     "Run each extension verification mode separately",
   );
@@ -256,7 +259,10 @@ export async function verifyBrowserExtension(
     account,
   );
   const approverDevice = crypto.randomUUID();
-  const passwordLogin = (deviceIdentifier: string) =>
+  const passwordLogin = (
+    deviceIdentifier: string,
+    passwordHash = masterPasswordHash,
+  ) =>
     fetch(new URL("/identity/connect/token", server), {
       method: "POST",
       body: new URLSearchParams({
@@ -265,7 +271,7 @@ export async function verifyBrowserExtension(
         deviceType: "0",
         deviceIdentifier,
         username: email,
-        password: masterPasswordHash,
+        password: passwordHash,
       }),
     });
   const login = await passwordLogin(approverDevice);
@@ -616,6 +622,22 @@ export async function verifyBrowserExtension(
           }
         }, `The extension did not reopen to ${path} after restarting`);
         page.setDefaultTimeout(15_000);
+      }
+
+      if (verifyPasswordChange) {
+        const hint = await fetch(new URL("/api/accounts/profile", server), {
+          method: "PUT",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ masterPasswordHint: "Old fixture hint" }),
+          signal: AbortSignal.timeout(5_000),
+        });
+        assert.equal(hint.status, 200, "Could not set the original password hint");
+        await hint.body?.cancel();
+        await changePasswordAndSignBackIn();
+        return;
       }
 
       if (verifyDeviceRevocation) {
@@ -1002,6 +1024,19 @@ export async function verifyBrowserExtension(
         console.log(
           "[bw extension] Signed out after a remote password change and decrypted the vault after signing in again",
         );
+        if (verifyPasswordChange) {
+          const relogin = await passwordLogin(approverDevice, nextHash);
+          assert.equal(relogin.status, 200, "Could not inspect the updated account");
+          const { access_token: nextToken } = await relogin.json();
+          const response = await fetch(new URL("/api/accounts/profile", server), {
+            headers: { authorization: `Bearer ${nextToken}` },
+            signal: AbortSignal.timeout(5_000),
+          });
+          assert.equal(response.status, 200);
+          const { masterPasswordHint } = await response.json();
+          assert.equal(masterPasswordHint, null);
+          console.log("[bw extension] Changing the password cleared the previous hint");
+        }
       }
 
       if (!verifyNewDevice) await changePasswordAndSignBackIn();
