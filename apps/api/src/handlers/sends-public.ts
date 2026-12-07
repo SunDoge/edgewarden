@@ -16,7 +16,6 @@ import { getSafeSendJwtSecret } from "../services/sends/jwt-secret";
 import { matchesSendAccessPolicy } from "../services/sends/recipient-codes";
 import {
   getCreatorIdentifier,
-  isSendAvailable,
   parseInteger,
   parseStoredSendData,
   sendToAccessResponse,
@@ -89,10 +88,9 @@ export const accessSendWithToken = factory.createHandlers(async (c) => {
   const claims = await verifySendAccessToken(token, secret);
   if (!claims) return errorResponse("Unauthorized", 401);
 
-  const send = await sendsDb.getSendById(db, claims.sub);
+  const send = await sendsDb.getAvailableSendById(db, claims.sub);
   if (
     !send ||
-    !isSendAvailable(send) ||
     !(await matchesSendAccessPolicy(send, secret, claims.policy))
   ) {
     return errorResponse("Send does not exist or is no longer available", 404);
@@ -122,10 +120,9 @@ export const accessSendFileWithToken = factory.createHandlers(async (c) => {
   const claims = await verifySendAccessToken(token, secret);
   if (!claims) return errorResponse("Unauthorized", 401);
 
-  const send = await sendsDb.getSendById(db, claims.sub);
+  const send = await sendsDb.getAvailableSendById(db, claims.sub);
   if (
     !send ||
-    !isSendAvailable(send) ||
     send.type !== 1 ||
     !(await matchesSendAccessPolicy(send, secret, claims.policy))
   ) {

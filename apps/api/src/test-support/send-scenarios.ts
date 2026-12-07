@@ -74,11 +74,11 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       });
       assert.equal(created.status, 200);
       const send = await created.json<{ id: string; accessId: string }>();
-      const update = (email: string) =>
+      const update = (email: string, name?: string) =>
         request(`/api/sends/${send.id}`, {
           method: "PUT",
           headers,
-          body: JSON.stringify({ authType: 0, emails: email }),
+          body: JSON.stringify({ authType: 0, emails: email, name }),
         });
       const beforeRestriction = await issueSendAccessToken(send.accessId);
       assert.equal((await update("Reader@Example.com")).status, 200);
@@ -147,6 +147,29 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       assert.equal((await accessSend(access_token)).status, 200);
       assert.equal((await update("other@example.com")).status, 200);
       assert.equal((await accessSend(access_token)).status, 404);
+      assert.equal((await update(email)).status, 200);
+      assert.equal((await accessSend(access_token)).status, 404);
+
+      // Returning to the same recipient invalidates a code even if the
+      // recipient never submitted it, and allows an immediate fresh request.
+      await expectChallenge(await exchange({ email }), "email_and_otp_required");
+      const unusedCode = delivered[1]?.text?.match(/\b\d{6}\b/)?.[0];
+      assert.ok(unusedCode);
+      assert.equal((await update("other@example.com")).status, 200);
+      assert.equal((await update(email)).status, 200);
+      await expectChallenge(
+        await exchange({ email, otp: unusedCode }),
+        "email_and_otp_required",
+      );
+      await expectChallenge(await exchange({ email }), "email_and_otp_required");
+      const freshCode = delivered[2]?.text?.match(/\b\d{6}\b/)?.[0];
+      assert.ok(freshCode);
+      const reopened = await expectJson<{ access_token: string }>(
+        await exchange({ email, otp: freshCode }),
+      );
+      assert.equal((await accessSend(reopened.access_token)).status, 200);
+      assert.equal((await update(email, "updated-encrypted-name")).status, 200);
+      assert.equal((await accessSend(reopened.access_token)).status, 200);
     } finally {
       Object.assign(bindings, { EMAIL, EMAIL_FROM, EMAIL_PROVIDER });
     }
@@ -557,12 +580,12 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       (await accessed.json<{ file: { size: string } }>()).file.size,
       String(firstBytes.byteLength),
     );
-    const issueDownload = async () => {
+    const issueDownload = async (token = sendAccessToken) => {
       const response = await request(
         `/api/sends/access/file/${metadata.sendResponse.file.id}`,
         {
           method: "POST",
-          headers: { authorization: `Bearer ${sendAccessToken}` },
+          headers: { authorization: `Bearer ${token}` },
         },
       );
       assert.equal(response.status, 200, await response.clone().text());
@@ -592,6 +615,23 @@ export function registerSendScenarios(context: SendScenarioContext): void {
     assert.equal(owned.status, 200);
     assert.equal((await owned.json<{ accessCount: number }>()).accessCount, 1);
 
+    const setDisabled = (disabled: boolean) =>
+      request(`/api/sends/${metadata.sendResponse.id}`, {
+        method: "PUT",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ disabled }),
+      });
+    assert.equal((await setDisabled(true)).status, 200);
+    assert.equal((await download(firstDownloadUrl)).status, 404);
+    assert.equal((await setDisabled(false)).status, 200);
+    assert.equal((await accessSend(sendAccessToken)).status, 404);
+    assert.equal((await download(firstDownloadUrl)).status, 404);
+    const reopenedToken = await issueSendAccessToken(
+      metadata.sendResponse.accessId,
+    );
+    const reopenedUrl = await issueDownload(reopenedToken);
+    assert.equal((await download(reopenedUrl)).status, 200);
+
     const limited = await expectJson<{
       accessCount: number;
       maxAccessCount: number;
@@ -603,20 +643,20 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       }),
     );
     assert.equal(limited.maxAccessCount, 0);
-    assert.equal(limited.accessCount, 1);
+    assert.equal(limited.accessCount, 2);
     assert.equal(
       (
         await request(
           `/api/sends/access/file/${metadata.sendResponse.file.id}`,
           {
             method: "POST",
-            headers: { authorization: `Bearer ${sendAccessToken}` },
+            headers: { authorization: `Bearer ${reopenedToken}` },
           },
         )
       ).status,
       404,
     );
-    assert.equal((await download(firstDownloadUrl)).status, 200);
+    assert.equal((await download(reopenedUrl)).status, 200);
 
     const restricted = await request(`/api/sends/${metadata.sendResponse.id}`, {
       method: "PUT",
@@ -624,7 +664,7 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       body: JSON.stringify({ authType: 1, password: "new-download-password" }),
     });
     assert.equal(restricted.status, 200, await restricted.clone().text());
-    assert.equal((await download(firstDownloadUrl)).status, 404);
+    assert.equal((await download(reopenedUrl)).status, 404);
     await context.database
       .prepare("DELETE FROM sends WHERE id = ?")
       .bind(metadata.sendResponse.id)

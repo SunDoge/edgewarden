@@ -1,6 +1,6 @@
 import { matchesAccountCiphertextFormat } from "../utils/user-decryption";
 import { vValidator } from "@hono/valibot-validator";
-import { sql } from "kysely";
+import { sql, type Updateable } from "kysely";
 import { factory } from "../http/factory";
 import { BulkIdsSchema } from "../schemas/ciphers";
 import { CreateTextSendSchema, UpdateSendSchema } from "../schemas/sends";
@@ -17,10 +17,25 @@ import {
   serializeSendEmails,
 } from "../services/sends/presentation";
 import { sendEmailVerificationEnabled } from "../services/sends/recipient-codes";
+import type { Sends } from "../types/db";
 import { errorResponse } from "../utils/response";
 import { now } from "../utils/time";
 
 // ── Authenticated sends router (private APIs) ───────────────────────────────
+
+function nextAccessPolicyVersion(changes: Updateable<Sends>) {
+  const fields = ["auth_type", "emails", "password_hash", "disabled"] as const;
+  const predicates = fields.flatMap((field) =>
+    changes[field] === undefined
+      ? []
+      : [sql<boolean>`${sql.ref(field)} IS NOT ${changes[field]}`],
+  );
+  if (!predicates.length) return undefined;
+  return sql<number>`
+    CASE WHEN ${sql.join(predicates, sql` OR `)} THEN access_policy_version + 1
+         ELSE access_policy_version END
+  `;
+}
 
 export const listSends = factory.createHandlers(async (c) => {
   const db = c.get("db");
@@ -248,7 +263,7 @@ export const updateSend = factory.createHandlers(
     const maxAccess =
       requestedMaxAccess === undefined && fullEdit ? null : requestedMaxAccess;
 
-    const updateData: any = {};
+    const updateData: Updateable<Sends> = {};
     if (name !== undefined) updateData.name = String(name).trim();
     if (key !== undefined) updateData.key = String(key).trim();
     if (deletionDate !== null && deletionDate !== undefined)
@@ -307,6 +322,7 @@ export const updateSend = factory.createHandlers(
           .updateTable("sends")
           .set({
             ...updateData,
+            access_policy_version: nextAccessPolicyVersion(updateData),
             // Keep the original column compatible with its storage constraint
             // without lowering the actual access count.
             ...(maxAccess !== undefined && {
@@ -390,6 +406,14 @@ const removeSendAuthentication = factory.createHandlers(async (c) => {
   const user = c.get("user");
   const send = c.get("send");
   const sendId = send.id;
+  const removedAuth = {
+    password_hash: null,
+    password_salt: null,
+    password_iterations: null,
+    password_algorithm: null,
+    auth_type: 2,
+    emails: null,
+  };
 
   const ts = now();
   const results = await sendsDb.mutateSends(
@@ -405,12 +429,8 @@ const removeSendAuthentication = factory.createHandlers(async (c) => {
       db
         .updateTable("sends")
         .set({
-          password_hash: null,
-          password_salt: null,
-          password_iterations: null,
-          password_algorithm: null,
-          auth_type: 2,
-          emails: null,
+          ...removedAuth,
+          access_policy_version: nextAccessPolicyVersion(removedAuth),
           updated_at: ts,
         })
         .where("id", "=", sendId)

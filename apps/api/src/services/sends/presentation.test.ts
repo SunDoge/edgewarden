@@ -52,6 +52,7 @@ describe("stored Send presentation", () => {
       key: "2.key",
       max_access_count: null,
       max_access_count_override: null,
+      access_policy_version: 0,
       access_count: 0,
       password_hash: null,
       password_salt: null,

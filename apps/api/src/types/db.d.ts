@@ -319,6 +319,7 @@ export interface RefreshTokens {
 }
 
 export interface SendRecipientCodes {
+  access_policy_version: Generated<number>;
   attempts: Generated<number>;
   expires_at: number;
   proof: string;
@@ -330,6 +331,7 @@ export interface SendRecipientCodes {
 
 export interface Sends {
   access_count: Generated<number>;
+  access_policy_version: Generated<number>;
   auth_type: Generated<number>;
   created_at: number;
   data: string;

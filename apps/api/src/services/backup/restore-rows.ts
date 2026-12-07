@@ -376,6 +376,7 @@ export async function importBackupRows(
         "password_iterations",
         "password_algorithm",
         "auth_type",
+        "access_policy_version",
         "emails",
         "hide_email",
         "data",
@@ -383,7 +384,10 @@ export async function importBackupRows(
         "updated_at",
         "storage_key",
       ],
-      payload.sends || [],
+      (payload.sends || []).map((send) => ({
+        ...send,
+        access_policy_version: send.access_policy_version ?? 0,
+      })),
     ),
   );
   await runInsertBatch(

@@ -178,6 +178,8 @@ Core scope includes:
   Send preserves its password when the client omits it or echoes the status marker.
   Owners can change or clear a Send's access limit. Lowering the limit below
   its current count blocks new access without changing the count.
+  Changing recipients or password protection, or disabling or re-enabling a
+  Send, invalidates previously issued codes, access tokens and download links.
 - Optional password-hint email through the configured mail provider.
 - Official-client email verification of protected actions through the configured
   mail provider. The code is scoped to the signed-in account, expires after

@@ -5,8 +5,8 @@ import { isDemoRuntime } from "../../demo/policy";
 import { encodeBase64Url } from "../../utils/base64-url";
 import { now } from "../../utils/time";
 import { resolveEmailSettings, type TransactionalEmail } from "../email";
-import { getSendById } from "../db/sends";
-import { isSendAvailable, parseSendEmails } from "./presentation";
+import { availableSendQuery, getAvailableSendById } from "../db/sends";
+import { parseSendEmails } from "./presentation";
 
 const CODE_LIFETIME_SECONDS = 300;
 const RESEND_INTERVAL_SECONDS = 60;
@@ -48,6 +48,7 @@ export function sendAccessPolicy(send: Send, secret: string): Promise<string> {
     send.auth_type,
     send.emails,
     send.password_hash,
+    ...(send.access_policy_version ? [send.access_policy_version] : []),
   ]);
 }
 
@@ -57,7 +58,8 @@ export async function matchesSendAccessPolicy(
   policy: string | undefined,
 ): Promise<boolean> {
   // Older bearer tokens do not carry a policy and cannot authorize email Sends.
-  if (policy === undefined) return send.auth_type !== 0;
+  if (policy === undefined)
+    return send.access_policy_version === 0 && send.auth_type !== 0;
   return policy === (await sendAccessPolicy(send, secret));
 }
 
@@ -94,9 +96,8 @@ export async function prepareSendRecipientEmail(
   email: string,
   secret: string,
 ): Promise<TransactionalEmail | null> {
-  const send = await getSendById(db, sendId);
-  if (!send || !isSendAvailable(send) || !isAllowedSendRecipient(send, email))
-    return null;
+  const send = await getAvailableSendById(db, sendId);
+  if (!send || !isAllowedSendRecipient(send, email)) return null;
 
   const code = generateCode();
   const policy = await sendAccessPolicy(send, secret);
@@ -107,15 +108,48 @@ export async function prepareSendRecipientEmail(
     resend_at: timestamp + RESEND_INTERVAL_SECONDS,
     attempts: 0,
     used: 0,
+    access_policy_version: send.access_policy_version,
   };
   const saved = await db
     .insertInto("send_recipient_codes")
-    .values({ send_id: send.id, recipient: email, ...data })
+    .columns([
+      "send_id",
+      "recipient",
+      "proof",
+      "expires_at",
+      "resend_at",
+      "attempts",
+      "used",
+      "access_policy_version",
+    ])
+    .expression(
+      availableSendQuery(db, send.id, timestamp)
+        .where("access_policy_version", "=", send.access_policy_version)
+        .select([
+          "id",
+          sql<string>`${email}`.as("recipient"),
+          sql<string>`${data.proof}`.as("proof"),
+          sql<number>`${data.expires_at}`.as("expires_at"),
+          sql<number>`${data.resend_at}`.as("resend_at"),
+          sql<number>`0`.as("attempts"),
+          sql<number>`0`.as("used"),
+          "access_policy_version",
+        ]),
+    )
     .onConflict((conflict) =>
       conflict
         .columns(["send_id", "recipient"])
         .doUpdateSet(data)
-        .where("send_recipient_codes.resend_at", "<=", timestamp),
+        .where(({ eb, or }) =>
+          or([
+            eb("send_recipient_codes.resend_at", "<=", timestamp),
+            eb(
+              "send_recipient_codes.access_policy_version",
+              "!=",
+              send.access_policy_version,
+            ),
+          ]),
+        ),
     )
     .returning("send_id")
     .executeTakeFirst();
@@ -132,7 +166,7 @@ export async function prepareSendRecipientEmail(
 
 export async function verifySendRecipientCode(
   db: Kysely<DB>,
-  sendId: string,
+  send: Pick<Send, "id" | "access_policy_version">,
   email: string,
   code: string,
   policy: string,
@@ -140,15 +174,24 @@ export async function verifySendRecipientCode(
 ): Promise<boolean> {
   if (!/^\d{6}$/.test(code)) return false;
   const proof = await codeProof(secret, policy, email, code);
+  const timestamp = now();
   const result = await db
     .updateTable("send_recipient_codes")
     .set((eb) => ({
       attempts: eb("attempts", "+", 1),
       used: sql<number>`CASE WHEN proof = ${proof} THEN 1 ELSE 0 END`,
     }))
-    .where("send_id", "=", sendId)
+    .where("send_id", "=", send.id)
     .where("recipient", "=", email)
-    .where("expires_at", ">", now())
+    .where("expires_at", ">", timestamp)
+    .where("access_policy_version", "=", send.access_policy_version)
+    .where(({ exists }) =>
+      exists(
+        availableSendQuery(db, send.id, timestamp)
+          .select("id")
+          .where("access_policy_version", "=", send.access_policy_version),
+      ),
+    )
     .where("used", "=", 0)
     .where("attempts", "<", MAX_ATTEMPTS)
     .returning("used")

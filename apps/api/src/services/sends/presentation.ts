@@ -3,7 +3,6 @@ import type { Kysely, Selectable } from "kysely";
 import * as v from "valibot";
 import type { DB, Sends } from "../../types/db";
 import { decodeBase64Url, encodeBase64Url } from "../../utils/base64-url";
-import { now } from "../../utils/time";
 import * as usersDb from "../db/users";
 
 function uuidToBytes(uuid: string): Uint8Array | null {
@@ -44,17 +43,6 @@ type StoredSend = Selectable<Sends>;
 export const SEND_PASSWORD_PRESENT = "true";
 const StoredSendDataSchema = v.record(v.string(), v.unknown());
 const SendEmailsStorageSchema = v.array(v.string());
-
-export function isSendAvailable(send: StoredSend): boolean {
-  const timestamp = now();
-  const maxAccess = send.max_access_count_override ?? send.max_access_count;
-  return !(
-    (maxAccess !== null && send.access_count >= maxAccess) ||
-    (send.expiration_date && timestamp >= send.expiration_date) ||
-    (send.deletion_date && timestamp >= send.deletion_date) ||
-    send.disabled === 1
-  );
-}
 
 export function parseStoredSendData(
   send: Pick<StoredSend, "data">,

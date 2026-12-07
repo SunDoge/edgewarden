@@ -115,20 +115,15 @@ export async function deleteSend(
   return Number(result.numDeletedRows) > 0;
 }
 
-export async function consumeAccess(
+export function availableSendQuery(
   db: Kysely<DB>,
-  dialect: D1Dialect,
   id: string,
   timestamp = now(),
-  expected?: Pick<
-    Selectable<Sends>,
-    "auth_type" | "emails" | "password_hash" | "storage_key"
-  >,
 ) {
   const maxAccess = sql<number | null>`
     COALESCE(max_access_count_override, max_access_count)
   `;
-  let eligible = db
+  return db
     .selectFrom("sends")
     .where("id", "=", id)
     .where("disabled", "=", 0)
@@ -143,11 +138,33 @@ export async function consumeAccess(
       eb.or([eb(maxAccess, "is", null), eb("access_count", "<", maxAccess)]),
     )
     .where("purge_token", "is", null);
+}
+
+export function getAvailableSendById(db: Kysely<DB>, id: string) {
+  return availableSendQuery(db, id).selectAll().executeTakeFirst();
+}
+
+export async function consumeAccess(
+  db: Kysely<DB>,
+  dialect: D1Dialect,
+  id: string,
+  timestamp = now(),
+  expected?: Pick<
+    Selectable<Sends>,
+    | "auth_type"
+    | "emails"
+    | "password_hash"
+    | "storage_key"
+    | "access_policy_version"
+  >,
+) {
+  let eligible = availableSendQuery(db, id, timestamp);
   if (expected)
     eligible = eligible
       .where("auth_type", "=", expected.auth_type)
       .where("emails", "is", expected.emails)
       .where("password_hash", "is", expected.password_hash)
+      .where("access_policy_version", "=", expected.access_policy_version)
       .where("storage_key", "is", expected.storage_key);
   // Both writes use the same eligibility snapshot within the D1 transaction.
   const [revision, accessed] = await dialect.batch([

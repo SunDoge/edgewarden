@@ -15,7 +15,7 @@ import { scheduleTransactionalEmail } from "../services/email";
 import { scheduleNewDeviceLoginEmail } from "../services/new-device-login-email";
 import { getSafeSendJwtSecret } from "../services/sends/jwt-secret";
 import { verifySendPassword } from "../services/sends/password";
-import { fromAccessId, isSendAvailable } from "../services/sends/presentation";
+import { fromAccessId } from "../services/sends/presentation";
 import {
   isAllowedSendRecipient,
   prepareSendRecipientEmail,
@@ -86,8 +86,8 @@ export const connectToken = factory.createHandlers(async (c) => {
 
   if (grantType === "send_access") {
     const sendId = fromAccessId(body.send_id ?? "");
-    const send = sendId ? await sendsDb.getSendById(db, sendId) : null;
-    if (!send || !isSendAvailable(send)) {
+    const send = sendId ? await sendsDb.getAvailableSendById(db, sendId) : null;
+    if (!send) {
       return sendAccessError(
         "send_id is invalid.",
         "invalid_grant",
@@ -133,7 +133,7 @@ export const connectToken = factory.createHandlers(async (c) => {
         !body.otp ||
         !(await verifySendRecipientCode(
           db,
-          send.id,
+          send,
           recipient,
           body.otp.trim(),
           policy,
