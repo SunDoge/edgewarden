@@ -353,9 +353,10 @@ evolution, but the current administration interface uses the simpler role-based
 management model. This reserved field should not be read as a claim of full
 Bitwarden flexible-collections parity.
 
-Sharing preserves attachment metadata atomically with the item. Items without
-an individual item key require re-encrypted metadata for every attachment;
-sharing is rejected while attachment uploads are pending. The official
+Sharing preserves attachment metadata atomically with the item. Edgewarden Web
+rewraps attachment metadata when sharing gives an unkeyed item its first item
+key. Upgrade any legacy attachments encrypted directly with the personal vault
+key before sharing. Pending attachment uploads also block sharing. The official
 organization management view can upload attachments as an owner or
 administrator with full collection access. Renewing or completing those
 uploads requires the same permission.

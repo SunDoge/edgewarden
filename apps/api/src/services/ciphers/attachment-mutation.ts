@@ -28,6 +28,8 @@ export async function prepareCipherAttachmentMutation(
   const ids = new Set(attachments.map((attachment) => attachment.id));
   if (updates.some(([id]) => !ids.has(id)))
     return { error: "Attachment not found on this cipher" };
+  if (sharing && attachments.some(({ key }) => key === null))
+    return { error: "Upgrade legacy attachments before sharing this item" };
   // A share with an item key on both sides can preserve the underlying item
   // key. Other key changes need metadata for every published attachment.
   const needsRewrap = sharing ? !cipher.key || !body.key : changingItemKey;

@@ -44,7 +44,7 @@ let managerMember: string;
 let shared: string;
 const email = (account: Account) =>
   `backup-restore-${account.userId}@example.com`;
-const run = (statement: string, ...args: (string | number)[]) =>
+const run = (statement: string, ...args: (string | number | null)[]) =>
   h.database
     .prepare(statement)
     .bind(...args)
@@ -1925,7 +1925,7 @@ test("hidden-password grants survive item mutation responses", async () => {
 
 async function attachment(
   cipherId = owner.cipherId,
-  key = "old-personal-key",
+  key: string | null = "old-personal-key",
   fileName = "old-personal-name",
 ) {
   const id = crypto.randomUUID();
@@ -1977,6 +1977,37 @@ test.each([false, true])(
       owner.cipherId,
     );
     expect((await share(bulk, itemBody())).status).toBe(200);
+  },
+);
+
+test.each([false, true])(
+  "sharing (bulk=%s) requires upgrading attachments encrypted by the personal vault key",
+  async (bulk) => {
+    await run(
+      "UPDATE ciphers SET key = ? WHERE id = ?",
+      "wrapped-item-key",
+      owner.cipherId,
+    );
+    const id = await attachment(owner.cipherId, null);
+    const response = await share(bulk, {
+      ...itemBody(),
+      key: "rewrapped-item-key",
+      attachments2: { [id]: metadata },
+    });
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("Upgrade legacy attachments");
+    expect(
+      await h.database
+        .prepare("SELECT org_id FROM ciphers WHERE id = ?")
+        .bind(owner.cipherId)
+        .first(),
+    ).toMatchObject({ org_id: null });
+    expect(
+      await h.database
+        .prepare("SELECT key, file_name FROM attachments WHERE id = ?")
+        .bind(id)
+        .first(),
+    ).toEqual({ key: null, file_name: "old-personal-name" });
   },
 );
 

@@ -549,6 +549,7 @@
   "ui_unable_to_download_attachment_value": "Unable to download attachment: {value0}",
   "ui_unable_to_delete_attachment_value": "Unable to delete attachment: {value0}",
   "ui_upgrade_attachment_encryption": "Upgrade encryption",
+  "ui_upgrade_legacy_attachments_before_sharing": "Upgrade legacy attachment encryption before sharing this item.",
   "ui_upgrade_attachment_encryption_value": "Upgrade encryption for {value0}",
   "ui_attachment_encryption_upgraded": "Attachment encryption upgraded",
   "ui_attachment_upgrade_original_not_removed": "The upgraded copy was saved. The original may still be listed.",

@@ -68,6 +68,8 @@ import {
   cloneVaultCipherToPersonal,
   saveVaultCipher,
 } from "./vault-cipher-actions";
+import { decryptBwFileData, encryptBwFileData } from "./crypto";
+import { makeV2AccountKey } from "./vault-v2-crypto";
 
 describe("vault cipher actions", () => {
   beforeEach(() => vi.clearAllMocks());
@@ -175,6 +177,91 @@ describe("vault cipher actions", () => {
       lastKnownRevisionDate: item.revisionDate,
     });
   });
+
+  it.each([false, true])(
+    "keeps a shared attachment decryptable when an unkeyed item gets its own key (sealed=%s)",
+    async (sealed) => {
+      const actual =
+        await vi.importActual<typeof import("./cipher-crypto")>(
+          "./cipher-crypto",
+        );
+      cipher.buildPayload.mockReturnValue({ type: 2, name: "Personal note" });
+      if (sealed) cipher.seal.mockImplementationOnce(actual.encryptSealedCipher);
+      else cipher.encrypt.mockImplementationOnce(actual.encryptCipher);
+      const organizationKey = {
+        algorithm: "legacy" as const,
+        encKey: new Uint8Array(32).fill(1),
+        macKey: new Uint8Array(32).fill(2),
+      };
+      const fileKeys = {
+        enc: new Uint8Array(32).fill(3),
+        mac: new Uint8Array(32).fill(4),
+      };
+      const attachment = {
+        id: "attachment-id",
+        fileName: "Personal file.txt",
+        key: "existing-wrapped-key",
+        _keys: fileKeys,
+      };
+      const item = {
+        id: "item-id",
+        type: 2,
+        key: null,
+        organizationId: null,
+        revisionDate: "2026-12-07T00:00:00.000Z",
+        attachments: [attachment],
+      };
+      const content = new TextEncoder().encode("Attachment file content");
+      const personalKey = makeV2AccountKey();
+      const encryptedFile = await encryptBwFileData(
+        content,
+        fileKeys.enc,
+        fileKeys.mac,
+      );
+      await saveVaultCipher({
+        editor: {
+          organizationId: "organization-id",
+          collectionIds: ["collection-id"],
+        } as never,
+        selectedItem: item as never,
+        isCreating: false,
+        isEditing: true,
+        resolveOwnerKey: () => organizationKey,
+        resolveVaultOwnerKey: sealed
+          ? (organizationId) => (organizationId ? organizationKey : personalKey)
+          : undefined,
+      });
+      const [id, transferred] = api.update.mock.calls[0];
+      expect(id).toBe(item.id);
+      expect(transferred.data != null).toBe(sealed);
+      expect(transferred.lastKnownRevisionDate).toBe(item.revisionDate);
+      const payload = {
+        ...transferred,
+        id,
+        attachments: [
+          { id: attachment.id, ...transferred.attachments2[attachment.id] },
+        ],
+      };
+      const recipient = await actual.decryptCipher(
+        payload,
+        organizationKey.encKey,
+        organizationKey.macKey,
+      );
+      const [received] = recipient.attachments ?? [];
+      if (!received) throw new Error("Expected a decryptable attachment");
+      expect(received.fileName).toBe(attachment.fileName);
+      expect(received._keys).toEqual(fileKeys);
+      expect(
+        await decryptBwFileData(
+          encryptedFile,
+          received._keys.enc,
+          received._keys.mac,
+        ),
+      ).toEqual(content);
+      expect(attachments.download).not.toHaveBeenCalled();
+      expect(attachments.upload).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     ["changed collections", ["collection-b"], 1],

@@ -1,6 +1,7 @@
 import * as m from "#lib/paraglide/messages.js";
 import type { AttachmentResponse, CipherResponse } from "@edgewarden/shared";
 import {
+  concatBytes,
   decryptBw,
   decryptBwFileData,
   encryptBw,
@@ -14,6 +15,26 @@ export interface AttachmentKeys {
 export interface PreparedAttachment {
   metadata: { fileName: string; key: string; fileSize: number };
   encryptedData: Uint8Array;
+}
+
+export async function wrapAttachmentMetadata(
+  fileName: string,
+  keys: AttachmentKeys,
+  itemKeys: AttachmentKeys,
+): Promise<Omit<PreparedAttachment["metadata"], "fileSize">> {
+  const raw = concatBytes(keys.enc, keys.mac);
+  try {
+    return {
+      fileName: await encryptBw(
+        new TextEncoder().encode(fileName),
+        itemKeys.enc,
+        itemKeys.mac,
+      ),
+      key: await encryptBw(raw, itemKeys.enc, itemKeys.mac),
+    };
+  } finally {
+    raw.fill(0);
+  }
 }
 
 async function cipherKeys(
@@ -46,12 +67,7 @@ export async function prepareAttachment(
   );
   return {
     metadata: {
-      fileName: await encryptBw(
-        new TextEncoder().encode(file.name),
-        itemKeys.enc,
-        itemKeys.mac,
-      ),
-      key: await encryptBw(raw, itemKeys.enc, itemKeys.mac),
+      ...(await wrapAttachmentMetadata(file.name, keys, itemKeys)),
       fileSize: encryptedData.byteLength,
     },
     encryptedData,

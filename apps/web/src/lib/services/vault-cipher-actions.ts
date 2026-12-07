@@ -1,4 +1,5 @@
 import * as m from "#lib/paraglide/messages.js";
+import type { CipherInput } from "@edgewarden/shared";
 import type { VaultEditorForm } from "#lib/services/vault-editor.ts";
 import {
   archiveCiphersApi,
@@ -11,6 +12,7 @@ import {
   updateCipherApi,
   updateCipherCollectionsApi,
 } from "#lib/services/api-vault.ts";
+import { wrapAttachmentMetadata } from "#lib/services/attachment-crypto.ts";
 import {
   encryptCipher,
   encryptSealedCipher,
@@ -127,6 +129,9 @@ export async function saveVaultCipher({
     selectedItem && resolveVaultOwnerKey?.(selectedItem.organizationId);
   if (selectedItem?.readOnly)
     throw new Error(m.ui_this_organization_item_is_read_only());
+  const movingAttachments = ownershipChanged ? selectedItem?.attachments : null;
+  if (movingAttachments?.some(({ key }) => key === null))
+    throw new Error(m.ui_upgrade_legacy_attachments_before_sharing());
   const destination = {
     ...payload,
     reprompt: restricted ? selectedItem.reprompt : editor.reprompt ? 1 : 0,
@@ -175,8 +180,38 @@ export async function saveVaultCipher({
       });
   if (isCreating) return createCipherApi(encryptedPayload);
   if (isEditing && selectedItem) {
+    let attachments2: CipherInput["attachments2"];
+    // A keyed item keeps its item key when shared. An unkeyed item gets a
+    // new item key, so its existing file keys and names must be rewrapped.
+    if (!selectedItem.key && movingAttachments?.length) {
+      if (!encryptedPayload.key) throw new Error("Missing attachment item key");
+      const { unwrapVaultKey } = await import("./vault-v2-crypto");
+      const owner = useSealed
+        ? v2AwareOwner
+        : { algorithm: "legacy" as const, ...ownerKey! };
+      const itemKey = await unwrapVaultKey(encryptedPayload.key, owner);
+      if (itemKey.algorithm !== "legacy")
+        throw new Error("Unsupported attachment item key format");
+      const keys = { enc: itemKey.encKey, mac: itemKey.macKey };
+      try {
+        const entries: [string, { fileName: string; key: string }][] = [];
+        for (const attachment of movingAttachments) {
+          const metadata = await wrapAttachmentMetadata(
+            attachment.fileName,
+            attachment._keys,
+            keys,
+          );
+          entries.push([attachment.id, metadata]);
+        }
+        attachments2 = Object.fromEntries(entries);
+      } finally {
+        keys.enc.fill(0);
+        keys.mac.fill(0);
+      }
+    }
     const saved = await updateCipherApi(selectedItem.id, {
       ...encryptedPayload,
+      ...(attachments2 ? { attachments2 } : {}),
       lastKnownRevisionDate: selectedItem.revisionDate,
     });
     // The update endpoint leaves organization collection links untouched, so
