@@ -25,6 +25,7 @@ import {
 } from "../services/organizations/profile-presentation";
 import { errorResponse } from "../utils/response";
 import { now, toIso } from "../utils/time";
+import { userYubicoPublicIds } from "../utils/yubico";
 
 const ROLE_LEVEL: Record<string, number> = {
   member: 0,
@@ -113,7 +114,23 @@ async function organizationMembers(
     .selectFrom("org_members as member")
     .leftJoin("users as account", "account.id", "member.user_id")
     .selectAll("member")
-    .select("account.name")
+    .select(["account.name", "account.avatar_color", "account.yubikey_config"])
+    .select((eb) => [
+      eb("account.master_password_hash", "!=", "").as("has_master_password"),
+      eb
+        .or([
+          eb("account.totp_secret", "!=", ""),
+          eb("account.two_factor_email", "!=", ""),
+          eb.exists(
+            eb
+              .selectFrom("webauthn_credentials as credential")
+              .select("credential.id")
+              .whereRef("credential.user_id", "=", "account.id")
+              .where("credential.purpose", "=", "twoFactor"),
+          ),
+        ])
+        .as("has_two_factor"),
+    ])
     .where("member.org_id", "=", orgId)
     .$if(Boolean(memberId), (query) =>
       query.where("member.id", "=", memberId ?? ""),
@@ -140,7 +157,11 @@ async function organizationMembers(
     id: member.id,
     userId: member.user_id,
     name: member.name,
+    avatarColor: member.avatar_color,
     email: member.email,
+    hasMasterPassword: Boolean(member.has_master_password),
+    twoFactorEnabled:
+      Boolean(member.has_two_factor) || userYubicoPublicIds(member).length > 0,
     role: member.role,
     status: member.status,
     revocationReason:

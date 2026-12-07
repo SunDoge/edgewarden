@@ -322,6 +322,9 @@ Basic organization support includes:
 - Only owners and administrators manage membership. Managers with all-collection
   access can manage collection structure; restricted managers cannot. Vault item
   permissions follow collection grants regardless of the member's role.
+  The member list reports whether a linked account has a master password and
+  two-step login enabled. A passkey used only for account login does not count
+  as two-step login.
 - Official clients can revoke, restore, or remove organization memberships
   individually or in bulk. Revocation preserves the prior invitation or
   membership state and the collection assignments for restoration. Removing

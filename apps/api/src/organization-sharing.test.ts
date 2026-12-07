@@ -19,6 +19,7 @@ import {
   type ApiTestHarness,
 } from "./test-support/api-harness";
 import { createBackupRestoreFixture } from "./test-support/backup-restore-fixture";
+import { encryptCredential } from "./services/credential-protection";
 import * as pushRelay from "./services/push-relay";
 import { D1Dialect } from "./services/db/d1-dialect";
 import { runMaintenance } from "./services/maintenance";
@@ -983,6 +984,90 @@ test.each(["device session", "ownership"] as const)(
     );
   },
 );
+
+test("native member details report account security status without revealing credentials", async () => {
+  const admin = h.authenticated(owner.accessToken);
+  const listPath = `/api/organizations/${org}/users`;
+  expect(
+    (await h.authenticated(manager.accessToken).request(listPath)).status,
+  ).toBe(403);
+  const readMember = async () => {
+    const { data } = await expectJson<{ data: Record<string, unknown>[] }>(
+      await admin.request(listPath),
+    );
+    return data.find((member) => member.id === managerMember);
+  };
+  const credential = crypto.randomUUID();
+  await run(
+    "INSERT INTO webauthn_credentials (id,user_id,name,public_key,credential_id,created_at,updated_at,purpose,supports_prf) VALUES (?,?,'Login passkey','test-key',?,1,1,'login',1)",
+    credential,
+    manager.userId,
+    crypto.randomUUID(),
+  );
+  await run(
+    "UPDATE users SET avatar_color=? WHERE id=?",
+    "#a08fef",
+    manager.userId,
+  );
+  expect(await readMember()).toMatchObject({
+    hasMasterPassword: true,
+    twoFactorEnabled: false,
+    avatarColor: "#a08fef",
+  });
+
+  const emptyYubikey = JSON.stringify({ keys: [], nfc: false });
+  const totpSecret = await encryptCredential(
+    "JBSWY3DPEHPK3PXP",
+    h.bindings.DATA_ENCRYPTION_SECRET,
+    "totp-secret",
+  );
+  for (const [totp, emailAddress, yubikey] of [
+    [totpSecret, null, emptyYubikey],
+    [null, "second-factor@example.com", emptyYubikey],
+    [null, null, JSON.stringify({ keys: ["cccccccccccc"], nfc: false })],
+  ]) {
+    await run(
+      "UPDATE users SET totp_secret=?, two_factor_email=?, yubikey_config=? WHERE id=?",
+      totp,
+      emailAddress,
+      yubikey,
+      manager.userId,
+    );
+    expect(await readMember()).toMatchObject({ twoFactorEnabled: true });
+  }
+
+  await run(
+    "UPDATE users SET yubikey_config=? WHERE id=?",
+    emptyYubikey,
+    manager.userId,
+  );
+  await run(
+    "UPDATE webauthn_credentials SET purpose='twoFactor', supports_prf=0, provider_key_id=0 WHERE id=?",
+    credential,
+  );
+  const member = await readMember();
+  expect(member).toMatchObject({ twoFactorEnabled: true });
+  for (const field of [
+    "masterPasswordHash",
+    "totpSecret",
+    "twoFactorEmail",
+    "yubikeyConfig",
+  ])
+    expect(member).not.toHaveProperty(field);
+  expect(
+    await expectJson(await admin.request(`${listPath}/${managerMember}`)),
+  ).toMatchObject({ hasMasterPassword: true });
+
+  const invitedId = crypto.randomUUID();
+  await run(
+    "INSERT INTO org_members (id,org_id,email,role,status,created_at,updated_at) VALUES (?,?,'invite@example.com','member','invited',1,1)",
+    invitedId,
+    org,
+  );
+  expect(
+    await expectJson(await admin.request(`${listPath}/${invitedId}`)),
+  ).toMatchObject({ hasMasterPassword: false });
+});
 
 test("a member can leave and immediately lose shared vault access", async () => {
   const client = h.authenticated(manager.accessToken);
