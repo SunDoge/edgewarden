@@ -43,6 +43,14 @@ when granted and loses access after the grant is removed. The API scenario also
 checks that a previously issued attachment download link stops working when the
 item is moved to a collection the member cannot access.
 
+The local CLI probe also checks that a read-only member can archive a shared
+item in their own vault without changing the owner's view. It revokes,
+restores, and removes the membership through the documented server endpoints.
+Both revocation and removal must hide the shared item on the next sync and
+block an already issued download link while leaving the member's personal
+vault accessible. Restoration must return the original read-only grant and
+allow the CLI to decrypt and download the original attachment again.
+
 ### Two-step login
 
 ```sh

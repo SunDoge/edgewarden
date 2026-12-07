@@ -345,11 +345,10 @@ async function verifyOrganization(
     quiet: true,
   };
   const memberSync = () => sync(verificationSession, verificationDirectory);
+  const listMemberItems = () =>
+    json<BwItem[]>(["list", "items", ...orgArg], memberOptions);
   await memberSync();
-  const memberItems = await json<BwItem[]>(
-    ["list", "items", ...orgArg],
-    memberOptions,
-  );
+  const memberItems = await listMemberItems();
   assertEqual(memberItems.length, 1, "Restricted member item count");
   assertEqual(
     memberItems[0].name,
@@ -433,11 +432,196 @@ async function verifyOrganization(
 
   await editCollection([]);
   await memberSync();
-  const afterRevocation = await json<BwItem[]>(
-    ["list", "items", ...orgArg],
-    memberOptions,
-  );
+  const afterRevocation = await listMemberItems();
   assertEqual(afterRevocation.length, 0, "Revoked collection access synced");
+
+  if (
+    process.argv.includes("--organization") &&
+    new URL(serverUrl).hostname === "127.0.0.1"
+  ) {
+    step("验证撤销、恢复及移除成员后的 CLI 同步与附件授权");
+    await editCollection([grant]);
+    await memberSync();
+    assertEqual(
+      (await listMemberItems())[0]?.id,
+      visibleItem,
+      "Re-granted collection synced",
+    );
+    await bw(["archive", "item", visibleItem], memberOptions);
+    const readMemberItem = () =>
+      getItem(visibleItem, verificationSession, verificationDirectory);
+    assert(
+      Boolean((await readMemberItem()).archivedDate),
+      "Read-only member could not archive their view",
+    );
+    await sync();
+    assert(
+      !(await getItem(visibleItem)).archivedDate,
+      "Member's archive action changed the owner's view",
+    );
+    await bw(["restore", "item", visibleItem], memberOptions);
+    assert(
+      !(await readMemberItem()).archivedDate,
+      "Member could not restore their archived view",
+    );
+    const personal = await json<BwItem>(
+      [
+        "create",
+        "item",
+        encode({
+          type: 2,
+          name: "Member's private note",
+          secureNote: { type: 0 },
+          notes: "Kept through membership changes",
+        }),
+      ],
+      memberOptions,
+    );
+    const readPersonal = () =>
+      getItem(personal.id, verificationSession, verificationDirectory);
+    const request = (path: string, init?: RequestInit) =>
+      fetch(new URL(path, serverUrl), {
+        ...init,
+        signal: AbortSignal.timeout(5_000),
+      });
+
+    async function apiSession(account: string) {
+      const key = await deriveMasterKey(password, account, 600_000);
+      const hash = await deriveMasterPasswordHash(key, password);
+      const response = await request("/identity/connect/token", {
+        method: "POST",
+        body: new URLSearchParams({
+          grant_type: "password",
+          client_id: "cli",
+          scope: "api offline_access",
+          username: account,
+          password: hash,
+          deviceIdentifier: crypto.randomUUID(),
+          deviceType: "14",
+          deviceName: "Organization membership compatibility fixture",
+        }),
+      });
+      assertEqual(response.status, 200, "Organization fixture API login");
+      const { access_token: token } = (await response.json()) as {
+        access_token: string;
+      };
+      return { authorization: `Bearer ${token}` };
+    }
+
+    const [ownerHeaders, memberHeaders] = await Promise.all([
+      apiSession(email),
+      apiSession(memberEmail),
+    ]);
+    const memberPath = `/api/organizations/${orgId}/users/${member.id}`;
+    async function changeMembership(method: "PUT" | "DELETE", suffix: string) {
+      const response = await request(`${memberPath}${suffix}`, {
+        method,
+        headers: ownerHeaders,
+      });
+      assert(
+        response.ok,
+        `Organization member ${method} ${suffix} returned HTTP ${response.status}`,
+      );
+      await response.body?.cancel();
+    }
+    async function attachmentUrl() {
+      const response = await request(
+        `/api/ciphers/${visibleItem}/attachment/${sharedAttachment.id}`,
+        { headers: memberHeaders },
+      );
+      assertEqual(response.status, 200, "Attachment link issuance");
+      const { url } = (await response.json()) as { url: string };
+      assertEqual(
+        new URL(url).origin,
+        new URL(serverUrl).origin,
+        "Attachment URL origin",
+      );
+      return url;
+    }
+    async function assertDownloadStatus(url: string, status: number) {
+      const response = await request(url);
+      assertEqual(response.status, status, "Member's issued attachment link");
+      await response.body?.cancel();
+    }
+
+    const beforeSuspension = await attachmentUrl();
+    await assertDownloadStatus(beforeSuspension, 200);
+    await changeMembership("PUT", "/revoke");
+    await assertDownloadStatus(beforeSuspension, 404);
+    await memberSync();
+    assertEqual(
+      (await listMemberItems()).length,
+      0,
+      "Revoked membership disappeared from CLI",
+    );
+    assertEqual(
+      (await readPersonal()).notes,
+      personal.notes,
+      "Revocation preserved the personal vault",
+    );
+
+    await changeMembership("PUT", "/restore/vnext");
+    await memberSync();
+    const [restored, ...unexpected] = await listMemberItems();
+    assertEqual(
+      unexpected.length,
+      0,
+      "Restored member received only the granted collection",
+    );
+    assertEqual(
+      restored?.id,
+      visibleItem,
+      "Restored membership decrypted the original item",
+    );
+    await bw(
+      [
+        "edit",
+        "item",
+        visibleItem,
+        encode({ ...restored, notes: "read-only after restoration" }),
+      ],
+      { ...memberOptions, expectFailure: true },
+    );
+    const afterRestore = await attachmentUrl();
+    await assertDownloadStatus(afterRestore, 200);
+    const restoredDownload = join(
+      verificationDirectory,
+      "restored-attachment.bin",
+    );
+    await bw(
+      [
+        "get",
+        "attachment",
+        sharedAttachment.id,
+        "--itemid",
+        visibleItem,
+        "--output",
+        restoredDownload,
+      ],
+      memberOptions,
+    );
+    assert(
+      (await readFile(restoredDownload)).equals(Buffer.from(originalBytes)),
+      "Restored member decrypted different attachment bytes",
+    );
+
+    await changeMembership("DELETE", "");
+    await assertDownloadStatus(afterRestore, 404);
+    await memberSync();
+    assertEqual(
+      (await listMemberItems()).length,
+      0,
+      "Removed membership disappeared from CLI",
+    );
+    assertEqual(
+      (await readPersonal()).notes,
+      personal.notes,
+      "Removal preserved the personal vault",
+    );
+    await bw(["delete", "item", personal.id, "--permanent"], memberOptions);
+    step("撤销和移除使已签发的附件链接失效，恢复保留原权限和附件");
+  }
+
   for (const id of [hiddenItem, visibleItem]) {
     await bw(["delete", "item", id, "--permanent"], options);
     itemIds.delete(id);
