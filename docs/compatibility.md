@@ -63,6 +63,21 @@ key, password history, and hidden custom field values. The member can update
 the notes. The owner must see that edit and retain the original values and
 password history after syncing.
 
+To verify a JSON migration between two organizations, run:
+
+```sh
+mise exec bitwarden@2026.11.1 -- pnpm test:compat:bw:local --organization-transfer
+```
+
+The CLI exports the source organization and imports into a destination with
+a separate encryption key. The probe checks that a login keeps both of its
+collection links, an owner-only note stays in its collection, and the login
+password and TOTP still decrypt. The destination member starts with no access
+to the imported items. Once granted a collection, the member can decrypt its
+login but cannot export the organization. Organization JSON transfers carry
+items and collection links. Membership grants and attachment files remain
+outside this format.
+
 ### Two-step login
 
 ```sh

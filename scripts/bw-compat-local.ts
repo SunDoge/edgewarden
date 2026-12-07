@@ -18,15 +18,19 @@ const demo = process.argv.includes("--demo");
 const v2Upgrade = process.argv.includes("--v2-upgrade");
 const argon2KdfTest = process.argv.includes("--argon2-kdf");
 const repairV1KeyPair = process.argv.includes("--repair-v1-key-pair");
-const organizationHiddenPasswordsTest = process.argv.includes(
-  "--organization-hidden-passwords",
-);
-if (organizationHiddenPasswordsTest && process.argv.slice(2).length !== 1)
+const organizationFixture = process.argv
+  .slice(2)
+  .find(
+    (arg) =>
+      arg === "--organization-hidden-passwords" ||
+      arg === "--organization-transfer",
+  );
+if (organizationFixture && process.argv.slice(2).length !== 1)
   throw new Error(
-    "--organization-hidden-passwords uses its own writable local fixture",
+    `${organizationFixture} uses its own writable local fixture`,
   );
 const organizationTest =
-  organizationHiddenPasswordsTest || process.argv.includes("--organization");
+  Boolean(organizationFixture) || process.argv.includes("--organization");
 const apiKeyTest = process.argv.includes("--api-key");
 const portableExportTest = process.argv.includes("--portable-export");
 const deviceLoginTest = process.argv.includes("--device-login");
@@ -649,6 +653,14 @@ try {
       memberEmail,
     );
     process.env.BW_COMPAT_MEMBER_EMAIL = memberEmail;
+    if (organizationFixture === "--organization-transfer") {
+      const recipient = `bw-transfer-member-${crypto.randomUUID()}@example.com`;
+      process.env.BW_COMPAT_DESTINATION_ORG_ID = await prepareOrganization(
+        owner,
+        recipient,
+      );
+      process.env.BW_COMPAT_DESTINATION_MEMBER_EMAIL = recipient;
+    }
   }
   if (portableExportTest && owner) {
     const importEmail = `bw-compat-import-${crypto.randomUUID()}@example.com`;

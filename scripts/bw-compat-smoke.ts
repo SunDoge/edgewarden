@@ -39,6 +39,7 @@ type BwOptions = {
 
 type BwItem = {
   id: string;
+  collectionIds?: string[];
   name?: string;
   folderId?: string | null;
   favorite?: boolean;
@@ -263,11 +264,229 @@ async function verifyPortableExport(server: string, importEmail: string) {
   }
   await bw(["logout"], destination);
   verificationSession = "";
-  await bw(["delete", "item", item.id, "--permanent"], { session, quiet: true });
+  await bw(["delete", "item", item.id, "--permanent"], {
+    session,
+    quiet: true,
+  });
   itemIds.delete(item.id);
   await bw(["delete", "folder", folder.id], { session, quiet: true });
   folderIds.delete(folder.id);
   step("明文和密码保护 JSON 均通过跨账号迁移，账号绑定的文件被拒绝");
+}
+
+async function verifyOrganizationTransfer(
+  serverUrl: string,
+  sourceId: string,
+  destinationId: string,
+  memberEmail: string,
+) {
+  assert(
+    new URL(serverUrl).hostname === "127.0.0.1" && sourceId !== destinationId,
+    "Organization transfer requires two isolated local organizations",
+  );
+  step("验证官方 CLI 跨组织导出和导入及集合关联");
+  const options = { session, quiet: true };
+  const source = ["--organizationid", sourceId];
+  const destination = ["--organizationid", destinationId];
+  type Collection = { id: string; name: string };
+  const createCollection = (name: string) =>
+    json<Collection>(
+      [
+        "create",
+        "org-collection",
+        encode({ organizationId: sourceId, name }),
+        ...source,
+      ],
+      options,
+    );
+  const shared = await createCollection("Transfer shared collection");
+  const restricted = await createCollection("Transfer owner collection");
+  await sync();
+  const loginValues = {
+    username: "transfer-fixture",
+    password: crypto.randomUUID(),
+    totp: "JBSWY3DPEHPK3PXP",
+  };
+  const name = "Organization transfer login";
+  const login = await createItem({ type: 1, name, login: loginValues });
+  await bw(
+    ["move", login.id, sourceId, encode([shared.id, restricted.id])],
+    options,
+  );
+  const privateName = "Owner collection only";
+  const note = await createItem({
+    type: 2,
+    name: privateName,
+    notes: "Restricted transfer note",
+    secureNote: { type: 0 },
+  });
+  await bw(["move", note.id, sourceId, encode([restricted.id])], options);
+  const personal = await createItem({
+    type: 2,
+    name: "Personal item outside transfer",
+    secureNote: { type: 0 },
+  });
+
+  const file = join(appDataDirectory, "organization-transfer.json");
+  await bw(
+    ["export", "--format", "json", "--output", file, ...source],
+    options,
+  );
+  const exported = JSON.parse(await readFile(file, "utf8")) as {
+    items: BwItem[];
+    collections: Collection[];
+  };
+  assertEqual(exported.items.length, 2, "Organization-only export item count");
+  assert(
+    exported.items.some(({ id }) => id === login.id),
+    "Export omitted the shared login",
+  );
+  assert(
+    exported.items.some(({ id }) => id === note.id),
+    "Export omitted the owner-only note",
+  );
+  assert(
+    exported.collections.some(
+      ({ id, name }) => id === shared.id && name === shared.name,
+    ),
+    "Export omitted the shared collection",
+  );
+  await bw(["import", "bitwardenjson", file, ...destination], options);
+  await sync();
+
+  const importedCollections = await json<Collection[]>(
+    ["list", "org-collections", ...destination],
+    options,
+  );
+  const importedShared = importedCollections.find(
+    ({ name }) => name === shared.name,
+  );
+  const importedRestricted = importedCollections.find(
+    ({ name }) => name === restricted.name,
+  );
+  assert(
+    importedShared && importedRestricted,
+    "Destination collections did not sync",
+  );
+  assert(
+    importedShared.id !== shared.id && importedRestricted.id !== restricted.id,
+    "Destination reused source collection IDs",
+  );
+  const imported = await json<BwItem[]>(
+    ["list", "items", ...destination],
+    options,
+  );
+  assertEqual(imported.length, 2, "Destination item count");
+  const importedLogin = imported.find((item) => item.name === name);
+  const importedNote = imported.find((item) => item.name === privateName);
+  assert(
+    importedLogin &&
+      importedNote &&
+      importedLogin.id !== login.id &&
+      importedNote.id !== note.id,
+    "Destination did not create new items",
+  );
+  itemIds.add(importedLogin.id);
+  itemIds.add(importedNote.id);
+  assertEqual(
+    importedLogin.login?.username,
+    loginValues.username,
+    "Imported username",
+  );
+  assertEqual(
+    importedLogin.login?.password,
+    loginValues.password,
+    "Imported password",
+  );
+  assertEqual(importedLogin.login?.totp, loginValues.totp, "Imported TOTP");
+  assertEqual(
+    JSON.stringify(importedLogin.collectionIds?.toSorted()),
+    JSON.stringify([importedShared.id, importedRestricted.id].sort()),
+    "Imported multi-collection links",
+  );
+  assertEqual(
+    JSON.stringify(importedNote.collectionIds),
+    JSON.stringify([importedRestricted.id]),
+    "Imported restricted collection links",
+  );
+  assertEqual(
+    (await getItem(personal.id)).name,
+    personal.name,
+    "Organization import preserved personal items",
+  );
+
+  const memberProfile = {
+    appDataDirectory: verificationDirectory,
+    quiet: true,
+  };
+  await bw(["config", "server", serverUrl], memberProfile);
+  verificationSession = await bw(
+    ["login", memberEmail, "--passwordenv", "BW_PASSWORD", "--raw"],
+    memberProfile,
+  );
+  const memberOptions = { ...memberProfile, session: verificationSession };
+  const listMemberItems = () =>
+    json<BwItem[]>(["list", "items", ...destination], memberOptions);
+  await sync(verificationSession, verificationDirectory);
+  assertEqual(
+    (await listMemberItems()).length,
+    0,
+    "Import did not grant member access automatically",
+  );
+  const members = await json<{ id: string; email: string }[]>(
+    ["list", "org-members", ...destination],
+    options,
+  );
+  const member = members.find(({ email }) => email === memberEmail);
+  assert(member, "Destination member was not found");
+  await bw(
+    [
+      "edit",
+      "org-collection",
+      importedShared.id,
+      encode({
+        organizationId: destinationId,
+        name: importedShared.name,
+        users: [
+          {
+            id: member.id,
+            readOnly: true,
+            hidePasswords: false,
+            manage: false,
+          },
+        ],
+      }),
+      ...destination,
+    ],
+    options,
+  );
+  await sync(verificationSession, verificationDirectory);
+  const visible = await listMemberItems();
+  assertEqual(
+    visible.length,
+    1,
+    "Only one imported item belongs to the granted collection",
+  );
+  assertEqual(visible[0].id, importedLogin.id, "Granted item identity");
+  assertEqual(
+    visible[0].login?.password,
+    loginValues.password,
+    "Member decrypted the imported login",
+  );
+  await bw(
+    [
+      "export",
+      "--format",
+      "json",
+      "--output",
+      join(verificationDirectory, "denied.json"),
+      ...destination,
+    ],
+    { ...memberOptions, expectFailure: true },
+  );
+  await bw(["logout"], memberProfile);
+  verificationSession = "";
+  step("组织 JSON 迁移保留条目和集合关联，目标成员只看到获授权的条目");
 }
 
 async function verifyOrganization(
@@ -878,7 +1097,27 @@ async function verifyVault() {
     await verifyPortableExport(server, process.env.BW_COMPAT_IMPORT_EMAIL);
     return;
   }
-  const { BW_COMPAT_ORG_ID, BW_COMPAT_MEMBER_EMAIL } = process.env;
+  const {
+    BW_COMPAT_ORG_ID,
+    BW_COMPAT_MEMBER_EMAIL,
+    BW_COMPAT_DESTINATION_ORG_ID,
+    BW_COMPAT_DESTINATION_MEMBER_EMAIL,
+  } = process.env;
+  if (process.argv.includes("--organization-transfer")) {
+    assert(
+      BW_COMPAT_ORG_ID &&
+        BW_COMPAT_DESTINATION_ORG_ID &&
+        BW_COMPAT_DESTINATION_MEMBER_EMAIL,
+      "Organization transfer fixture is missing",
+    );
+    await verifyOrganizationTransfer(
+      server,
+      BW_COMPAT_ORG_ID,
+      BW_COMPAT_DESTINATION_ORG_ID,
+      BW_COMPAT_DESTINATION_MEMBER_EMAIL,
+    );
+    return;
+  }
   const checkHiddenPasswords = process.argv.includes(
     "--organization-hidden-passwords",
   );
