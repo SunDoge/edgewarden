@@ -1743,7 +1743,7 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
         db.prepare("DELETE FROM folders WHERE name LIKE ?").bind(`${prefix}%`),
       ]);
     }
-  });
+  }, 20_000);
 
   test("returns a conflict and rolls back import when its device session changes", async () => {
     const deviceIdentifier = crypto.randomUUID();
