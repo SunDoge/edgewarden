@@ -7,6 +7,7 @@ import { createDatabase } from "../middleware/db";
 import { invalidateUserCache } from "../services/auth";
 import { encryptCredential } from "../services/credential-protection";
 import { AUTH_REQUEST_TTL_SECONDS } from "../services/db/auth-requests";
+import { D1Dialect } from "../services/db/d1-dialect";
 import {
   DEFAULT_EMAIL_SETTINGS,
   EMAIL_SETTINGS_KEY,
@@ -479,8 +480,47 @@ export function registerAccountSecurityScenarios(
       account.account_key_rotation_id,
     );
 
+    const deviceIdentifier = crypto.randomUUID();
+    const device = await expectJson<{ access_token: string }>(
+      await tokenRequest({
+        grant_type: "password",
+        username: email,
+        password: oldHash,
+        deviceIdentifier,
+        deviceType: "0",
+      }),
+      200,
+    );
     const current = await getSnapshot();
     const replacement = makeRotation(current.snapshotToken, ids);
+    const runBatch = D1Dialect.prototype.batch;
+    let revoked = false;
+    const batch = vi
+      .spyOn(D1Dialect.prototype, "batch")
+      .mockImplementation(async function (this: D1Dialect, queries) {
+        const first = queries[0];
+        const statement = first && ("sql" in first ? first : first.compile());
+        if (!revoked && statement?.sql.startsWith('update "users"')) {
+          revoked = true;
+          await context.database
+            .prepare(
+              "UPDATE devices SET session_stamp = ? WHERE device_identifier = ?",
+            )
+            .bind(crypto.randomUUID(), deviceIdentifier)
+            .run();
+        }
+        return runBatch.call(this, queries);
+      });
+    try {
+      const rejected = await post(endpoint, replacement, device.access_token);
+      assert.ok(
+        revoked,
+        `Rotation never reached the write batch: ${rejected.status}`,
+      );
+      assert.equal(rejected.status, 409, await rejected.text());
+    } finally {
+      batch.mockRestore();
+    }
     const rotated = await post(endpoint, replacement, session.access_token);
     assert.equal(rotated.status, 204, await rotated.text());
     const readFolders = () =>

@@ -59,7 +59,10 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
     });
     assert.equal(registration.status, 204, await registration.clone().text());
     const deviceIdentifier = crypto.randomUUID();
-    const login = async (password = MASTER_PASSWORD_HASH) => {
+    const login = async (
+      password = MASTER_PASSWORD_HASH,
+      identifier = deviceIdentifier,
+    ) => {
       const response = await request("/identity/connect/token", {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -67,7 +70,7 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
           grant_type: "password",
           username: email,
           password,
-          deviceIdentifier,
+          deviceIdentifier: identifier,
           deviceType: "0",
         }),
       });
@@ -256,6 +259,38 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
       /malformed-wrapped-key|new-client-password-hash|argon2-client-password-hash/,
     );
     assert.equal((await sync()).userDecryption.userKeyId, recorded);
+
+    // Revoke the requesting device after authentication and password checking,
+    // immediately before the batch attempts to rewrap the account key.
+    const otherDevice = await login(
+      "new-client-password-hash",
+      crypto.randomUUID(),
+    );
+    const beforeRevocation = await sync(otherDevice.access_token);
+    const executeBatch = D1Dialect.prototype.batch;
+    const batch = vi
+      .spyOn(D1Dialect.prototype, "batch")
+      .mockImplementationOnce(async function (this: D1Dialect, queries) {
+        await context.database
+          .prepare(
+            "UPDATE devices SET session_stamp = ? WHERE device_identifier = ?",
+          )
+          .bind(crypto.randomUUID(), deviceIdentifier)
+          .run();
+        return executeBatch.call(this, queries);
+      });
+    broadcasts.length = 0;
+    context.bindings.REALTIME = captureRealtime;
+    try {
+      const rejected = await updateKdf(kdfChange);
+      assert.equal(rejected.status, 409, await rejected.text());
+      assert.equal(broadcasts.length, 0);
+      assert.deepEqual(await sync(otherDevice.access_token), beforeRevocation);
+    } finally {
+      batch.mockRestore();
+      context.bindings.REALTIME = originalRealtime;
+    }
+    token = (await login("new-client-password-hash")).access_token;
     broadcasts.length = 0;
     context.bindings.REALTIME = captureRealtime;
     try {

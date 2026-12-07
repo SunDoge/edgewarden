@@ -26,6 +26,7 @@ import { newDeviceVerificationEnabled } from "../services/login-email-codes";
 import {
   hashPasswordServer,
   invalidateUserCache,
+  sessionIdentityQuery,
   verifyPassword,
 } from "../services/auth";
 import {
@@ -410,6 +411,7 @@ async function rewrapMasterPasswordKey(
 
   const newHash = await hashPasswordServer(data.newHash, user.email);
   const newStamp = crypto.randomUUID();
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
 
   const ts = now();
   const [updated] = await c.get("dbDialect").batch([
@@ -430,7 +432,7 @@ async function rewrapMasterPasswordKey(
         updated_at: ts,
       })
       .where("id", "=", user.id)
-      .where("security_stamp", "=", user.security_stamp)
+      .where(({ exists }) => exists(session))
       .where("account_key_rotation_id", "is", user.account_key_rotation_id)
       .where("user_key_id", "is", user.user_key_id)
       .where("master_password_hash", "=", user.master_password_hash),
@@ -438,7 +440,7 @@ async function rewrapMasterPasswordKey(
     conditionalUserRevisionQuery(db, user.id, newStamp, ts),
   ]);
   if (updated.numAffectedRows !== 1n)
-    return errorResponse("Password was changed by another request.", 409);
+    return errorResponse("Account credentials or device session changed.", 409);
 
   if (data.kdf) notifyRevokedAccountSessions(c, user.id, user.security_stamp);
   else notifyAccountLogout(c);

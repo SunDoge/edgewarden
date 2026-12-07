@@ -19,7 +19,11 @@ import {
   notifyAccountLogout,
 } from "../services/account-logout";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
-import { hashPasswordServer, verifyPassword } from "../services/auth";
+import {
+  hashPasswordServer,
+  sessionIdentityQuery,
+  verifyPassword,
+} from "../services/auth";
 import {
   buildCipherData,
   cipherToResponse,
@@ -921,6 +925,7 @@ async function commitRotation(
   const passkeyVersions = JSON.stringify(current.passkeys);
   const emergencyVersions = JSON.stringify(current.emergencyAccess);
   const attachmentVersions = JSON.stringify(current.attachments);
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
   const claim = db
     .updateTable("users")
     .set({
@@ -950,13 +955,11 @@ async function commitRotation(
       updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
     })
     .where("id", "=", actor.id)
-    .where("security_stamp", "=", actor.security_stamp)
+    .where(({ exists }) => exists(session))
     .where(
       sql<boolean>`account_key_rotation_id IS ${current.user.account_key_rotation_id}`,
     )
     .where("updated_at", "=", current.user.updated_at)
-    .where("status", "=", "active")
-    .where("deletion_requested_at", "is", null)
     .where(
       sql<boolean>`COALESCE((SELECT revision_date FROM user_revisions WHERE user_id = ${actor.id}), 0) = ${current.revision}`,
     )

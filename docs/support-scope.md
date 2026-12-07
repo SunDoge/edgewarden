@@ -110,6 +110,8 @@ Core scope includes:
   email address while preserving its account encryption key.
   Changing the KDF revokes existing sessions and sends a logout notification
   that includes the device that made the change.
+  Password and KDF changes and account key rotation recheck the device session
+  when committing the change.
   Organization-controlled unlock methods remain outside this workflow.
 - Official-client sync, account revision tracking, conflict detection, and
   background sync and device-login approval notifications when the optional
