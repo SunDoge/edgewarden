@@ -141,6 +141,9 @@ Core scope includes:
   passport items.
 - Custom fields, URI matching data, password history, per-item keys, reprompt,
   favorites, archive, trash, restore, and permanent deletion.
+  Trash entries stop appearing after 30 days. Scheduled maintenance advances
+  the affected accounts' revisions so official clients refresh their trash.
+  Edgewarden retains the encrypted records and files for instance recovery.
   Bulk archive and unarchive return the changed items for the client's
   local vault update, with shared items scoped to the requesting member.
   Edgewarden Web verifies the master password locally before opening a

@@ -21,6 +21,8 @@ import {
 import { createBackupRestoreFixture } from "./test-support/backup-restore-fixture";
 import * as pushRelay from "./services/push-relay";
 import { D1Dialect } from "./services/db/d1-dialect";
+import { runMaintenance } from "./services/maintenance";
+import { createDatabase } from "./middleware/db";
 
 type Account = Awaited<ReturnType<typeof createBackupRestoreFixture>>;
 type Cipher = {
@@ -134,6 +136,60 @@ beforeEach(async () => {
 afterEach(() => vi.restoreAllMocks());
 afterAll(async () => {
   await h?.dispose();
+});
+
+test("publishes trash expiration once to the personal and shared vaults that could see the items", async () => {
+  const deadline = Math.floor(Date.now() / 1000) + 5;
+  const clock = vi.spyOn(Date, "now").mockReturnValue((deadline - 1) * 1000);
+  await run(
+    "UPDATE ciphers SET deleted_at=?, purge_after=? WHERE id IN (?, ?)",
+    deadline - 30 * 86400,
+    deadline,
+    owner.cipherId,
+    shared,
+  );
+  await run(
+    "INSERT INTO org_members (id,org_id,user_id,email,key,role,status,access_all,created_at,updated_at) VALUES (?,?,?,?,'test-key','member','confirmed',0,1,1)",
+    crypto.randomUUID(),
+    org,
+    target.userId,
+    email(target),
+  );
+  const clients = [owner, manager, target].map((account) =>
+    h.authenticated(account.accessToken),
+  );
+  const revision = (client: (typeof clients)[number]) =>
+    client.request("/api/accounts/revision-date").then(expectJson<number>);
+  const visibleTrash = (client: (typeof clients)[number]) =>
+    client
+      .request("/api/sync")
+      .then(expectJson<{ ciphers: Cipher[] }>)
+      .then(({ ciphers }) =>
+        ciphers
+          .filter(({ id }) => id === shared || id === owner.cipherId)
+          .map(({ id }) => id)
+          .sort(),
+      );
+  expect(await Promise.all(clients.map(visibleTrash))).toEqual([
+    [owner.cipherId, shared].sort(),
+    [shared],
+    [],
+  ]);
+  const before = await Promise.all(clients.map(revision));
+  clock.mockReturnValue(deadline * 1000);
+  const { db } = await createDatabase(h.database);
+  try {
+    await runMaintenance(db, h.bindings, deadline);
+    const after = await Promise.all(clients.map(revision));
+    expect(after[0]).toBeGreaterThan(before[0]);
+    expect(after[1]).toBeGreaterThan(before[1]);
+    expect(after[2]).toBe(before[2]);
+    expect(await Promise.all(clients.map(visibleTrash))).toEqual([[], [], []]);
+    await runMaintenance(db, h.bindings, deadline);
+    expect(await Promise.all(clients.map(revision))).toEqual(after);
+  } finally {
+    await db.destroy();
+  }
 });
 
 test("moves personal and shared items in one transaction without changing item revisions", async () => {

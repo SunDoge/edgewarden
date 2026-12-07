@@ -1,4 +1,4 @@
-import type { Kysely } from "kysely";
+import { type Kysely, sql } from "kysely";
 import { createDatabase } from "../middleware/db";
 import type { DB } from "../types/db";
 import { now } from "../utils/time";
@@ -19,6 +19,7 @@ import {
 const LOGIN_ATTEMPT_RETENTION_SECONDS = 24 * 60 * 60;
 // Keep expired device challenges briefly so the resend endpoint can still find the device.
 const LOGIN_EMAIL_CODE_RETENTION_SECONDS = 24 * 60 * 60;
+const TRASH_EXPIRATIONS_PER_RUN = 250;
 
 export interface MaintenanceResult {
   refreshTokens: number;
@@ -51,6 +52,60 @@ function affectedRows(result: {
   numUpdatedRows?: bigint;
 }) {
   return Number(result.numDeletedRows ?? result.numUpdatedRows ?? 0n);
+}
+
+async function publishTrashExpirations(
+  db: Kysely<DB>,
+  dialect: D1Dialect,
+  timestamp: number,
+) {
+  const expired = db
+    .selectFrom("ciphers")
+    .select(["id", "user_id", "org_id"])
+    .whereRef("purge_after", ">", "deleted_at")
+    .where("purge_after", "<=", timestamp)
+    .where("purge_token", "is", null)
+    .orderBy("purge_after")
+    .orderBy("id")
+    .limit(TRASH_EXPIRATIONS_PER_RUN);
+
+  // Advance every affected account once, then finalize the same bounded set.
+  // Using the permanent-deletion state prevents revisiting retained ciphertext.
+  await dialect.batch([
+    sql`
+      WITH expired AS ${expired}, audience AS (
+        SELECT user_id FROM expired WHERE user_id IS NOT NULL
+        UNION
+        SELECT member.user_id
+        FROM expired cipher
+        JOIN organizations org ON org.id = cipher.org_id
+        JOIN org_members member ON member.org_id = org.id
+        WHERE org.deletion_requested_at IS NULL
+          AND member.status = 'confirmed'
+          AND (member.access_all = 1 OR EXISTS (
+            SELECT 1
+            FROM cipher_collections link
+            JOIN collection_members grant ON grant.collection_id = link.collection_id
+            WHERE link.cipher_id = cipher.id AND grant.org_member_id = member.id
+          ))
+      )
+      INSERT INTO user_revisions (user_id, revision_date)
+      SELECT user.id, ${timestamp}
+      FROM audience JOIN users user ON user.id = audience.user_id
+      WHERE user.status = 'active' AND user.deletion_requested_at IS NULL
+      ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
+        user_revisions.revision_date + 1,
+        excluded.revision_date
+      )
+    `.compile(db),
+    db
+      .updateTable("ciphers")
+      .set(({ ref }) => ({
+        purge_after: ref("deleted_at"),
+        mutation_token: crypto.randomUUID(),
+      }))
+      .where("id", "in", expired.clearSelect().select("id")),
+  ]);
 }
 
 export async function runMaintenance(
@@ -131,9 +186,9 @@ export async function runMaintenance(
       .executeTakeFirst(),
   );
   await checkpoint?.();
-  const approved = await approveDueEmergencyAccess(db, new D1Dialect(env.DB), {
-    timestamp,
-  });
+  const dialect = new D1Dialect(env.DB);
+  await publishTrashExpirations(db, dialect, timestamp);
+  const approved = await approveDueEmergencyAccess(db, dialect, { timestamp });
   await notifyEmergencyAccessTimeouts(env, approved);
   const emergencyAccessReminders = await remindDueEmergencyAccess(
     db,
