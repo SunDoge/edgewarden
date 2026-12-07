@@ -1008,6 +1008,80 @@ test("requires a confirmed full-access administrator to purge an organization", 
   ).toBe(200);
 });
 
+test.each([
+  "device registration",
+  "device session stamp",
+  "membership",
+  "collection grant",
+] as const)(
+  "rejects an organization import when the %s changes before commit",
+  async (change) => {
+    await run(
+      "UPDATE collection_members SET read_only=0 WHERE org_member_id=?",
+      managerMember,
+    );
+    const snapshot = () =>
+      h.database
+        .prepare(`SELECT
+          (SELECT COUNT(*) FROM ciphers WHERE org_id=?) AS items,
+          (SELECT COUNT(*) FROM folders WHERE user_id=?) AS folders,
+          (SELECT revision_date FROM user_revisions WHERE user_id=?) AS owner_revision,
+          (SELECT revision_date FROM user_revisions WHERE user_id=?) AS member_revision`)
+        .bind(org, manager.userId, owner.userId, manager.userId)
+        .first();
+    const before = await snapshot();
+    const changeAccess = {
+      "device registration": () =>
+        run("DELETE FROM devices WHERE user_id=?", manager.userId),
+      "device session stamp": () =>
+        run(
+          "UPDATE devices SET session_stamp=? WHERE user_id=?",
+          crypto.randomUUID(),
+          manager.userId,
+        ),
+      membership: () =>
+        run("UPDATE org_members SET status='revoked' WHERE id=?", managerMember),
+      "collection grant": () =>
+        run(
+          "UPDATE collection_members SET read_only=1 WHERE org_member_id=?",
+          managerMember,
+        ),
+    };
+    const executeBatch = D1Dialect.prototype.batch;
+    let changed = false;
+    vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+      this: D1Dialect,
+      queries,
+    ) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (
+        !changed &&
+        statement &&
+        /^\s*INSERT INTO user_revisions/i.test(statement.sql)
+      ) {
+        changed = true;
+        await changeAccess[change]();
+      }
+      return executeBatch.call(this, queries);
+    });
+
+    const response = await h.authenticated(manager.accessToken).json(
+      `/api/ciphers/import-organization?organizationId=${org}`,
+      {
+        collections: [{ id: allowed, name: "existing-collection" }],
+        ciphers: [itemBody()],
+        folders: [{ name: "private-imported-folder" }],
+        folderRelationships: [{ key: 0, value: 0 }],
+        collectionRelationships: [{ key: 0, value: 0 }],
+      },
+    );
+    expect(changed).toBe(true);
+    expect(response.status, await response.text()).toBe(409);
+    expect(await snapshot()).toEqual(before);
+  },
+);
+
 test("rechecks administrator authority in the same batch as a bulk mutation", async () => {
   const executeBatch = D1Dialect.prototype.batch;
   let revoked = false;

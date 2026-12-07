@@ -8,6 +8,7 @@ import * as v from "valibot";
 import { LIMITS } from "../config";
 import { factory } from "../http/factory";
 import { redactedValidationHook } from "../middleware/validation";
+import { sessionIdentityQuery, type SessionIdentity } from "../services/auth";
 import {
   buildCipherData,
   cipherToResponse,
@@ -119,8 +120,7 @@ function importAuthorizationQuery(
   db: Kysely<DB>,
   args: {
     organizationId: string;
-    userId: string;
-    securityStamp: string;
+    session: SessionIdentity;
     memberId: string;
     existingCollections: string[];
     existingFolders: string[];
@@ -131,21 +131,20 @@ function importAuthorizationQuery(
 ): CompiledQuery {
   const collections = JSON.stringify(args.existingCollections);
   const folders = JSON.stringify(args.existingFolders);
-  // Fail the entire D1 batch if membership, grants or owned folders changed
+  const userId = args.session.sub;
+  const session = sessionIdentityQuery(db, args.session).select("id");
+  // Fail the entire D1 batch if the session, membership, grants or folders changed
   // since validation. Using a NOT NULL revision column makes the guard part
   // of the same transaction as the inserts, including on D1 retries.
   return sql`
     INSERT INTO user_revisions (user_id, revision_date)
-    SELECT ${args.userId}, CASE WHEN EXISTS (
+    SELECT ${userId}, CASE WHEN EXISTS ${session} AND EXISTS (
       SELECT 1
       FROM org_members member
       INNER JOIN organizations org ON org.id = member.org_id
-      INNER JOIN users actor ON actor.id = member.user_id
-      WHERE member.id = ${args.memberId} AND member.user_id = ${args.userId}
+      WHERE member.id = ${args.memberId} AND member.user_id = ${userId}
         AND member.org_id = ${args.organizationId} AND member.status = 'confirmed'
         AND org.deletion_requested_at IS NULL
-        AND actor.status = 'active' AND actor.deletion_requested_at IS NULL
-        AND actor.security_stamp = ${args.securityStamp}
         AND (${!args.createsCollections} OR member.role IN ('owner', 'admin')
           OR (member.role = 'manager' AND member.access_all = 1))
         AND (${!args.importsUnassignedItems} OR member.access_all = 1)
@@ -163,7 +162,7 @@ function importAuthorizationQuery(
           SELECT 1 FROM json_each(${folders}) wanted
           WHERE NOT EXISTS (
             SELECT 1 FROM folders folder
-            WHERE folder.user_id = actor.id AND folder.id = wanted.value
+            WHERE folder.user_id = member.user_id AND folder.id = wanted.value
           )
         )
     ) THEN ${args.timestamp} ELSE NULL END
@@ -185,7 +184,8 @@ export const importOrganizationVault = factory.createHandlers(
       collectionRelationships,
       folderRelationships,
     } = c.req.valid("json");
-    const { id: userId, security_stamp: securityStamp } = c.get("user");
+    const session = c.get("payload");
+    const userId = session.sub;
     const db = c.get("db");
     const timestamp = now();
 
@@ -363,8 +363,7 @@ export const importOrganizationVault = factory.createHandlers(
       await c.get("dbDialect").batch([
         importAuthorizationQuery(db, {
           organizationId,
-          userId,
-          securityStamp,
+          session,
           memberId: membership.id,
           existingCollections: [...access.keys()],
           existingFolders: [...ownedFolderIds],
@@ -408,7 +407,7 @@ export const importOrganizationVault = factory.createHandlers(
         )
       ) {
         return errorResponse(
-          "Organization or permissions changed during import",
+          "Organization access or session changed during import",
           409,
         );
       }

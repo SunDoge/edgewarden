@@ -287,7 +287,9 @@ Basic organization support includes:
   collection assignments, and use single-item or bulk trash, restore, and
   permanent deletion through the official management endpoints.
 - Bitwarden-compatible organization JSON import and export. Import preserves
-  collection links. Encrypted exports in Edgewarden Web use a separate file
+  collection links and rechecks the account and device session, membership,
+  and collection write permissions when committing the import. Encrypted
+  exports in Edgewarden Web use a separate file
   password and are available to owners and administrators with full collection
   access. File attachments are included in full-instance backups.
 - Editing and deleting shared ciphers according to the granted role and
