@@ -359,7 +359,7 @@ export async function verifyDeviceLogin(
             newVaultKey.slice(32),
           ),
         },
-        otherDevices: [],
+        otherDevices: null,
       }),
     });
     assert.equal(trustUpdate.status, 204, await trustUpdate.text());

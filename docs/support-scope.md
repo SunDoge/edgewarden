@@ -132,6 +132,8 @@ Core scope includes:
   device session before a connection is accepted.
   Official clients can deactivate a device and retrieve their own device's
   encrypted user key and public key for device trust rotation.
+  Trust rotation accepts a master password hash or a one-time account email
+  code. Rotation and removal of trust recheck the requesting session at commit time.
 - All personal cipher types accepted by current clients, including login,
   secure note, card, identity, SSH key, bank account, driver license, and
   passport items.

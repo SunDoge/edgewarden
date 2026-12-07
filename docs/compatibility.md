@@ -163,7 +163,9 @@ an isolated local Worker. It waits past the default client timeout on both
 the signed-in and anonymous connections, verifies approval on live and late
 connections, decrypts the payload, and exchanges the request once for a vault
 session. The probe retrieves the device trust keys, rotates their encrypted
-wrappers over HTTP, and checks that an omitted device loses trust. It then
+wrappers over HTTP with a null optional device list, and checks that an
+omitted device loses trust. The API tests also verify that a one-time email
+code can authorize rotation and that a revoked session cannot commit it. It then
 verifies that the official device deactivation route logs out only that device
 and that changing the master password logs out both active devices.
 

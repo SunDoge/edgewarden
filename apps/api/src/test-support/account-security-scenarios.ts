@@ -1421,7 +1421,7 @@ export function registerAccountSecurityScenarios(
       assert.equal(registered.status, 204, await registered.text());
       return login(address);
     }
-    async function login(address: string) {
+    async function login(address: string, deviceIdentifier?: string) {
       const response = await request("/identity/connect/token", {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -1429,6 +1429,7 @@ export function registerAccountSecurityScenarios(
           grant_type: "password",
           username: address,
           password: MASTER_PASSWORD_HASH,
+          ...(deviceIdentifier ? { deviceIdentifier, deviceType: "14" } : {}),
         }),
       });
       return (await expectJson<{ access_token: string }>(response))
@@ -1532,6 +1533,95 @@ export function registerAccountSecurityScenarios(
         assert.equal((await issue()).status, 200);
         return readCode();
       };
+      const deviceIdentifier = crypto.randomUUID();
+      const deviceToken = await login(email, deviceIdentifier);
+      const initialDeviceKeys = {
+        encryptedUserKey: "initial-wrapped-user-key",
+        encryptedPublicKey: "initial-wrapped-device-public-key",
+        encryptedPrivateKey: "device-wrapped-device-private-key",
+      };
+      const installKeys = await actionRequest(
+        `/api/devices/${deviceIdentifier}/keys`,
+        initialDeviceKeys,
+        deviceToken,
+        "PUT",
+      );
+      assert.equal(installKeys.status, 200, await installKeys.clone().text());
+      const rotatedDeviceKeys = {
+        encryptedUserKey: "rotated-wrapped-user-key",
+        encryptedPublicKey: "rotated-wrapped-device-public-key",
+      };
+      const updateTrust = (
+        verification: { OTP: string } | { masterPasswordHash: string },
+      ) =>
+        actionRequest(
+          "/api/devices/update-trust",
+          {
+            ...verification,
+            currentDevice: rotatedDeviceKeys,
+            otherDevices: null,
+          },
+          deviceToken,
+        );
+      const trustCode = await freshCode();
+      const updated = await updateTrust({ OTP: trustCode });
+      assert.equal(updated.status, 204, await updated.clone().text());
+      assert.equal((await updateTrust({ OTP: trustCode })).status, 400);
+      assert.equal((await verify({ OTP: trustCode })).status, 400);
+      const readDeviceTrust = () =>
+        context.database
+          .prepare(
+            "SELECT encrypted_user_key, encrypted_public_key, encrypted_private_key, mutation_token FROM devices WHERE device_identifier = ?",
+          )
+          .bind(deviceIdentifier)
+          .first();
+      const trustBeforeRevocation = await readDeviceTrust();
+      assert.equal(
+        trustBeforeRevocation?.encrypted_user_key,
+        rotatedDeviceKeys.encryptedUserKey,
+      );
+      assert.equal(
+        trustBeforeRevocation?.encrypted_public_key,
+        rotatedDeviceKeys.encryptedPublicKey,
+      );
+      assert.equal(
+        trustBeforeRevocation?.encrypted_private_key,
+        initialDeviceKeys.encryptedPrivateKey,
+      );
+
+      const executeBatch = D1Dialect.prototype.batch;
+      let revoked = false;
+      const revokeDuringUpdate = vi
+        .spyOn(D1Dialect.prototype, "batch")
+        .mockImplementation(async function (this: D1Dialect, queries) {
+          const first = queries[0];
+          const statement = first && ("sql" in first ? first : first.compile());
+          if (
+            !revoked &&
+            statement?.sql.startsWith('update "devices"') &&
+            statement.parameters.includes(rotatedDeviceKeys.encryptedUserKey)
+          ) {
+            revoked = true;
+            await context.database
+              .prepare(
+                "UPDATE devices SET session_stamp = ? WHERE device_identifier = ?",
+              )
+              .bind(crypto.randomUUID(), deviceIdentifier)
+              .run();
+          }
+          return executeBatch.call(this, queries);
+        });
+      try {
+        assert.equal(
+          (await updateTrust({ masterPasswordHash: MASTER_PASSWORD_HASH }))
+            .status,
+          409,
+        );
+        assert.ok(revoked);
+        assert.deepEqual(await readDeviceTrust(), trustBeforeRevocation);
+      } finally {
+        revokeDuringUpdate.mockRestore();
+      }
       const twoFactor = (path: string, body: unknown, token = accountToken) =>
         actionRequest(`/api/two-factor/${path}`, body, token);
       const getProviderToken = async (provider: string) => {

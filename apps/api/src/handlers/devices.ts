@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import { type Selectable, sql } from "kysely";
 import type { HonoEnv } from "../env";
 import { factory } from "../http/factory";
+import { redactedValidationHook } from "../middleware/validation";
 import { VerifyPasswordSchema } from "../schemas/accounts";
 import { BulkIdsSchema } from "../schemas/ciphers";
 import {
@@ -17,8 +18,13 @@ import {
   notifyAccountLogout,
   notifyRevokedDeviceSessions,
 } from "../services/account-logout";
+import { verifyAccountActionSecret } from "../services/account-action-verification";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
-import { invalidateUserCache, verifyPassword } from "../services/auth";
+import {
+  invalidateUserCache,
+  sessionIdentityQuery,
+  verifyPassword,
+} from "../services/auth";
 import {
   conditionalAllDevicesDeletionClaimQuery,
   conditionalAllDevicesDeletionQuery,
@@ -120,20 +126,13 @@ export const getKnownDevice = factory.createHandlers(async (c) => {
 });
 
 export const updateDevicesTrust = factory.createHandlers(
-  vValidator("json", UpdateDevicesTrustSchema),
+  vValidator("json", UpdateDevicesTrustSchema, redactedValidationHook),
   async (c) => {
     const db = c.get("db");
     const user = c.get("user");
     const body = c.req.valid("json");
-    if (
-      !(await verifyPassword(
-        body.masterPasswordHash,
-        user.master_password_hash,
-        user.email,
-      ))
-    )
-      return errorResponse("User verification failed", 400);
-    const currentIdentifier = c.get("payload").did ?? "";
+    const payload = c.get("payload");
+    const currentIdentifier = payload.did ?? "";
     const devices = await devicesDb.getDevicesByUserId(db, user.id);
     const current = devices.find(
       (device) => device.device_identifier === currentIdentifier,
@@ -153,6 +152,8 @@ export const updateDevicesTrust = factory.createHandlers(
       )
     )
       return errorResponse("Device not found", 404);
+    if (!(await verifyAccountActionSecret(c, body)))
+      return errorResponse("User verification failed", 400);
 
     const timestamp = now();
     const rotationToken = crypto.randomUUID();
@@ -173,6 +174,9 @@ export const updateDevicesTrust = factory.createHandlers(
         })
         .where("user_id", "=", user.id)
         .where("device_identifier", "=", currentIdentifier)
+        .where(({ exists }) =>
+          exists(sessionIdentityQuery(db, payload).select("id")),
+        )
         .where(sql<boolean>`(
 					SELECT count(*) FROM devices WHERE user_id = ${user.id}
 				) = ${devices.length} AND NOT EXISTS (
@@ -253,6 +257,9 @@ export const untrustDevices = factory.createHandlers(
       .where("user_id", "=", userId)
       .where(textColumnInJson("id", ids))
       .where((eb) => eb(ownedCount, "=", ids.length))
+      .where(({ exists }) =>
+        exists(sessionIdentityQuery(db, c.get("payload")).select("id")),
+      )
       .executeTakeFirst();
     if (result.numUpdatedRows !== BigInt(ids.length))
       return errorResponse("Forbidden", 403);
