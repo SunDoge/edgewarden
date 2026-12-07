@@ -47,6 +47,18 @@ export async function confirmEmergencyContactApi(id: string, key: string) {
     }),
   );
 }
+export async function updateEmergencyContactApi(
+  id: string,
+  type: 0 | 1,
+  waitTimeDays: number,
+) {
+  rpcVoid(
+    await rpc.api["emergency-access"][":id"].$put({
+      param: { id },
+      json: { type, waitTimeDays },
+    }),
+  );
+}
 export async function acceptEmergencyInvitationApi(id: string, token: string) {
   rpcVoid(
     await rpc.api["emergency-access"][":id"].accept.$post({

@@ -100,8 +100,9 @@ resent code on the requesting device.
 ### Emergency account takeover
 
 `pnpm test:compat:bw:local --emergency-takeover` creates disposable V1 and V2
-accounts and a trusted contact. It wraps the owners' keys with the contact's
-public key, checks that takeover needs approval, then resets each owner's
+accounts and a trusted contact. It changes the grant from view to takeover
+before confirmation, wraps the owners' keys with the contact's public key,
+checks that takeover needs approval, then resets each owner's
 password over HTTP using the V1 and V2 request formats. V1 uses PBKDF2 and V2
 uses Argon2id. The probe checks that password prelogin still returns the original
 KDF parameters and salt, then derives the login hash from that response using

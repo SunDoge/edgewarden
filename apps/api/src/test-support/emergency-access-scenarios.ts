@@ -83,15 +83,6 @@ export function registerEmergencyAccessScenarios(context: Context): void {
       });
       assert.equal(response.status, 404);
     }
-    const confirm = await context.request(
-      `/api/emergency-access/${id}/confirm`,
-      {
-        method: "POST",
-        headers: grantorAuth,
-        body: JSON.stringify({ key: "4.client-encrypted-user-key" }),
-      },
-    );
-    assert.equal(confirm.status, 200, await confirm.text());
     const revisions = () =>
       Promise.all(
         [grantorAuth, granteeAuth].map(async (headers) => {
@@ -105,6 +96,20 @@ export function registerEmergencyAccessScenarios(context: Context): void {
           return response.json<number>();
         }),
       );
+    const confirm = () =>
+      context.request(`/api/emergency-access/${id}/confirm`, {
+        method: "POST",
+        headers: grantorAuth,
+        body: JSON.stringify({ key: "4.client-encrypted-user-key" }),
+      });
+    const beforeConfirmation = await revisions();
+    const confirmed = await confirm();
+    assert.equal(confirmed.status, 200, await confirmed.text());
+    const afterConfirmation = await revisions();
+    assert.ok(afterConfirmation[0] > beforeConfirmation[0]);
+    assert.ok(afterConfirmation[1] > beforeConfirmation[1]);
+    assert.equal((await confirm()).status, 409);
+    assert.deepEqual(await revisions(), afterConfirmation);
     const before = await revisions();
     const initiate = await context.request(
       `/api/emergency-access/${id}/initiate`,
@@ -405,6 +410,19 @@ export function registerEmergencyAccessScenarios(context: Context): void {
     );
     assert.equal((await decision("approve", grantorAuth)).status, 200);
     assert.equal((await context.request(filePath)).status, 403);
+    assert.equal((await decision("reject", grantorAuth)).status, 200);
+    assert.equal((await decision("initiate", granteeAuth)).status, 200);
+    await context.database
+      .prepare(
+        "UPDATE emergency_access SET recovery_initiated_at = ? WHERE id = ?",
+      )
+      .bind(deadline - 3 * 86_400, id)
+      .run();
+    const opened = await context.request(`/api/emergency-access/${id}`, {
+      headers: grantorAuth,
+    });
+    assert.equal(opened.status, 200);
+    assert.equal((await opened.json<{ status: number }>()).status, 4);
     const newDownload = await context.request(attachmentPath, {
       headers: granteeAuth,
     });
@@ -412,11 +430,15 @@ export function registerEmergencyAccessScenarios(context: Context): void {
     const newFileUrl = new URL((await newDownload.json<{ url: string }>()).url);
     const newFilePath = `${newFileUrl.pathname}${newFileUrl.search}`;
     assert.equal((await context.request(newFilePath)).status, 200);
+    const beforeRemoval = await revisions();
     const remove = await context.request(`/api/emergency-access/${id}`, {
       method: "DELETE",
       headers: grantorAuth,
     });
     assert.equal(remove.status, 200, await remove.text());
+    const afterRemoval = await revisions();
+    assert.ok(afterRemoval[0] > beforeRemoval[0]);
+    assert.ok(afterRemoval[1] > beforeRemoval[1]);
     assert.equal((await context.request(newFilePath)).status, 403);
     assert.equal(
       (
@@ -715,10 +737,29 @@ export function registerEmergencyAccessScenarios(context: Context): void {
       assert.equal(snapshot?.expires_at, 0);
       assert.equal(snapshot?.code, id);
       const path = `/api/emergency-access/${id}`;
+      const edit = (token: string, type: number, waitTimeDays: number) =>
+        context.request(path, {
+          method: "PUT",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ type, waitTimeDays }),
+        });
       const detail = await context.request(path, {
         headers: { authorization: `Bearer ${context.accessToken}` },
       });
       assert.equal((await detail.json<{ status: number }>()).status, 0);
+      assert.equal((await edit(context.memberAccessToken, 1, 4)).status, 404);
+      const changed = await edit(context.accessToken, 1, 4);
+      assert.equal(changed.status, 200, await changed.clone().text());
+      const revised = await changed.json<{
+        type: number;
+        waitTimeDays: number;
+      }>();
+      assert.equal(revised.type, 1);
+      assert.equal(revised.waitTimeDays, 4);
+      assert.equal(delivered.length, 1);
       assert.equal(
         (await post(`${path}/confirm`, { key: "4.test" }, context.accessToken))
           .status,
@@ -784,7 +825,17 @@ export function registerEmergencyAccessScenarios(context: Context): void {
         post(`${path}/accept`, { token: code }, access_token);
       const accepted = await accept();
       assert.equal(accepted.status, 200, await accepted.text());
+      assert.deepEqual(
+        await context.database
+          .prepare(
+            "SELECT type, wait_time_days, key_encrypted, status FROM emergency_access WHERE id = ?",
+          )
+          .bind(id)
+          .first(),
+        { type: 1, wait_time_days: 4, key_encrypted: null, status: 1 },
+      );
       assert.equal((await accept()).status, 404);
+      assert.equal((await edit(context.accessToken, 0, 3)).status, 200);
       assert.equal(
         (await post(`${path}/initiate`, {}, access_token)).status,
         409,
@@ -798,6 +849,20 @@ export function registerEmergencyAccessScenarios(context: Context): void {
           )
         ).status,
         200,
+      );
+      assert.deepEqual(
+        await context.database
+          .prepare(
+            "SELECT type, wait_time_days, key_encrypted, status FROM emergency_access WHERE id = ?",
+          )
+          .bind(id)
+          .first(),
+        {
+          type: 0,
+          wait_time_days: 3,
+          key_encrypted: "4.client-wrapped-key",
+          status: 2,
+        },
       );
       assert.equal(
         (await post(`${path}/initiate`, {}, access_token)).status,

@@ -1,6 +1,6 @@
 import { vValidator } from "@hono/valibot-validator";
 import type { Context } from "hono";
-import { sql } from "kysely";
+import { type Expression, type Kysely, sql } from "kysely";
 import type { HonoEnv } from "../env";
 import { createEmergencyInvitation } from "./emergency-access-invitations";
 import { factory } from "../http/factory";
@@ -34,7 +34,7 @@ import {
   scheduleTransactionalEmail,
 } from "../services/email";
 import { loadRegistrationPolicy } from "../services/registration-policy";
-import type { EmergencyAccessInvitations } from "../types/db";
+import type { DB, EmergencyAccessInvitations } from "../types/db";
 import { buildDirectUploadUrl, getSafeJwtSecret } from "../utils/direct-upload";
 import { createAttachmentDownloadToken } from "../utils/jwt";
 import { errorResponse } from "../utils/response";
@@ -93,12 +93,42 @@ function baseResponse(row: EmergencyRow) {
   };
 }
 
-async function getAccess(db: Parameters<typeof revisionQuery>[0], id: string) {
+function emergencyGrant(c: Context<HonoEnv>) {
+  const db = c.get("db");
   return db
     .selectFrom("emergency_access")
-    .selectAll()
-    .where("id", "=", id)
-    .executeTakeFirst() as Promise<EmergencyRow | undefined>;
+    .where("id", "=", c.req.param("id") ?? "")
+    .where(({ exists }) =>
+      exists(sessionIdentityQuery(db, c.get("payload")).select("id")),
+    );
+}
+
+function pendingEmergencyGrant(c: Context<HonoEnv>) {
+  const db = c.get("db");
+  return db
+    .selectFrom("emergency_access_invitations")
+    .where("id", "=", c.req.param("id") ?? "")
+    .where("grantor_id", "=", c.get("user").id)
+    .where(({ exists }) =>
+      exists(sessionIdentityQuery(db, c.get("payload")).select("id")),
+    );
+}
+
+function emergencyGrantRevisions(
+  db: Kysely<DB>,
+  participants: Expression<{ grantor_id: string; grantee_id: string }>,
+  timestamp: number,
+) {
+  return sql`
+    WITH affected AS ${participants}
+    INSERT INTO user_revisions (user_id, revision_date)
+    SELECT grantor_id, ${timestamp} FROM affected
+    UNION
+    SELECT grantee_id, ${timestamp} FROM affected WHERE true
+    ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
+      user_revisions.revision_date + 1, excluded.revision_date
+    )
+  `.compile(db);
 }
 
 export const listTrustedEmergencyContacts = factory.createHandlers(
@@ -191,6 +221,8 @@ export const listGrantedEmergencyAccess = factory.createHandlers(async (c) => {
 });
 
 export const getEmergencyAccess = factory.createHandlers(async (c) => {
+  const id = c.req.param("id") ?? "";
+  await approveExpired(c, id);
   const row = await c
     .get("db")
     .selectFrom("emergency_access as access")
@@ -210,7 +242,7 @@ export const getEmergencyAccess = factory.createHandlers(async (c) => {
       "grantee.name",
       "grantee.avatar_color",
     ])
-    .where("access.id", "=", String(c.req.param("id") ?? ""))
+    .where("access.id", "=", id)
     .where("access.grantor_id", "=", c.get("user").id)
     .executeTakeFirst();
   if (!row) {
@@ -218,7 +250,7 @@ export const getEmergencyAccess = factory.createHandlers(async (c) => {
       .get("db")
       .selectFrom("emergency_access_invitations")
       .selectAll()
-      .where("id", "=", c.req.param("id") ?? "")
+      .where("id", "=", id)
       .where("grantor_id", "=", c.get("user").id)
       .executeTakeFirst();
     return pending
@@ -334,10 +366,17 @@ export const confirmEmergencyContact = factory.createHandlers(
   async (c) => {
     const body = c.req.valid("json");
     const user = c.get("user");
-    const id = String(c.req.param("id") ?? "");
     const db = c.get("db");
     const timestamp = now();
-    const [changed] = await c.get("dbDialect").batch([
+    const eligible = emergencyGrant(c)
+      .where("grantor_id", "=", user.id)
+      .where("status", "=", Status.Accepted);
+    const [, changed] = await c.get("dbDialect").batch([
+      emergencyGrantRevisions(
+        db,
+        eligible.select(["grantor_id", "grantee_id"]),
+        timestamp,
+      ),
       db
         .updateTable("emergency_access")
         .set({
@@ -345,19 +384,15 @@ export const confirmEmergencyContact = factory.createHandlers(
           key_encrypted: body.key,
           updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
         })
-        .where("id", "=", id)
-        .where("grantor_id", "=", user.id)
-        .where("status", "=", Status.Accepted),
-      revisionQuery(db, user.id, timestamp),
+        .where("id", "in", eligible.select("id"))
+        .returningAll(),
     ]);
-    if (changed.numAffectedRows !== 1n)
+    const row = changed.rows[0];
+    if (!row)
       return errorResponse(
         "Emergency access is not awaiting confirmation.",
         409,
       );
-    const row = await getAccess(db, id);
-    if (!row) return errorResponse("Emergency access not found.", 404);
-    await db.executeQuery(revisionQuery(db, row.grantee_id, timestamp));
     const grantee = await db
       .selectFrom("users")
       .select("email")
@@ -384,32 +419,41 @@ export const updateEmergencyContact = factory.createHandlers(
     const body = c.req.valid("json");
     const user = c.get("user");
     const db = c.get("db");
-    const current = await getAccess(db, String(c.req.param("id") ?? ""));
-    if (!current || current.grantor_id !== user.id)
-      return errorResponse("Emergency access not found.", 404);
-    if (current.status === Status.Accepted && !body.keyEncrypted)
-      return errorResponse("Confirm this contact before changing it.", 409);
-    const updated = await db
-      .updateTable("emergency_access")
-      .set({
-        type: emergencyAccessType(body.type),
-        wait_time_days: body.waitTimeDays,
-        key_encrypted: body.keyEncrypted ?? current.key_encrypted,
-        updated_at: sql<number>`MAX(updated_at + 1, ${now()})`,
-      })
-      .where("id", "=", current.id)
-      .where("updated_at", "=", current.updated_at)
-      .executeTakeFirst();
-    if (updated.numUpdatedRows !== 1n)
-      return errorResponse("Emergency access changed by another request.", 409);
-    await Promise.all(
-      [current.grantor_id, current.grantee_id].map((id) =>
-        db.executeQuery(revisionQuery(db, id)),
+    const timestamp = now();
+    const eligible = emergencyGrant(c).where("grantor_id", "=", user.id);
+    const pending = pendingEmergencyGrant(c);
+    const terms = {
+      type: emergencyAccessType(body.type),
+      wait_time_days: body.waitTimeDays,
+    };
+    // Acceptance moves the invitation into the grant table with the same ID.
+    // Match both states in one transaction so an edit follows that move.
+    const [, updated, invitation] = await c.get("dbDialect").batch([
+      emergencyGrantRevisions(
+        db,
+        eligible
+          .select(["grantor_id", "grantee_id"])
+          .union(pending.select(["grantor_id", "grantor_id as grantee_id"])),
+        timestamp,
       ),
-    );
-    const next = await getAccess(db, current.id);
-    if (!next) return errorResponse("Emergency access not found.", 404);
-    return c.json(baseResponse(next));
+      db
+        .updateTable("emergency_access")
+        .set({
+          ...terms,
+          ...(body.keyEncrypted && { key_encrypted: body.keyEncrypted }),
+          updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
+        })
+        .where("id", "in", eligible.select("id"))
+        .returningAll(),
+      db
+        .updateTable("emergency_access_invitations")
+        .set(terms)
+        .where("id", "in", pending.select("id"))
+        .returningAll(),
+    ]);
+    if (updated.rows[0]) return c.json(baseResponse(updated.rows[0]));
+    if (invitation.rows[0]) return c.json(pendingResponse(invitation.rows[0]));
+    return errorResponse("Emergency access not found.", 404);
   },
 );
 
@@ -422,24 +466,15 @@ async function transitionEmergencyAccess(
   const user = c.get("user");
   const db = c.get("db");
   const timestamp = now();
-  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
-  const eligible = db
-    .selectFrom("emergency_access")
-    .where("id", "=", c.req.param("id") ?? "")
+  const eligible = emergencyGrant(c)
     .where(actor, "=", user.id)
-    .where("status", "in", previousStatuses)
-    .where(({ exists }) => exists(session));
+    .where("status", "in", previousStatuses);
   const [, changed] = await c.get("dbDialect").batch([
-    sql`
-      WITH affected AS ${eligible.select(["grantor_id", "grantee_id"])}
-      INSERT INTO user_revisions (user_id, revision_date)
-      SELECT grantor_id, ${timestamp} FROM affected
-      UNION
-      SELECT grantee_id, ${timestamp} FROM affected WHERE true
-      ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
-        user_revisions.revision_date + 1, excluded.revision_date
-      )
-    `.compile(db),
+    emergencyGrantRevisions(
+      db,
+      eligible.select(["grantor_id", "grantee_id"]),
+      timestamp,
+    ),
     db
       .updateTable("emergency_access")
       .set({
@@ -549,21 +584,31 @@ export const rejectEmergencyAccess = factory.createHandlers((c) =>
 export const deleteEmergencyAccess = factory.createHandlers(async (c) => {
   const user = c.get("user");
   const db = c.get("db");
-  const canceled = await db
-    .deleteFrom("emergency_access_invitations")
-    .where("id", "=", c.req.param("id") ?? "")
-    .where("grantor_id", "=", user.id)
-    .executeTakeFirst();
-  if (canceled.numDeletedRows === 1n) return c.body(null, 200);
-  const row = await getAccess(db, String(c.req.param("id") ?? ""));
-  if (!row || (row.grantor_id !== user.id && row.grantee_id !== user.id))
-    return errorResponse("Emergency access not found.", 404);
-  await db.deleteFrom("emergency_access").where("id", "=", row.id).execute();
-  await Promise.all(
-    [row.grantor_id, row.grantee_id].map((id) =>
-      db.executeQuery(revisionQuery(db, id)),
-    ),
+  const eligible = emergencyGrant(c).where((eb) =>
+    eb.or([eb("grantor_id", "=", user.id), eb("grantee_id", "=", user.id)]),
   );
+  const pending = pendingEmergencyGrant(c);
+  const [, canceled, removed] = await c
+    .get("dbDialect")
+    .batch([
+      emergencyGrantRevisions(
+        db,
+        eligible
+          .select(["grantor_id", "grantee_id"])
+          .union(pending.select(["grantor_id", "grantor_id as grantee_id"])),
+        now(),
+      ),
+      db
+        .deleteFrom("emergency_access_invitations")
+        .where("id", "in", pending.select("id")),
+      db
+        .deleteFrom("emergency_access")
+        .where("id", "in", eligible.select("id"))
+        .returning("id"),
+    ]);
+  if (canceled.numAffectedRows === 1n) return c.body(null, 200);
+  const row = removed.rows[0];
+  if (!row) return errorResponse("Emergency access not found.", 404);
   await safeWriteAuditEvent(db, {
     actorUserId: user.id,
     action: "emergency_access.delete",

@@ -1,8 +1,11 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import * as Alert from "#lib/components/ui/alert/index.js";
   import { Badge } from "#lib/components/ui/badge/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import * as Card from "#lib/components/ui/card/index.js";
+  import * as Dialog from "#lib/components/ui/dialog/index.js";
+  import * as Field from "#lib/components/ui/field/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
   import * as Select from "#lib/components/ui/select/index.js";
   import EmergencyAccessVault from "./EmergencyAccessVault.svelte";
@@ -22,6 +25,7 @@
     resendEmergencyInvitationApi,
     setEmergencyAccessPasswordApi,
     takeoverEmergencyAccessApi,
+    updateEmergencyContactApi,
   } from "#lib/services/api-emergency-access.ts";
   import {
     clearEmergencyInvitation,
@@ -49,6 +53,13 @@
   let busy = $state("");
   let invitation = $state<ReturnType<typeof pendingEmergencyInvitation>>(null);
   let takeoverPasswords = $state<Record<string, string>>({});
+  let edit = $state<{
+    id: string;
+    email: string;
+    type: "0" | "1";
+    waitTimeDays: number | undefined;
+  } | null>(null);
+  let editError = $state("");
 
   const statusLabel = (status: number) =>
     [
@@ -101,14 +112,19 @@
     );
   }
 
-  async function action(id: string, operation: () => Promise<unknown>, message: string) {
+  async function action(
+    id: string,
+    operation: () => Promise<unknown>,
+    message: string,
+    handleError = onError,
+  ) {
     busy = id;
     try {
       await operation();
       await load();
       onMessage(message);
     } catch (error) {
-      onError(error);
+      handleError(error);
     } finally {
       busy = "";
     }
@@ -133,6 +149,24 @@
         await confirmEmergencyContactApi(entry.id, key);
       },
       m.ui_emergency_contact_confirmed(),
+    );
+  }
+  async function saveContact(event: SubmitEvent) {
+    event.preventDefault();
+    if (busy || !edit || edit.waitTimeDays === undefined) return;
+    const { id, type, waitTimeDays } = edit;
+    editError = "";
+    await action(
+      id,
+      async () => {
+        await updateEmergencyContactApi(id, type === "0" ? 0 : 1, waitTimeDays);
+        edit = null;
+      },
+      m.ui_settings_updated(),
+      (error) => {
+        if (edit) editError = error instanceof Error ? error.message : m.ui_action_failed();
+        else onError(error);
+      },
     );
   }
   async function takeover(entry: EmergencyAccessEntry) {
@@ -207,7 +241,7 @@
           <div class="min-w-0 flex-1">
             <p class="truncate font-medium">{entry.name || entry.email}</p>
             <p class="text-sm text-muted-foreground">
-              {entry.email} · {entry.waitTimeDays}
+              {entry.email} · {entry.type === 0 ? m.ui_view_only() : m.ui_account_takeover()} · {entry.waitTimeDays}
               {m.ui_days()}
             </p>
           </div>
@@ -257,6 +291,22 @@
               {entry.status === 4 ? m.ui_revoke_emergency_access() : m.ui_reject()}
             </Button>
           {/if}
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={!!busy}
+            onclick={() => {
+              editError = "";
+              edit = {
+                id: entry.id,
+                email: entry.email,
+                type: entry.type === 0 ? "0" : "1",
+                waitTimeDays: entry.waitTimeDays,
+              };
+            }}
+          >
+            {m.ui_edit()}
+          </Button>
           <Button
             size="sm"
             variant="ghost"
@@ -324,3 +374,49 @@
     </div>
   </Card.Content>
 </Card.Root>
+
+<Dialog.Root open={edit !== null} onOpenChange={(open) => { if (!open) edit = null; }}>
+  {#if edit}
+    <Dialog.Content
+      showCloseButton={!busy}
+      escapeKeydownBehavior={busy ? "ignore" : "close"}
+      interactOutsideBehavior={busy ? "ignore" : "close"}
+    >
+      <Dialog.Header>
+        <Dialog.Title>{m.ui_edit_settings()}</Dialog.Title>
+        <Dialog.Description>{edit.email}</Dialog.Description>
+      </Dialog.Header>
+      <form class="flex flex-col gap-4" onsubmit={saveContact}>
+        <Field.Group>
+          <Field.Field>
+            <Field.Label for="emergency-edit-type">{m.ui_emergency_access()}</Field.Label>
+            <Select.Root type="single" bind:value={edit.type} disabled={!!busy}>
+              <Select.Trigger id="emergency-edit-type" class="w-full">
+                {edit.type === "0" ? m.ui_view_only() : m.ui_account_takeover()}
+              </Select.Trigger>
+              <Select.Content>
+                <Select.Group>
+                  <Select.Item value="0">{m.ui_view_only()}</Select.Item>
+                  <Select.Item value="1">{m.ui_account_takeover()}</Select.Item>
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+          </Field.Field>
+          <Field.Field>
+            <Field.Label for="emergency-edit-wait">{m.ui_wait_days()}</Field.Label>
+            <Input id="emergency-edit-wait" type="number" min="1" max="90" required bind:value={edit.waitTimeDays} disabled={!!busy} />
+          </Field.Field>
+        </Field.Group>
+        {#if editError}
+          <Alert.Root variant="destructive"><Alert.Description>{editError}</Alert.Description></Alert.Root>
+        {/if}
+        <Dialog.Footer>
+          <Button type="button" variant="outline" onclick={() => (edit = null)} disabled={!!busy}>
+            {m.login_cancel()}
+          </Button>
+          <Button type="submit" disabled={!!busy}>{m.ui_save_changes()}</Button>
+        </Dialog.Footer>
+      </form>
+    </Dialog.Content>
+  {/if}
+</Dialog.Root>

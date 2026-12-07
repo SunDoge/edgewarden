@@ -163,8 +163,8 @@ export async function verifyEmergencyTakeover(
     const endpoint = "/api/emergency-access";
     const invited = await authed(oldToken, `${endpoint}/invite`, "POST", {
       email: contact.email,
-      type: 1,
-      waitTimeDays: 1,
+      type: 0,
+      waitTimeDays: 7,
     });
     assert.equal(invited.status, 200, "Contact invitation failed");
     const trusted = await json<{
@@ -172,6 +172,20 @@ export async function verifyEmergencyTakeover(
     }>(await authed(oldToken, `${endpoint}/trusted`), "Trusted contacts");
     const grant = trusted.data.find((entry) => entry.email === contact.email);
     assert(grant, "Contact was not added");
+    const updated = await json<{
+      status: number;
+      type: number;
+      waitTimeDays: number;
+    }>(
+      await authed(oldToken, `${endpoint}/${grant.id}`, "PUT", {
+        type: 1,
+        waitTimeDays: 2,
+      }),
+      "Edit emergency access before confirmation",
+    );
+    assert.equal(updated.status, 1);
+    assert.equal(updated.type, 1);
+    assert.equal(updated.waitTimeDays, 2);
     const { publicKey } = await json<{ publicKey: string }>(
       await authed(oldToken, `/api/users/${grant.granteeId}/public-key`),
       "Contact public key",

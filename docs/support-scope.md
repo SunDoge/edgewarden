@@ -250,12 +250,14 @@ Core scope includes:
   24 hours, at least 24 hours after the request or previous reminder.
   A grantor can revoke an approved request while keeping the contact. A later
   approval issues fresh attachment links for the new request.
-  Requesting, approving or rejecting access updates both accounts' sync
-  revisions in the same transaction as the grant. These operations and account
-  takeover require an active device session when the change is committed.
+  Confirming, editing, removing, requesting, approving or rejecting a grant
+  updates both accounts' sync revisions in the same transaction. These operations
+  and account takeover require an active device session at commit time.
   With transactional email configured, contacts accept an email invitation
   before the grantor confirms access. New contacts can register when policy
   permits. Pending invitations can be reissued after a backup restore.
+  Grantors can edit the access type and waiting period in Edgewarden Web before
+  or after acceptance. Editing a pending invitation preserves its link.
   Edgewarden Web can confirm and open emergency grants for V1 and V2 accounts.
   Approved view-only contacts can read personal item details and download
   attachments. The view reads the grant key, items and attachment metadata
