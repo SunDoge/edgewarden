@@ -2,6 +2,12 @@ import { createDatabase } from "../middleware/db";
 import type { Kysely } from "kysely";
 import type { DB } from "../types/db";
 import type { WorkerBindings } from "../worker-bindings";
+import type { VaultResourceMessage } from "./realtime";
+import {
+  SIGNALR_SYNC_SETTINGS,
+  SIGNALR_SYNC_VAULT,
+  vaultResourceNotification,
+} from "./signalr";
 import { loadSystemSetting, saveSystemSetting } from "./system-settings";
 
 type PushRegion = "US" | "EU";
@@ -287,23 +293,46 @@ async function relayRequest(
     | ((config: PushRelayConfig) => Record<string, unknown>),
   options: { fetcher?: typeof fetch; cache?: Cache | null } = {},
 ): Promise<boolean> {
+  const send = await connectPushRelay(env, options);
+  if (!send) return false;
+  await send(path, body);
+  return true;
+}
+
+async function connectPushRelay(
+  env: WorkerBindings,
+  options: { fetcher?: typeof fetch; cache?: Cache | null } = {},
+) {
   const config = await requestRelayConfig(env);
-  if (!config.enabled) return false;
+  if (!config.enabled) return null;
   const fetcher = options.fetcher ?? fetch;
   const cache = options.cache === undefined ? caches.default : options.cache;
   const token = await accessToken(config, fetcher, cache);
-  const response = await fetcher(`${config.relayUrl}${path}`, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${token}`,
-      "content-type": "application/json",
-      accept: "application/json",
-    },
-    body: JSON.stringify(typeof body === "function" ? body(config) : body),
-    signal: AbortSignal.timeout(8_000),
-  });
-  if (!response.ok) throw new Error(`Push relay returned ${response.status}`);
-  return true;
+  return async (
+    path: string,
+    body:
+      | Record<string, unknown>
+      | ((config: PushRelayConfig) => Record<string, unknown>),
+    allowMissingRoute = false,
+  ) => {
+    const response = await fetcher(`${config.relayUrl}${path}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify(typeof body === "function" ? body(config) : body),
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (response.ok) return true;
+    if (
+      allowMissingRoute &&
+      (response.status === 404 || response.status === 405)
+    )
+      return false;
+    throw new Error(`Push relay returned ${response.status}`);
+  };
 }
 
 export async function registerPushDevice(
@@ -327,10 +356,35 @@ export async function unregisterPushDevice(
   pushUuid: string,
   options?: { fetcher?: typeof fetch; cache?: Cache | null },
 ): Promise<boolean> {
+  const send = await connectPushRelay(env, options);
+  if (!send) return false;
+  // The current server reads the registration ID from the JSON body. Some
+  // relays still expose the older path used by Vaultwarden.
+  if (!(await send("/push/delete", { id: pushUuid }, true))) {
+    await send(`/push/delete/${encodeURIComponent(pushUuid)}`, {});
+  }
+  return true;
+}
+
+export function publishPushLogout(
+  env: WorkerBindings,
+  userId: string,
+  deviceIdentifier: string | null,
+  options?: { fetcher?: typeof fetch; cache?: Cache | null; reason?: 0 | 1 },
+): Promise<boolean> {
   return relayRequest(
     env,
-    `/push/delete/${encodeURIComponent(pushUuid)}`,
-    {},
+    "/push/send",
+    {
+      userId,
+      organizationId: null,
+      deviceId: null,
+      identifier: deviceIdentifier,
+      type: 11,
+      payload: { userId, reason: options?.reason ?? null },
+      clientType: null,
+      installationId: null,
+    },
     options,
   );
 }
@@ -341,26 +395,102 @@ export async function publishPushVaultChange(
   organizationId: string | null,
   deviceIdentifier: string | null,
   revisionDate = Math.floor(Date.now() / 1000),
-  options?: { fetcher?: typeof fetch; cache?: Cache | null },
+  options?: {
+    fetcher?: typeof fetch;
+    cache?: Cache | null;
+    resource?: PushVaultResource | null;
+    syncSettings?: true;
+  },
 ): Promise<boolean> {
   return relayRequest(
     env,
     "/push/send",
-    {
-      userId: organizationId ? null : userId,
+    vaultChangePushBody({
+      userId,
       organizationId,
-      deviceId: null,
-      identifier: deviceIdentifier,
-      type: 5,
-      payload: {
-        userId,
-        date: new Date(revisionDate * 1000).toISOString(),
-      },
-      clientType: null,
-      installationId: null,
-    },
+      deviceIdentifier,
+      revisionDate,
+      resource: options?.resource,
+      syncSettings: options?.syncSettings,
+    }),
     options,
   );
+}
+
+type PushVaultResource = Pick<
+  VaultResourceMessage,
+  | "resource"
+  | "id"
+  | "operation"
+  | "resourceRevisionDate"
+  | "organizationId"
+  | "collectionIds"
+>;
+
+interface UserVaultPush {
+  userId: string;
+  deviceIdentifier: string | null;
+  revisionDate: number;
+  resource?: PushVaultResource | null;
+  syncSettings?: true;
+}
+
+function vaultChangePushBody({
+  userId,
+  organizationId,
+  deviceIdentifier,
+  revisionDate,
+  resource,
+  syncSettings,
+}: UserVaultPush & {
+  organizationId: string | null;
+}) {
+  const notification =
+    resource && !organizationId
+      ? vaultResourceNotification(resource, userId, revisionDate)
+      : null;
+  return {
+    userId: organizationId ? null : userId,
+    organizationId,
+    deviceId: null,
+    identifier: deviceIdentifier,
+    type:
+      notification?.type ??
+      (syncSettings ? SIGNALR_SYNC_SETTINGS : SIGNALR_SYNC_VAULT),
+    payload: notification?.payload ?? {
+      userId,
+      date: new Date(revisionDate * 1000).toISOString(),
+    },
+    clientType: null,
+    installationId: null,
+  };
+}
+
+export async function publishUserVaultPushes(
+  env: WorkerBindings,
+  notifications: readonly UserVaultPush[],
+  options?: { fetcher?: typeof fetch; cache?: Cache | null },
+) {
+  if (!notifications.length) return;
+  const send = await connectPushRelay(env, options);
+  if (!send) return;
+  const batchSize = 4;
+  for (let index = 0; index < notifications.length; index += batchSize) {
+    const results = await Promise.allSettled(
+      notifications
+        .slice(index, index + batchSize)
+        .map((notification) =>
+          send(
+            "/push/send",
+            vaultChangePushBody({ ...notification, organizationId: null }),
+          ),
+        ),
+    );
+    for (const result of results) {
+      if (result.status === "rejected")
+        logPushRelayFailure("organization.cipher.push.failed", result.reason);
+    }
+  }
 }
 
 /** Refreshes organization membership/keys on every device, including removed members. */

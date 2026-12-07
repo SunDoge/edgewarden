@@ -4,9 +4,12 @@ import {
   getPushRelayStatus,
   publishPushAuthRequest,
   publishPushAuthRequestResponse,
+  publishPushLogout,
   publishPushOrganizationKeys,
   publishPushVaultChange,
+  publishUserVaultPushes,
   registerPushDevice,
+  unregisterPushDevice,
 } from "./push-relay";
 
 function bindings(values: Partial<WorkerBindings> = {}): WorkerBindings {
@@ -14,6 +17,37 @@ function bindings(values: Partial<WorkerBindings> = {}): WorkerBindings {
 }
 
 describe("Bitwarden push relay", () => {
+  it.each([undefined, 1] as const)(
+    "forwards logout reason %s with the originating device excluded",
+    async (reason) => {
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          Response.json({ access_token: "token", expires_in: 600 }),
+        )
+        .mockResolvedValueOnce(new Response(null, { status: 200 }));
+      await expect(
+        publishPushLogout(
+          bindings({
+            PUSH_INSTALLATION_ID: "id",
+            PUSH_INSTALLATION_KEY: "key",
+          }),
+          "user-id",
+          "origin-device",
+          { fetcher, cache: null, reason },
+        ),
+      ).resolves.toBe(true);
+      expect(
+        JSON.parse(String(fetcher.mock.calls[1]?.[1]?.body)),
+      ).toMatchObject({
+        userId: "user-id",
+        organizationId: null,
+        identifier: "origin-device",
+        type: 11,
+        payload: { userId: "user-id", reason: reason ?? null },
+      });
+    },
+  );
   it("notifies a removed member directly with SyncOrgKeys", async () => {
     const bodies: unknown[] = [];
     const fetcher = vi.fn(
@@ -128,7 +162,39 @@ describe("Bitwarden push relay", () => {
     });
   });
 
-  it("sends the Bitwarden SyncVault payload", async () => {
+  it.each([404, 405, 503])(
+    "handles a %s response to the current unregister endpoint",
+    async (status) => {
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ access_token: "relay-token" }))
+        .mockResolvedValueOnce(new Response(null, { status }))
+        .mockResolvedValueOnce(new Response(null, { status: 200 }));
+      const request = unregisterPushDevice(
+        bindings({ PUSH_INSTALLATION_ID: "id", PUSH_INSTALLATION_KEY: "key" }),
+        "push-id",
+        { fetcher, cache: null },
+      );
+      const deleteUrl = "https://push.bitwarden.com/push/delete";
+      if (status === 503) {
+        await expect(request).rejects.toThrow("Push relay returned 503");
+        expect(fetcher.mock.calls.map(([url]) => url).slice(1)).toEqual([
+          deleteUrl,
+        ]);
+      } else {
+        await expect(request).resolves.toBe(true);
+        expect(fetcher.mock.calls.map(([url]) => url).slice(1)).toEqual([
+          deleteUrl,
+          `${deleteUrl}/push-id`,
+        ]);
+      }
+      expect(JSON.parse(String(fetcher.mock.calls[1]?.[1]?.body))).toEqual({
+        id: "push-id",
+      });
+    },
+  );
+
+  it("sends scoped Bitwarden sync payloads through the relay", async () => {
     const bodies: unknown[] = [];
     const fetcher = vi.fn(
       async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -138,16 +204,52 @@ describe("Bitwarden push relay", () => {
         return new Response(null, { status: 200 });
       },
     ) as typeof fetch;
+    const env = bindings({
+      PUSH_INSTALLATION_ID: "id",
+      PUSH_INSTALLATION_KEY: "key",
+    });
     await publishPushVaultChange(
-      bindings({
-        PUSH_INSTALLATION_ID: "id",
-        PUSH_INSTALLATION_KEY: "key",
-      }),
+      env,
       "user-id",
       null,
       "device-id",
       1_786_579_200,
       { fetcher, cache: null },
+    );
+    await publishPushVaultChange(env, "user-id", null, null, 1_786_579_200, {
+      fetcher,
+      cache: null,
+      syncSettings: true,
+    });
+    const resource = {
+      resource: "cipher",
+      operation: "update",
+      id: "cipher-id",
+      resourceRevisionDate: "2026-08-13T00:00:01.000Z",
+    } as const;
+    await publishPushVaultChange(
+      env,
+      "user-id",
+      null,
+      "device-id",
+      1_786_579_200,
+      {
+        fetcher,
+        cache: null,
+        resource,
+      },
+    );
+    await publishPushVaultChange(
+      env,
+      "user-id",
+      "org-id",
+      "device-id",
+      1_786_579_200,
+      {
+        fetcher,
+        cache: null,
+        resource,
+      },
     );
     expect(bodies).toEqual([
       {
@@ -163,6 +265,104 @@ describe("Bitwarden push relay", () => {
         clientType: null,
         installationId: null,
       },
+      {
+        userId: "user-id",
+        organizationId: null,
+        deviceId: null,
+        identifier: null,
+        type: 10,
+        payload: {
+          userId: "user-id",
+          date: "2026-08-13T00:00:00.000Z",
+        },
+        clientType: null,
+        installationId: null,
+      },
+      {
+        userId: "user-id",
+        organizationId: null,
+        deviceId: null,
+        identifier: "device-id",
+        type: 0,
+        payload: {
+          id: "cipher-id",
+          userId: "user-id",
+          organizationId: null,
+          collectionIds: [],
+          revisionDate: "2026-08-13T00:00:01.000Z",
+        },
+        clientType: null,
+        installationId: null,
+      },
+      {
+        userId: null,
+        organizationId: "org-id",
+        deviceId: null,
+        identifier: "device-id",
+        type: 5,
+        payload: {
+          userId: "user-id",
+          date: "2026-08-13T00:00:00.000Z",
+        },
+        clientType: null,
+        installationId: null,
+      },
+    ]);
+  });
+
+  it("addresses shared cipher pushes by account with only that account's collection IDs", async () => {
+    const bodies: unknown[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input).endsWith("/connect/token")) {
+        return Response.json({ access_token: "token", expires_in: 600 });
+      }
+      bodies.push(JSON.parse(String(init?.body)));
+      return new Response(null, { status: 200 });
+    });
+    await publishUserVaultPushes(
+      bindings({ PUSH_INSTALLATION_ID: "id", PUSH_INSTALLATION_KEY: "key" }),
+      [
+        {
+          userId: "visible-member",
+          deviceIdentifier: "origin-device",
+          revisionDate: 1234,
+          resource: {
+            resource: "cipher",
+            id: "shared-cipher",
+            operation: "update",
+            organizationId: "org-id",
+            collectionIds: ["visible-collection"],
+          },
+        },
+        { userId: "former-member", deviceIdentifier: null, revisionDate: 1234 },
+      ],
+      { fetcher, cache: null },
+    );
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(bodies).toEqual([
+      expect.objectContaining({
+        userId: "visible-member",
+        organizationId: null,
+        identifier: "origin-device",
+        type: 0,
+        payload: {
+          id: "shared-cipher",
+          userId: "visible-member",
+          organizationId: "org-id",
+          collectionIds: ["visible-collection"],
+          revisionDate: new Date(1234_000).toISOString(),
+        },
+      }),
+      expect.objectContaining({
+        userId: "former-member",
+        organizationId: null,
+        identifier: null,
+        type: 5,
+        payload: {
+          userId: "former-member",
+          date: new Date(1234_000).toISOString(),
+        },
+      }),
     ]);
   });
 

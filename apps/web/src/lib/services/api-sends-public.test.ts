@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   accessSendPublicApi,
   requestSendFileDownloadApi,
+  SendEmailChallenge,
   SendPasswordChallenge,
 } from "./api-sends";
 import { buildSendShareUrl, parseSendShareFragment } from "./send-link";
@@ -94,6 +95,52 @@ describe("current Send access protocol", () => {
     await expect(accessSendPublicApi("access-id")).rejects.toMatchObject({
       name: "ApiError",
       status: 400,
+    });
+  });
+
+  it("completes the email and OTP exchange without sending the Send key", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json(
+          { send_access_error_type: "email_required" },
+          { status: 400 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          { send_access_error_type: "email_and_otp_required" },
+          { status: 400 },
+        ),
+      )
+      .mockResolvedValueOnce(Response.json({ access_token: "send-token" }))
+      .mockResolvedValueOnce(Response.json(publicSend));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(accessSendPublicApi("access-id")).rejects.toMatchObject({
+      name: SendEmailChallenge.name,
+      requiresCode: false,
+    });
+    const email = "reader@example.com";
+    await expect(
+      accessSendPublicApi("access-id", { email }),
+    ).rejects.toMatchObject({
+      name: SendEmailChallenge.name,
+      requiresCode: true,
+    });
+    await expect(
+      accessSendPublicApi("access-id", { email, otp: "010023" }),
+    ).resolves.toMatchObject({
+      accessToken: "send-token",
+    });
+    expect(
+      Object.fromEntries(fetchMock.mock.calls[2][1]?.body as URLSearchParams),
+    ).toEqual({
+      grant_type: "send_access",
+      client_id: "send",
+      scope: "api.send.access",
+      send_id: "access-id",
+      email,
+      otp: "010023",
     });
   });
 

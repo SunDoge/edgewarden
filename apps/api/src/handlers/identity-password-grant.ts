@@ -1,32 +1,39 @@
 import type { Context } from "hono";
 import type { HonoEnv } from "../env";
 import { checkAccountRateLimit } from "../middleware/rate-limit";
-import { invalidateUserCache, verifyPassword } from "../services/auth";
-import {
-  constantTimeCredentialEqual,
-  decryptCredential,
-  hashCredential,
-} from "../services/credential-protection";
-import * as authRequestsDb from "../services/db/auth-requests";
-import {
-  conditionalRefreshTokenDeletionQuery,
-  conditionalTwoFactorCredentialDeletionQuery,
-  conditionalUserRevisionQuery,
-} from "../services/db/batch";
+import { verifyPassword } from "../services/auth";
+import { approvedLoginRequest } from "../services/approved-login-request";
+import { decryptCredential } from "../services/credential-protection";
 import * as usersDb from "../services/db/users";
 import * as webauthnDb from "../services/db/webauthn";
+import { getDevice } from "../services/db/devices";
+import {
+  consumeLoginEmailCode,
+  newDeviceVerificationEnabled,
+  queueLoginEmailCode,
+} from "../services/login-email-codes";
 import { issueIdentitySession } from "../services/identity-session";
 import {
   isLoginLocked,
   loginAttemptIdentifierHash,
   recordLoginFailure,
 } from "../services/login-attempts";
+import { scheduleNewDeviceLoginEmail } from "../services/new-device-login-email";
 import {
   logPushRelayFailure,
   pushDeviceRegistrationFromDatabase,
   resolvePushRelayStatus,
 } from "../services/push-relay";
+import {
+  liveRememberedDeviceQuery,
+  newRememberedDeviceToken,
+  rememberedDeviceProof,
+} from "../services/remembered-two-factor";
 import { turnstileEnabled, verifyTurnstileToken } from "../services/turnstile";
+import {
+  completeTwoFactorRecovery,
+  matchesTwoFactorRecoveryCode,
+} from "../services/two-factor-recovery";
 import { loadYubicoCredentials } from "../services/yubico-config";
 import { identityErrorResponse } from "../utils/response";
 import { now } from "../utils/time";
@@ -38,16 +45,35 @@ import {
 } from "../utils/yubico";
 import {
   buildTokenResponse,
+  getWebRememberedDeviceToken,
   isWebClient,
   readDeviceInfo,
+  setWebRememberedDeviceToken,
   setWebRefreshCookie,
   TWO_FACTOR_AUTHENTICATOR,
+  TWO_FACTOR_EMAIL,
   TWO_FACTOR_RECOVERY,
+  TWO_FACTOR_REMEMBER,
   TWO_FACTOR_WEBAUTHN,
   TWO_FACTOR_YUBIKEY,
   twoFactorRequiredResponse,
 } from "./identity-token-helpers";
 import { assertTwoFactorPasskey } from "./two-factor-passkeys";
+
+function deviceVerificationError(
+  message:
+    | "No device information provided"
+    | "New device verification required"
+    | "Invalid New Device OTP",
+) {
+  // Official clients compare ErrorModel.Message verbatim when opening the OTP prompt.
+  return identityErrorResponse(
+    message,
+    "device_error",
+    400,
+    message.toLowerCase(),
+  );
+}
 
 export async function handlePasswordGrant(
   c: Context<HonoEnv>,
@@ -65,6 +91,11 @@ export async function handlePasswordGrant(
     ""
   ).trim();
   const deviceInfo = readDeviceInfo(body);
+  const webClient = isWebClient(body);
+  const twoFactorClient = {
+    native: !webClient,
+    deviceIdentifier: deviceInfo.identifier,
+  };
   if (!(await resolvePushRelayStatus(db, c.env)).enabled)
     deviceInfo.pushToken = null;
 
@@ -114,20 +145,13 @@ export async function handlePasswordGrant(
   let valid = false;
   let validatedAuthRequestId: string | null = null;
   if (authRequestId) {
-    const request = await authRequestsDb.getAuthRequestById(db, authRequestId);
-    if (
-      request &&
-      request.user_id === user.id &&
-      request.type === 0 &&
-      request.approved === 1 &&
-      request.response_date &&
-      !request.authentication_date &&
-      !authRequestsDb.isAuthRequestExpired(request) &&
-      constantTimeCredentialEqual(
-        request.access_code_hash,
-        await hashCredential(passwordHash),
-      )
-    ) {
+    const request = await approvedLoginRequest(
+      db,
+      user.id,
+      authRequestId,
+      passwordHash,
+    );
+    if (request) {
       valid = true;
       validatedAuthRequestId = request.id;
     }
@@ -179,22 +203,72 @@ export async function handlePasswordGrant(
     );
   }
 
-  // Device approval replaces the master-password proof, but account 2FA still
-  // applies and the request is consumed only after that second step succeeds.
-  if (
+  const needsTwoFactor =
     isTotpEnabled(totpSecret) ||
+    Boolean(user.two_factor_email) ||
     twoFactorPasskeys > 0 ||
-    yubicoIds.length > 0
-  ) {
-    const provider = twoFactorProvider.trim();
-    const token = twoFactorToken.trim();
-    if (!provider || !token) {
-      return twoFactorRequiredResponse(c.req.raw, c.env, db, user, {
-        nativeClient: !isWebClient(body),
+    yubicoIds.length > 0;
+  let rememberedProof: string | undefined;
+  let newRememberedToken: string | undefined;
+  const twoFactorUser = user;
+  async function requireTwoFactor(provider: string) {
+    if (
+      twoFactorUser.two_factor_email &&
+      (provider === String(TWO_FACTOR_EMAIL) ||
+        (!isTotpEnabled(totpSecret) && !twoFactorPasskeys && !yubicoIds.length))
+    ) {
+      await queueLoginEmailCode(c.executionCtx, db, c.env, twoFactorUser, {
+        purpose: "email-login",
+        scope: "",
+        recipient: twoFactorUser.two_factor_email,
       });
     }
+    return twoFactorRequiredResponse(
+      c.req.raw,
+      c.env,
+      db,
+      twoFactorUser,
+      twoFactorClient,
+    );
+  }
 
-    if (provider === String(TWO_FACTOR_AUTHENTICATOR)) {
+  // Device approval replaces the master-password proof; it still needs 2FA.
+  if (needsTwoFactor) {
+    let provider = twoFactorProvider.trim();
+    let token = twoFactorToken.trim();
+    if (webClient && !provider && !token) {
+      const cookie = getWebRememberedDeviceToken(c, user.id);
+      if (cookie) {
+        provider = String(TWO_FACTOR_REMEMBER);
+        token = cookie;
+      }
+    }
+    if (provider === String(TWO_FACTOR_REMEMBER)) {
+      if (deviceInfo.identifier && /^[\w-]{43}$/.test(token)) {
+        const proof = await rememberedDeviceProof(
+          c.env.JWT_SECRET,
+          user,
+          deviceInfo.identifier,
+          token,
+        );
+        if (
+          await liveRememberedDeviceQuery(
+            db,
+            user.id,
+            deviceInfo.identifier,
+            proof,
+            now(),
+          ).executeTakeFirst()
+        )
+          rememberedProof = proof;
+      }
+      if (!rememberedProof) {
+        if (webClient) setWebRememberedDeviceToken(c, user.id, "");
+        return requireTwoFactor(provider);
+      }
+    } else if (!provider || !token) {
+      return requireTwoFactor(provider);
+    } else if (provider === String(TWO_FACTOR_AUTHENTICATOR)) {
       if (!(await verifyTotpToken(totpSecret ?? "", token))) {
         return identityErrorResponse(
           "Two-step token is invalid. Try again.",
@@ -202,25 +276,37 @@ export async function handlePasswordGrant(
           400,
         );
       }
+    } else if (provider === String(TWO_FACTOR_EMAIL)) {
+      if (
+        !user.two_factor_email ||
+        !(await consumeLoginEmailCode(
+          db,
+          c.env.JWT_SECRET,
+          user,
+          {
+            purpose: "email-login",
+            scope: "",
+            recipient: user.two_factor_email,
+          },
+          token,
+        ))
+      ) {
+        return identityErrorResponse(
+          "Two-step email code is invalid or expired.",
+          "invalid_grant",
+          400,
+        );
+      }
     } else if (provider === String(TWO_FACTOR_WEBAUTHN)) {
       try {
-        const parsed = parseJsonWithSchema(
-          token,
-          v.object({
-            token: v.string(),
-            deviceResponse: v.unknown(),
-          }),
-        );
         await assertTwoFactorPasskey(
           c.req.raw,
           c.env,
           db,
           c.get("dbDialect"),
-          user.id,
-          {
-            token: String(parsed.token ?? ""),
-            deviceResponse: parsed.deviceResponse,
-          },
+          user,
+          twoFactorClient,
+          JSON.parse(token),
         );
       } catch {
         return identityErrorResponse(
@@ -249,41 +335,23 @@ export async function handlePasswordGrant(
       provider === "-1" ||
       provider === "100"
     ) {
-      if (!recoveryCode || token !== recoveryCode) {
+      const stamp =
+        recoveryCode && matchesTwoFactorRecoveryCode(token, recoveryCode)
+          ? await completeTwoFactorRecovery(c, user)
+          : null;
+      if (!stamp) {
         return identityErrorResponse(
           "Recovery code is invalid.",
           "invalid_grant",
           400,
         );
       }
-      const timestamp = now();
-      const securityStamp = crypto.randomUUID();
-      const [consumed] = await c.get("dbDialect").batch([
-        db
-          .updateTable("users")
-          .set({
-            totp_secret: null,
-            totp_recovery_code: null,
-            yubikey_config: JSON.stringify({ keys: [], nfc: false }),
-            security_stamp: securityStamp,
-            updated_at: timestamp,
-          })
-          .where("id", "=", user.id)
-          .where("totp_recovery_code", "=", user.totp_recovery_code),
-        conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
-        conditionalTwoFactorCredentialDeletionQuery(db, user.id, securityStamp),
-        conditionalUserRevisionQuery(db, user.id, securityStamp, timestamp),
-      ]);
-      if (consumed.numAffectedRows !== 1n) {
-        return identityErrorResponse(
-          "Recovery code is invalid.",
-          "invalid_grant",
-          400,
-        );
-      }
-      invalidateUserCache(user.id);
       const updatedUser = await usersDb.getUserById(db, user.id);
-      if (!updatedUser || updatedUser.status !== "active") {
+      if (
+        !updatedUser ||
+        updatedUser.status !== "active" ||
+        updatedUser.security_stamp !== stamp
+      ) {
         return identityErrorResponse(
           "Account is unavailable.",
           "invalid_grant",
@@ -298,6 +366,75 @@ export async function handlePasswordGrant(
         400,
       );
     }
+    if (
+      deviceInfo.identifier &&
+      (body.twoFactorRemember ?? body.TwoFactorRemember) === "1" &&
+      [
+        TWO_FACTOR_AUTHENTICATOR,
+        TWO_FACTOR_EMAIL,
+        TWO_FACTOR_WEBAUTHN,
+        TWO_FACTOR_YUBIKEY,
+      ].some((method) => String(method) === provider)
+    )
+      newRememberedToken = newRememberedDeviceToken();
+  } else if (
+    !validatedAuthRequestId &&
+    user.verify_devices &&
+    user.created_at <= now() - 86_400 &&
+    !(
+      deviceInfo.identifier &&
+      (await getDevice(db, user.id, deviceInfo.identifier))
+    ) &&
+    (await newDeviceVerificationEnabled(db, c.env)) &&
+    (await db
+      .selectFrom("devices")
+      .select("id")
+      .where("user_id", "=", user.id)
+      .executeTakeFirst())
+  ) {
+    if (!deviceInfo.identifier)
+      return deviceVerificationError("No device information provided");
+    const challenge = {
+      purpose: "new-device",
+      scope: deviceInfo.identifier,
+      recipient: user.email,
+    } as const;
+    const supplied = body.NewDeviceOtp ?? body.newDeviceOtp;
+    if (supplied === undefined) {
+      const queued = await queueLoginEmailCode(
+        c.executionCtx,
+        db,
+        c.env,
+        user,
+        challenge,
+      );
+      if (!queued)
+        return identityErrorResponse(
+          "New device verification email is unavailable.",
+          "server_error",
+          503,
+        );
+      return deviceVerificationError("New device verification required");
+    }
+    if (
+      !(await consumeLoginEmailCode(
+        db,
+        c.env.JWT_SECRET,
+        user,
+        challenge,
+        supplied.trim(),
+      ))
+    )
+      return deviceVerificationError("Invalid New Device OTP");
+    if (user.email_verified !== 1) {
+      await db
+        .updateTable("users")
+        .set({ email_verified: 1 })
+        .where("id", "=", user.id)
+        .where("security_stamp", "=", user.security_stamp)
+        .execute();
+      user = { ...user, email_verified: 1 };
+    }
   }
 
   const session = await issueIdentitySession({
@@ -306,12 +443,25 @@ export async function handlePasswordGrant(
     user,
     device: deviceInfo,
     jwtSecret: c.env.JWT_SECRET,
+    rememberedDeviceProof: rememberedProof,
+    newRememberedDeviceProof: newRememberedToken
+      ? await rememberedDeviceProof(
+          c.env.JWT_SECRET,
+          user,
+          deviceInfo.identifier,
+          newRememberedToken,
+        )
+      : undefined,
     loginFailureIdentifierHash: await loginAttemptIdentifierHash(email),
     authRequest: validatedAuthRequestId
       ? { id: validatedAuthRequestId, token: crypto.randomUUID() }
       : null,
   });
   if (!session) {
+    if (rememberedProof) {
+      if (webClient) setWebRememberedDeviceToken(c, user.id, "");
+      return requireTwoFactor(String(TWO_FACTOR_REMEMBER));
+    }
     return identityErrorResponse(
       "Authentication request has already been used.",
       "invalid_grant",
@@ -319,6 +469,12 @@ export async function handlePasswordGrant(
     );
   }
   const { accessToken, refreshToken } = session;
+  scheduleNewDeviceLoginEmail(
+    c.executionCtx,
+    c.env,
+    user,
+    session.registeredDevice,
+  );
   if (deviceInfo.pushToken && session.deviceSession) {
     c.executionCtx.waitUntil(
       pushDeviceRegistrationFromDatabase(
@@ -330,17 +486,19 @@ export async function handlePasswordGrant(
       ),
     );
   }
-  if (isWebClient(body)) setWebRefreshCookie(c, refreshToken);
+  if (webClient) {
+    setWebRefreshCookie(c, refreshToken);
+    if (newRememberedToken)
+      setWebRememberedDeviceToken(c, user.id, newRememberedToken);
+  }
   return c.json(
     buildTokenResponse(
       accessToken,
       refreshToken,
       user,
-      undefined,
+      webClient ? undefined : newRememberedToken,
       null,
-      !isWebClient(body),
+      !webClient,
     ),
   );
 }
-import { parseJsonWithSchema } from "@edgewarden/shared";
-import * as v from "valibot";

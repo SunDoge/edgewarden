@@ -112,6 +112,13 @@ export async function decryptOwnedSend(
   userMacKey: Uint8Array,
 ): Promise<DecryptedSend> {
   const raw = await decryptBw(send.key, userEncKey, userMacKey);
+  return decryptOwnedSendWithSecret(send, raw);
+}
+
+export async function decryptOwnedSendWithSecret(
+  send: EncryptedOwnedSend,
+  raw: Uint8Array,
+): Promise<DecryptedSend> {
   const keys = await deriveSendKeys(raw);
   const result = {
     ...send,

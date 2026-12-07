@@ -101,12 +101,19 @@
         ><Card.Title class="text-sm">{m.ui_security_settings()}</Card.Title></Card.Header
       >
       <Card.Content class="flex flex-col gap-3 text-sm">
-        <div class="flex items-center justify-between">
-          <span class="text-muted-foreground">{m.ui_password_protection()}</span><Badge
-            variant={send.password ? "default" : "secondary"}
-            >{send.password ? m.ui_enable() : m.ui_not_enabled()}</Badge
-          >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="text-muted-foreground">{m.ui_send_who_can_view()}</span>
+          <Badge variant={send.authType === 0 || send.password ? "default" : "secondary"}>
+            {send.authType === 0
+              ? m.ui_send_specific_recipients()
+              : send.password
+                ? m.ui_access_password()
+                : m.ui_send_anyone_with_link()}
+          </Badge>
         </div>
+        {#if send.authType === 0 && send.emails}
+          <p class="break-words text-muted-foreground">{send.emails.split(",").join(", ")}</p>
+        {/if}
         <Separator />
         <div class="flex items-center justify-between">
           <span class="text-muted-foreground">{m.ui_link_status()}</span><Badge

@@ -20,12 +20,16 @@ import {
 } from "./test-support/api-harness";
 import { createBackupRestoreFixture } from "./test-support/backup-restore-fixture";
 import * as pushRelay from "./services/push-relay";
+import { D1Dialect } from "./services/db/d1-dialect";
 
 type Account = Awaited<ReturnType<typeof createBackupRestoreFixture>>;
 type Cipher = {
   id: string;
   edit: boolean;
   viewPassword: boolean;
+  folderId: string | null;
+  revisionDate: string;
+  archivedDate: string | null;
   collectionIds: string[];
   attachments: { id: string; key: string; fileName: string }[];
 };
@@ -132,6 +136,1170 @@ afterAll(async () => {
   await h?.dispose();
 });
 
+test("moves personal and shared items in one transaction without changing item revisions", async () => {
+  const memberClient = h.authenticated(manager.accessToken);
+  const ownerClient = h.authenticated(owner.accessToken);
+  const { id: folderId } = await expectJson<{ id: string }>(
+    await memberClient.json("/api/folders", { name: "member-folder" }),
+  );
+  const revision = async (client: typeof memberClient) =>
+    expectJson<number>(await client.request("/api/accounts/revision-date"));
+  const read = async (client: typeof memberClient, id: string) =>
+    expectJson<Cipher>(await client.request(`/api/ciphers/${id}`));
+  const move = (ids: string[], destination: string | null) =>
+    memberClient.json(
+      "/api/ciphers/move",
+      { ids, folderId: destination },
+      { method: "PUT" },
+    );
+  const ownerBefore = await revision(ownerClient);
+  const startingRevision = Math.floor(Date.now() / 1000) + 3600;
+  await run(
+    "UPDATE user_revisions SET revision_date=? WHERE user_id=?",
+    startingRevision,
+    manager.userId,
+  );
+  const before = await revision(memberClient);
+  const personal = await read(memberClient, manager.cipherId);
+  const originalShared = await read(memberClient, shared);
+
+  expect((await move([shared, owner.cipherId], folderId)).status).toBe(200);
+  expect(await revision(memberClient)).toBe(before + 1000);
+  expect(await read(memberClient, shared)).toMatchObject({
+    folderId,
+    revisionDate: originalShared.revisionDate,
+  });
+  expect((await read(ownerClient, shared)).folderId).toBeNull();
+  expect((await read(ownerClient, owner.cipherId)).folderId).toBeNull();
+  expect(await revision(ownerClient)).toBe(ownerBefore);
+
+  expect((await move([shared], folderId)).status).toBe(200);
+  expect(await revision(memberClient)).toBe(before + 1000);
+
+  const ids = [shared, manager.cipherId];
+  expect((await move([shared], null)).status).toBe(200);
+  const beforeMixed = await revision(memberClient);
+  await run(`CREATE TRIGGER test_reject_folder_move_revision
+    BEFORE UPDATE ON user_revisions
+    BEGIN SELECT RAISE(ABORT, 'forced folder move revision failure'); END`);
+  try {
+    expect((await move(ids, folderId)).status).toBe(500);
+    expect((await read(memberClient, shared)).folderId).toBeNull();
+    expect((await read(memberClient, manager.cipherId)).folderId).toBeNull();
+    expect(await revision(memberClient)).toBe(beforeMixed);
+  } finally {
+    await run("DROP TRIGGER IF EXISTS test_reject_folder_move_revision");
+  }
+  expect((await move(ids, folderId)).status).toBe(200);
+  expect(await revision(memberClient)).toBe(beforeMixed + 1000);
+  expect(await read(memberClient, manager.cipherId)).toMatchObject({
+    folderId,
+    revisionDate: personal.revisionDate,
+  });
+  expect((await read(memberClient, shared)).folderId).toBe(folderId);
+});
+
+test("bulk archive responses include the changed items with the current member's permissions", async () => {
+  const client = h.authenticated(manager.accessToken);
+  const ownerClient = h.authenticated(owner.accessToken);
+  const ids = [manager.cipherId, shared, owner.cipherId];
+  const archive = async (operation: "archive" | "unarchive") =>
+    expectJson<{ data: Cipher[]; object: string; continuationToken: null }>(
+      await client.json(
+        `/api/ciphers/${operation}`,
+        { ids },
+        { method: "PUT" },
+      ),
+    );
+  const revision = async () =>
+    expectJson<number>(await client.request("/api/accounts/revision-date"));
+
+  const archived = await archive("archive");
+  expect(archived).toMatchObject({ object: "list", continuationToken: null });
+  expect(archived.data.map(({ id }) => id).sort()).toEqual(
+    [manager.cipherId, shared].sort(),
+  );
+  expect(archived.data.every(({ archivedDate }) => archivedDate !== null)).toBe(
+    true,
+  );
+  expect(archived.data.find(({ id }) => id === shared)).toMatchObject({
+    collectionIds: [allowed],
+    edit: false,
+    viewPassword: false,
+  });
+  const ownerView = await expectJson<Cipher>(
+    await ownerClient.request(`/api/ciphers/${shared}`),
+  );
+  expect(ownerView.archivedDate).toBeNull();
+  const afterArchive = await revision();
+  expect((await archive("archive")).data).toEqual([]);
+  expect(await revision()).toBe(afterArchive);
+
+  const unarchived = await archive("unarchive");
+  expect(unarchived.data.map(({ id }) => id).sort()).toEqual(
+    [manager.cipherId, shared].sort(),
+  );
+  expect(
+    unarchived.data.every(({ archivedDate }) => archivedDate === null),
+  ).toBe(true);
+  expect(await revision()).toBeGreaterThan(afterArchive);
+});
+
+test("single-item archive and unarchive preserve the member's other view settings", async () => {
+  const client = h.authenticated(manager.accessToken);
+  const ownerClient = h.authenticated(owner.accessToken);
+  const { id: folderId } = await expectJson<{ id: string }>(
+    await client.json("/api/folders", { name: "personal-folder" }),
+  );
+  const path = `/api/ciphers/${shared}`;
+  expect(
+    (await client.json(
+      `${path}/partial`, { favorite: true, folderId }, { method: "PUT" },
+    )).status,
+  ).toBe(200);
+
+  for (const operation of ["archive", "unarchive"] as const) {
+    const item = await expectJson<
+      Cipher & { favorite: boolean }
+    >(await client.request(`${path}/${operation}`, { method: "PUT" }));
+    expect(item).toMatchObject({ folderId, favorite: true, edit: false });
+    expect(item.archivedDate === null).toBe(operation === "unarchive");
+    const ownerItem = await expectJson<Cipher>(
+      await ownerClient.request(path),
+    );
+    expect(ownerItem).toMatchObject({ archivedDate: null, folderId: null });
+  }
+  expect((await client.request(path, { method: "DELETE" })).status).toBe(403);
+});
+
+test("bulk lifecycle operations include writable shared items and return restored revisions", async () => {
+  const client = h.authenticated(manager.accessToken);
+  const ownerClient = h.authenticated(owner.accessToken);
+  const ids = [manager.cipherId, shared, owner.cipherId];
+  const read = async (actor: typeof client, id: string) =>
+    expectJson<{ id: string; deletedDate: string | null; revisionDate: string }>(
+      await actor.request(`/api/ciphers/${id}`),
+    );
+  const trash = () =>
+    client.json("/api/ciphers/delete", { ids }, { method: "PUT" });
+  const ownerRevision = async () =>
+    expectJson<number>(await ownerClient.request("/api/accounts/revision-date"));
+  const push = vi
+    .spyOn(pushRelay, "publishUserVaultPushes")
+    .mockResolvedValue(undefined);
+  const before = await ownerRevision();
+
+  expect((await trash()).status).toBe(200);
+  expect((await read(client, manager.cipherId)).deletedDate).not.toBeNull();
+  expect((await read(ownerClient, shared)).deletedDate).toBeNull();
+  expect(await ownerRevision()).toBe(before);
+
+  await run(
+    "UPDATE collection_members SET read_only=0 WHERE org_member_id=?",
+    managerMember,
+  );
+  expect((await trash()).status).toBe(200);
+  expect((await read(ownerClient, shared)).deletedDate).not.toBeNull();
+  expect(await ownerRevision()).toBeGreaterThan(before);
+  expect(push).toHaveBeenCalledWith(
+    expect.anything(),
+    expect.arrayContaining([
+      expect.objectContaining({ userId: owner.userId }),
+      expect.objectContaining({ userId: manager.userId }),
+    ]),
+  );
+  const trashedRevision = (await read(ownerClient, shared)).revisionDate;
+  const restore = async () =>
+    expectJson<{
+      object: string;
+      continuationToken: null;
+      data: {
+        id: string;
+        object: string;
+        revisionDate: string;
+        deletedDate: string | null;
+      }[];
+    }>(await client.json("/api/ciphers/restore", { ids }, { method: "PUT" }));
+  const restored = await restore();
+  expect(restored).toMatchObject({ object: "list", continuationToken: null });
+  expect(restored.data.map(({ id }) => id).sort()).toEqual(
+    [manager.cipherId, shared].sort(),
+  );
+  const sharedRestored = await read(ownerClient, shared);
+  expect(sharedRestored.deletedDate).toBeNull();
+  expect(sharedRestored.revisionDate).not.toBe(trashedRevision);
+  expect(restored.data.find(({ id }) => id === shared)).toMatchObject({
+    object: "cipherMini",
+    deletedDate: null,
+    revisionDate: sharedRestored.revisionDate,
+  });
+  expect((await restore()).data).toEqual([]);
+
+  expect(
+    (await client.json("/api/ciphers", { ids }, { method: "DELETE" })).status,
+  ).toBe(200);
+  expect((await ownerClient.request(`/api/ciphers/${shared}`)).status).toBe(404);
+  expect((await read(ownerClient, owner.cipherId)).deletedDate).toBeNull();
+  const retained = await h.database
+    .prepare("SELECT deleted_at, purge_after FROM ciphers WHERE id=?")
+    .bind(shared)
+    .first<{ deleted_at: number; purge_after: number }>();
+  expect(retained?.deleted_at).toBeGreaterThan(0);
+  expect(retained?.purge_after).toBe(retained?.deleted_at);
+});
+
+test("collection lists and attachment access follow organization deletion", async () => {
+  const ownerClient = h.authenticated(owner.accessToken);
+  const memberClient = h.authenticated(manager.accessToken);
+  await run(
+    `INSERT INTO collection_members (collection_id, org_member_id, org_id, read_only, hide_passwords)
+     SELECT ?, id, org_id, 1, 1 FROM org_members WHERE org_id=? AND user_id=?`,
+    allowed,
+    org,
+    owner.userId,
+  );
+  type Collection = { id: string; readOnly: boolean; hidePasswords: boolean };
+  const listCollections = async (actor: typeof ownerClient) =>
+    (await expectJson<{ data: Collection[] }>(
+      await actor.request("/api/collections"),
+    )).data;
+  expect(
+    (await listCollections(ownerClient)).find(({ id }) => id === allowed),
+  ).toMatchObject({ readOnly: false, hidePasswords: false });
+  expect(await listCollections(memberClient)).toMatchObject([
+    { id: allowed, readOnly: true, hidePasswords: true },
+  ]);
+
+  const attachmentId = crypto.randomUUID();
+  const objectKey = `attachments/${shared}/${attachmentId}.test`;
+  h.r2Values.set(objectKey, new Uint8Array([1, 2, 3]));
+  await run(
+    "INSERT INTO attachments (id,cipher_id,file_name,size,size_name,storage_key,created_at) VALUES (?,?,?,3,'3 B',?,1)",
+    attachmentId,
+    shared,
+    "encrypted-file-name",
+    objectKey,
+  );
+  const path = `/api/ciphers/${shared}/attachment/${attachmentId}`;
+  const { url } = await expectJson<{ url: string }>(
+    await memberClient.request(path),
+  );
+  expect((await h.request(url)).status).toBe(200);
+  const deleted = await ownerClient.json(
+    `/api/organizations/${org}`,
+    { masterPasswordHash: "sharing-password-hash" },
+    { method: "DELETE" },
+  );
+  expect(deleted.status).toBe(204);
+
+  for (const [actor, account] of [
+    [ownerClient, owner],
+    [memberClient, manager],
+  ] as const) {
+    expect(await listCollections(actor)).toEqual([]);
+    const sync = await expectJson<{
+      profile: { organizations: { id: string }[] };
+      collections: Collection[];
+      ciphers: { id: string }[];
+    }>(await actor.request("/api/sync"));
+    expect(sync.profile.organizations).toEqual([]);
+    expect(sync.collections).toEqual([]);
+    expect(sync.ciphers.map(({ id }) => id)).toEqual([account.cipherId]);
+    expect((await actor.request(`/api/ciphers/${shared}/details`)).status).toBe(
+      404,
+    );
+    expect((await actor.request(path)).status).toBe(404);
+  }
+  expect((await h.request(url)).status).toBe(404);
+  expect(h.r2Values.has(objectKey)).toBe(true);
+});
+
+test("a member can leave and immediately lose shared vault access", async () => {
+  const client = h.authenticated(manager.accessToken);
+  const nonMember = h.authenticated(target.accessToken);
+  const path = `/api/organizations/${org}/leave`;
+  const revisionPath = "/api/accounts/revision-date";
+  const before = await expectJson<number>(await client.request(revisionPath));
+  const push = vi
+    .spyOn(pushRelay, "publishPushOrganizationKeys")
+    .mockResolvedValue(true);
+
+  expect((await client.request(`/api/ciphers/${shared}`)).status).toBe(200);
+  expect((await nonMember.request(path, { method: "POST" })).status).toBe(404);
+  expect((await client.request(path, { method: "POST" })).status).toBe(200);
+  expect((await client.request(path, { method: "POST" })).status).toBe(404);
+  expect((await client.request(`/api/ciphers/${shared}`)).status).toBe(404);
+  expect((await client.request(`/api/ciphers/${manager.cipherId}`)).status).toBe(
+    200,
+  );
+  expect(
+    await expectJson<number>(await client.request(revisionPath)),
+  ).toBeGreaterThan(before);
+  expect(push).toHaveBeenCalledWith(expect.anything(), manager.userId);
+  const grant = await h.database
+    .prepare("SELECT org_member_id FROM collection_members WHERE org_member_id=?")
+    .bind(managerMember)
+    .first();
+  expect(grant).toBeNull();
+});
+
+test("favorite updates preserve item revisions and stay scoped to the current member", async () => {
+  const client = h.authenticated(manager.accessToken);
+  const ownerClient = h.authenticated(owner.accessToken);
+  type View = {
+    favorite: boolean;
+    folderId: string | null;
+    revisionDate: string;
+  };
+  const read = async (actor: typeof client, id: string) =>
+    expectJson<View>(await actor.request(`/api/ciphers/${id}`));
+  const { id: folderId } = await expectJson<{ id: string }>(
+    await client.json("/api/folders", { name: "personal-folder" }),
+  );
+  const { revisionDate: personalVersion } = await read(client, manager.cipherId);
+  const { revisionDate: sharedVersion } = await read(client, shared);
+  const revisionPath = "/api/accounts/revision-date";
+  const memberBefore = await expectJson<number>(
+    await client.request(revisionPath),
+  );
+  const ownerBefore = await expectJson<number>(
+    await ownerClient.request(revisionPath),
+  );
+
+  for (const [id, revisionDate] of [
+    [manager.cipherId, personalVersion],
+    [shared, sharedVersion],
+  ]) {
+    const updated = await expectJson<View>(
+      await client.json(
+        `/api/ciphers/${id}/partial`,
+        { folderId, favorite: true },
+        { method: "PUT" },
+      ),
+    );
+    expect(updated).toMatchObject({ favorite: true, folderId, revisionDate });
+  }
+  expect(await read(ownerClient, shared)).toMatchObject({
+    favorite: false,
+    folderId: null,
+    revisionDate: sharedVersion,
+  });
+  expect(
+    await expectJson<number>(await client.request(revisionPath)),
+  ).toBeGreaterThan(memberBefore);
+  expect(await expectJson<number>(await ownerClient.request(revisionPath))).toBe(
+    ownerBefore,
+  );
+});
+
+test("concurrent departures leave at least one active owner", async () => {
+  const ownerClient = h.authenticated(owner.accessToken);
+  const otherClient = h.authenticated(manager.accessToken);
+  const path = `/api/organizations/${org}/leave`;
+  const leave = (client: typeof ownerClient) =>
+    client.request(path, { method: "POST" });
+
+  expect((await leave(ownerClient)).status).toBe(400);
+  await run(
+    "UPDATE org_members SET role='owner', access_all=1 WHERE id=?",
+    managerMember,
+  );
+  const result = await Promise.all([leave(ownerClient), leave(otherClient)]);
+  expect(result.map(({ status }) => status).sort()).toEqual([200, 400]);
+  const { results: remaining } = await h.database
+    .prepare(
+      "SELECT user_id FROM org_members WHERE org_id=? AND role='owner' AND status='confirmed'",
+    )
+    .bind(org)
+    .all<{ user_id: string }>();
+  expect(remaining).toEqual([
+    { user_id: result[0].ok ? manager.userId : owner.userId },
+  ]);
+});
+
+test("lists organization ciphers with the official response shape and scoped grants", async () => {
+  const hiddenCipher = crypto.randomUUID();
+  const unassigned = crypto.randomUUID();
+  const trashCipher = crypto.randomUUID();
+  const attachment = crypto.randomUUID();
+  for (const id of [hiddenCipher, unassigned, trashCipher]) {
+    await run(
+      "INSERT INTO ciphers (id,org_id,type,name,data,created_at,updated_at) VALUES (?,?,1,'encrypted-name','{}',1,1)",
+      id,
+      org,
+    );
+  }
+  await run("UPDATE ciphers SET deleted_at = 2 WHERE id = ?", trashCipher);
+  for (const id of [shared, hiddenCipher]) {
+    await run(
+      "INSERT INTO cipher_collections (cipher_id,collection_id,org_id) VALUES (?,?,?)",
+      id,
+      hidden,
+      org,
+    );
+  }
+  await run(
+    "INSERT INTO attachments (id,cipher_id,file_name,size,size_name,created_at) VALUES (?,?,?,3,'3 B',1)",
+    attachment,
+    shared,
+    "encrypted-file-name",
+  );
+  await run(
+    "INSERT INTO cipher_user_settings (cipher_id,user_id,favorite,archived_at,updated_at) VALUES (?,?,1,3,3)",
+    shared,
+    manager.userId,
+  );
+  const list = (account: Account, assigned = false, organizationId = org) =>
+    h
+      .authenticated(account.accessToken)
+      .request(
+        `/api/ciphers/organization-details${assigned ? "/assigned" : ""}?organizationId=${organizationId}`,
+      );
+  type CipherList = {
+    data: (Cipher & { object: string; deletedDate: string | null })[];
+    object: string;
+    continuationToken: null;
+  };
+
+  const response = await list(owner);
+  expect(response.headers.get("cache-control")).toBe("private, no-store");
+  const all = await expectJson<CipherList>(response);
+  expect(all).toMatchObject({ object: "list", continuationToken: null });
+  expect(all.data.map((cipher) => cipher.id).sort()).toEqual(
+    [shared, hiddenCipher, unassigned, trashCipher].sort(),
+  );
+  expect(all.data.find((cipher) => cipher.id === shared)).toMatchObject({
+    object: "cipherMiniDetails",
+    collectionIds: expect.arrayContaining([allowed, hidden]),
+    favorite: false,
+    archivedDate: null,
+    attachments: [
+      { id: attachment, fileName: "encrypted-file-name", size: "3" },
+    ],
+  });
+  expect(
+    all.data.find((cipher) => cipher.id === trashCipher)?.deletedDate,
+  ).toBeTruthy();
+  expect((await list(manager)).status).toBe(404);
+  expect((await list(target, true)).status).toBe(404);
+  expect((await list(owner, true, crypto.randomUUID())).status).toBe(404);
+
+  const assigned = await expectJson<CipherList>(await list(manager, true));
+  expect(assigned.data).toEqual([
+    expect.objectContaining({
+      id: shared,
+      object: "cipherDetails",
+      collectionIds: [allowed],
+      edit: false,
+      viewPassword: false,
+      favorite: true,
+      archivedDate: "1970-01-01T00:00:03.000Z",
+    }),
+  ]);
+  await run(
+    "INSERT INTO collection_members (collection_id,org_member_id,org_id,read_only,hide_passwords) VALUES (?,?,?,0,0)",
+    hidden,
+    managerMember,
+    org,
+  );
+  const expanded = await expectJson<CipherList>(await list(manager, true));
+  expect(expanded.data.map((cipher) => cipher.id).sort()).toEqual(
+    [shared, hiddenCipher].sort(),
+  );
+  expect(expanded.data.find((cipher) => cipher.id === shared)).toMatchObject({
+    edit: true,
+    viewPassword: true,
+  });
+  await run(
+    "UPDATE org_members SET status = 'accepted' WHERE id = ?",
+    managerMember,
+  );
+  expect((await list(manager, true)).status).toBe(404);
+});
+
+test("runs official organization admin item operations without crossing vault boundaries", async () => {
+  const admin = h.authenticated(owner.accessToken);
+  const member = h.authenticated(manager.accessToken);
+  const item = (id: string, action = "admin") => `/api/ciphers/${id}/${action}`;
+  const createBody = { cipher: itemBody(), collectionIds: [] };
+  await run(
+    "UPDATE org_members SET access_all = 1 WHERE id = ?",
+    managerMember,
+  );
+  expect((await member.request(item(shared))).status).toBe(404);
+  expect((await member.json("/api/ciphers/admin", createBody)).status).toBe(
+    404,
+  );
+  expect(
+    (await member.request(item(shared, "delete-admin"), { method: "PUT" }))
+      .status,
+  ).toBe(404);
+  expect(
+    (
+      await admin.json("/api/ciphers/admin", {
+        ...createBody,
+        cipher: { ...createBody.cipher, encryptedFor: manager.userId },
+      })
+    ).status,
+  ).toBe(400);
+
+  const created = await expectJson<Cipher>(
+    await admin.json("/api/ciphers/admin", createBody),
+  );
+  expect(created).toMatchObject({ object: "cipherMini", collectionIds: [] });
+  const assigned = await expectJson<Cipher>(
+    await admin.json(
+      item(created.id, "collections-admin"),
+      { collectionIds: [allowed] },
+      { method: "PUT" },
+    ),
+  );
+  expect(assigned).toMatchObject({
+    object: "cipherMiniDetails",
+    collectionIds: [allowed],
+  });
+  const edited = await expectJson<Cipher>(
+    await admin.json(
+      item(created.id),
+      { ...itemBody(), name: "encrypted-change" },
+      { method: "PUT" },
+    ),
+  );
+  expect(edited).toMatchObject({
+    object: "cipherMini",
+    name: "encrypted-change",
+    collectionIds: [allowed],
+  });
+  const details = await expectJson<Cipher>(
+    await admin.request(item(created.id)),
+  );
+  expect(details).toMatchObject({
+    object: "cipherMiniDetails",
+    collectionIds: [allowed],
+  });
+
+  const attachment = crypto.randomUUID();
+  await run(
+    "INSERT INTO attachments (id,cipher_id,file_name,size,size_name,storage_key,created_at) VALUES (?,?,?,3,'3 B',?,1)",
+    attachment,
+    created.id,
+    "encrypted-name",
+    "test-attachment-object",
+  );
+  const attachmentPath = item(created.id, `attachment/${attachment}/admin`);
+  expect((await member.request(attachmentPath)).status).toBe(404);
+  const download = await expectJson<{ url: string }>(
+    await admin.request(attachmentPath),
+  );
+  expect(new URL(download.url).pathname).toBe(
+    "/api/ciphers/attachment/download",
+  );
+  expect(
+    await expectJson<{ cipher: Cipher }>(
+      await admin.request(attachmentPath, { method: "DELETE" }),
+    ),
+  ).toMatchObject({
+    object: "deleteAttachment",
+    cipher: { id: created.id, attachments: [] },
+  });
+
+  expect(
+    (await admin.request(item(created.id, "delete-admin"), { method: "PUT" }))
+      .status,
+  ).toBe(200);
+  expect(
+    await expectJson<Cipher>(
+      await admin.request(item(created.id, "restore-admin"), { method: "PUT" }),
+    ),
+  ).toMatchObject({ object: "cipherMini", deletedDate: null });
+
+  const privateCipher = await expectJson<Cipher>(
+    await admin.json("/api/ciphers", { type: 1, name: "private" }),
+  );
+  expect((await admin.request(item(privateCipher.id))).status).toBe(404);
+  const batch = (action: string, ids: string[], method = "PUT") =>
+    admin.json(
+      `/api/ciphers/${action}`,
+      { organizationId: org, ids },
+      { method },
+    );
+  expect(
+    (await batch("delete-admin", [created.id, privateCipher.id])).status,
+  ).toBe(404);
+  expect(
+    await expectJson<Cipher>(await admin.request(item(created.id))),
+  ).toMatchObject({ deletedDate: null });
+  const ids = [created.id, shared];
+  expect((await batch("delete-admin", ids)).status).toBe(200);
+  const restored = await expectJson<{ data: Cipher[] }>(
+    await batch("restore-admin", ids),
+  );
+  expect(restored.data.map((cipher) => cipher.id).sort()).toEqual(
+    [...ids].sort(),
+  );
+  expect(
+    restored.data.every(
+      (cipher) =>
+        (cipher as Cipher & { deletedDate: unknown }).deletedDate === null,
+    ),
+  ).toBe(true);
+  expect((await batch("admin", ids, "DELETE")).status).toBe(200);
+  expect((await admin.request(item(created.id))).status).toBe(404);
+  expect((await admin.request(item(shared))).status).toBe(404);
+  expect((await admin.request(`/api/ciphers/${privateCipher.id}`)).status).toBe(
+    200,
+  );
+});
+
+test("publishes organization attachments only for the reserving member with a current writable grant", async () => {
+  const editor = h.authenticated(manager.accessToken);
+  const admin = h.authenticated(owner.accessToken);
+  await run(
+    "UPDATE org_members SET role = 'member' WHERE id = ?",
+    managerMember,
+  );
+  await run(
+    "UPDATE collection_members SET read_only = 0 WHERE org_member_id = ?",
+    managerMember,
+  );
+  await run(
+    "INSERT INTO cipher_collections (cipher_id, collection_id, org_id) VALUES (?, ?, ?)",
+    shared,
+    hidden,
+    org,
+  );
+  const path = `/api/ciphers/${shared}/attachment`;
+  const reserve = () =>
+    editor
+      .json(`${path}/v2`, {
+        fileName: "encrypted-file-name",
+        key: "encrypted-file-key",
+        fileSize: 3,
+      })
+      .then((response) =>
+        expectJson<{ attachmentId: string; url: string }>(response),
+      );
+  const upload = (url: string) =>
+    h.request(url, { method: "POST", body: new Uint8Array([1, 2, 3]) });
+  const reservation = await reserve();
+  expect(
+    (await admin.request(`${path}/${reservation.attachmentId}/renew`)).status,
+  ).toBe(404);
+  expect(
+    (
+      await admin.request(`${path}/${reservation.attachmentId}`, {
+        method: "POST",
+        body: new Uint8Array([1, 2, 3]),
+      })
+    ).status,
+  ).toBe(409);
+  expect((await upload(reservation.url)).status).toBe(201);
+  expect((await upload(reservation.url)).status).toBe(201);
+
+  const second = await reserve();
+  const put = h.bindings.ATTACHMENTS_R2.put.bind(h.bindings.ATTACHMENTS_R2);
+  vi.spyOn(h.bindings.ATTACHMENTS_R2, "put").mockImplementationOnce(
+    async (...args) => {
+      const object = await put(...args);
+      await run(
+        "UPDATE collection_members SET read_only = 1 WHERE org_member_id = ?",
+        managerMember,
+      );
+      return object;
+    },
+  );
+  expect((await upload(second.url)).status).toBe(409);
+  const cleanup = await h.database
+    .prepare(
+      "SELECT object_key FROM blob_gc_queue WHERE instr(object_key, ?) = 1",
+    )
+    .bind(`attachments/${shared}/${second.attachmentId}.`)
+    .first<{ object_key: string }>();
+  expect(cleanup?.object_key).toBeTruthy();
+  expect((await editor.request(`${path}/${second.attachmentId}`)).status).toBe(
+    404,
+  );
+  expect((await upload(second.url)).status).toBe(404);
+  await run(
+    "UPDATE collection_members SET read_only = 0 WHERE org_member_id = ?",
+    managerMember,
+  );
+  expect((await upload(second.url)).status).toBe(201);
+
+  const third = await reserve();
+  await run(
+    "UPDATE users SET security_stamp = ? WHERE id = ?",
+    crypto.randomUUID(),
+    manager.userId,
+  );
+  expect((await upload(third.url)).status).toBe(404);
+});
+
+test("keeps attachments decryptable when an organization item changes its key", async () => {
+  const admin = h.authenticated(owner.accessToken);
+  const path = `/api/ciphers/${shared}`;
+  const orgKey = randomBytes(64);
+  const itemKey = randomBytes(64);
+  const fileKey = randomBytes(64);
+  const fileName = Buffer.from("attachment.txt");
+  const wrappedItemKey = encrypt(itemKey, orgKey);
+  const pending = await expectJson<{ attachmentId: string; url: string }>(
+    await admin.json(`${path}/attachment/v2`, {
+      adminRequest: true,
+      fileName: encrypt(fileName, orgKey),
+      key: encrypt(fileKey, orgKey),
+      fileSize: 3,
+    }),
+  );
+  const edit = (body: Record<string, unknown> = {}) =>
+    admin.json(`${path}/admin`, { ...itemBody(), ...body }, { method: "PUT" });
+  expect((await edit()).status).toBe(200);
+  expect((await edit({ key: wrappedItemKey })).status).toBe(409);
+
+  const executeBatch = D1Dialect.prototype.batch;
+  let published = false;
+  const batch = vi
+    .spyOn(D1Dialect.prototype, "batch")
+    .mockImplementation(async function (this: D1Dialect, queries) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (
+        !published &&
+        statement?.sql.startsWith('update "ciphers"') &&
+        statement.parameters.includes(wrappedItemKey)
+      ) {
+        published = true;
+        const result = await h.request(pending.url, {
+          method: "POST",
+          body: new Uint8Array([1, 2, 3]),
+        });
+        expect(result.status).toBe(201);
+      }
+      return executeBatch.call(this, queries);
+    });
+  try {
+    expect((await edit({ key: wrappedItemKey })).status).toBe(409);
+    expect(published).toBe(true);
+  } finally {
+    batch.mockRestore();
+  }
+  expect((await edit({ key: wrappedItemKey })).status).toBe(400);
+  const rotated = await expectJson<Cipher & { key: string }>(
+    await edit({
+      key: wrappedItemKey,
+      attachments2: {
+        [pending.attachmentId]: {
+          fileName: encrypt(fileName, itemKey),
+          key: encrypt(fileKey, itemKey),
+        },
+      },
+    }),
+  );
+  const storedItemKey = decrypt(rotated.key, orgKey);
+  expect(storedItemKey).toEqual(itemKey);
+  expect(rotated.attachments).toHaveLength(1);
+  const [attachment] = rotated.attachments;
+  expect(attachment.id).toBe(pending.attachmentId);
+  expect(decrypt(attachment.fileName, storedItemKey)).toEqual(fileName);
+  expect(decrypt(attachment.key, storedItemKey)).toEqual(fileKey);
+});
+
+test("rechecks collection, administrator and device permissions when downloading attachments", async () => {
+  const attachmentId = crypto.randomUUID();
+  const objectKey = `attachments/${shared}/${attachmentId}.test`;
+  const contents = new Uint8Array([1, 2, 3]);
+  h.r2Values.set(objectKey, contents);
+  await run(
+    "INSERT INTO attachments (id,cipher_id,file_name,size,size_name,storage_key,created_at) VALUES (?,?,?,3,'3 B',?,1)",
+    attachmentId,
+    shared,
+    "encrypted-file-name",
+    objectKey,
+  );
+  const path = `/api/ciphers/${shared}/attachment/${attachmentId}`;
+  const ownerClient = h.authenticated(owner.accessToken);
+  const memberClient = h.authenticated(manager.accessToken);
+  const ownerUrl = await expectJson<{ url: string }>(
+    await ownerClient.request(path),
+  );
+  const adminUrl = await expectJson<{ url: string }>(
+    await ownerClient.request(`${path}/admin`),
+  );
+  const memberUrl = await expectJson<{ url: string }>(
+    await memberClient.request(path),
+  );
+  for (const { url } of [ownerUrl, adminUrl, memberUrl]) {
+    const response = await h.request(url);
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(contents);
+  }
+  // A read-only member can download until their last grant is removed.
+  await run(
+    "DELETE FROM collection_members WHERE collection_id = ? AND org_member_id = ?",
+    allowed,
+    managerMember,
+  );
+  expect((await h.request(memberUrl.url)).status).toBe(404);
+  await run(
+    "INSERT INTO collection_members (collection_id,org_member_id,org_id,read_only,hide_passwords) VALUES (?,?,?,1,1)",
+    allowed,
+    managerMember,
+    org,
+  );
+  expect((await h.request(memberUrl.url)).status).toBe(200);
+  const device = await h.database
+    .prepare(
+      "SELECT id FROM devices WHERE user_id = ? AND device_identifier = ?",
+    )
+    .bind(manager.userId, `backup-${manager.userId}`)
+    .first<{ id: string }>();
+  if (!device) throw new Error("The reader must have a registered device");
+  expect(
+    (
+      await memberClient.request(`/api/devices/${device.id}`, {
+        method: "DELETE",
+      })
+    ).status,
+  ).toBe(200);
+  expect((await h.request(memberUrl.url)).status).toBe(404);
+
+  await run(
+    "UPDATE org_members SET role = 'member' WHERE org_id = ? AND user_id = ?",
+    org,
+    owner.userId,
+  );
+  expect((await h.request(adminUrl.url)).status).toBe(404);
+  expect((await h.request(ownerUrl.url)).status).toBe(200);
+  await run(
+    "UPDATE users SET security_stamp = ? WHERE id = ?",
+    crypto.randomUUID(),
+    owner.userId,
+  );
+  expect((await h.request(ownerUrl.url)).status).toBe(404);
+});
+
+test("requires a confirmed full-access administrator to purge an organization", async () => {
+  const purge = (account: Account) =>
+    h
+      .authenticated(account.accessToken)
+      .json(`/api/ciphers/purge?organizationId=${org}`, {
+        masterPasswordHash: "sharing-password-hash",
+      });
+  await run(
+    "UPDATE org_members SET access_all = 1 WHERE id = ?",
+    managerMember,
+  );
+  expect((await purge(manager)).status).toBe(404);
+  expect(
+    (await h.authenticated(owner.accessToken).request(`/api/ciphers/${shared}`))
+      .status,
+  ).toBe(200);
+  expect((await purge(owner)).status).toBe(200);
+  expect(
+    (await h.authenticated(owner.accessToken).request(`/api/ciphers/${shared}`))
+      .status,
+  ).toBe(404);
+  expect(
+    (
+      await h
+        .authenticated(owner.accessToken)
+        .request(`/api/ciphers/${owner.cipherId}`)
+    ).status,
+  ).toBe(200);
+});
+
+test("rechecks administrator authority in the same batch as a bulk mutation", async () => {
+  const executeBatch = D1Dialect.prototype.batch;
+  let revoked = false;
+  vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+    this: D1Dialect,
+    queries,
+  ) {
+    const first = queries[0];
+    const statement = first && ("sql" in first ? first : first.compile());
+    if (!revoked && statement && /^update "ciphers"/i.test(statement.sql)) {
+      revoked = true;
+      await run(
+        "UPDATE org_members SET access_all = 0 WHERE user_id = ? AND org_id = ?",
+        owner.userId,
+        org,
+      );
+    }
+    return executeBatch.call(this, queries);
+  });
+  const admin = h.authenticated(owner.accessToken);
+  const denied = await admin.json(
+    "/api/ciphers/delete-admin",
+    { organizationId: org, ids: [shared] },
+    { method: "PUT" },
+  );
+  expect(revoked).toBe(true);
+  expect(denied.status).toBe(409);
+  const row = await h.database
+    .prepare("SELECT deleted_at, mutation_token FROM ciphers WHERE id = ?")
+    .bind(shared)
+    .first();
+  expect(row).toEqual({ deleted_at: null, mutation_token: null });
+});
+
+test.each(["edit", "trash", "restore", "delete"] as const)(
+  "checks current collection write access before committing a shared item %s",
+  async (operation) => {
+    const client = h.authenticated(manager.accessToken);
+    const path = `/api/ciphers/${shared}`;
+    await run(
+      "UPDATE collection_members SET read_only=0 WHERE org_member_id=?",
+      managerMember,
+    );
+    if (operation === "restore") {
+      await run(
+        "UPDATE ciphers SET deleted_at=1, purge_after=? WHERE id=?",
+        Math.floor(Date.now() / 1000) + 3600,
+        shared,
+      );
+    }
+    const readState = () =>
+      h.database
+        .prepare(
+          "SELECT name, deleted_at, purge_after, updated_at FROM ciphers WHERE id=?",
+        )
+        .bind(shared)
+        .first();
+    const before = await readState();
+    const revision = async () =>
+      expectJson<number>(await client.request("/api/accounts/revision-date"));
+    const beforeRevision = await revision();
+
+    const executeBatch = D1Dialect.prototype.batch;
+    let changedGrant = false;
+    vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+      this: D1Dialect,
+      queries,
+    ) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (
+        !changedGrant &&
+        statement &&
+        /^update "ciphers"/i.test(statement.sql)
+      ) {
+        changedGrant = true;
+        await run(
+          "UPDATE collection_members SET read_only=1 WHERE org_member_id=?",
+          managerMember,
+        );
+      }
+      return executeBatch.call(this, queries);
+    });
+
+    const mutation = {
+      edit: () => client.json(path, itemBody(), { method: "PUT" }),
+      trash: () => client.request(`${path}/delete`, { method: "PUT" }),
+      restore: () => client.request(`${path}/restore`, { method: "PUT" }),
+      delete: () => client.request(path, { method: "DELETE" }),
+    };
+    expect((await mutation[operation]()).status).toBe(409);
+    expect(changedGrant).toBe(true);
+    expect(await readState()).toEqual(before);
+    expect(await revision()).toBe(beforeRevision);
+  },
+);
+
+test.each(["create", "share", "share-many"] as const)(
+  "checks every destination collection before committing %s",
+  async (operation) => {
+    const client = h.authenticated(manager.accessToken);
+    await run(
+      "UPDATE collection_members SET read_only=0 WHERE org_member_id=?",
+      managerMember,
+    );
+    await run(
+      "INSERT INTO collection_members (collection_id, org_member_id, org_id, read_only, hide_passwords) VALUES (?, ?, ?, 0, 0)",
+      hidden,
+      managerMember,
+      org,
+    );
+    const unrelated = crypto.randomUUID();
+    await run(
+      "INSERT INTO collections (id,org_id,name,created_at,updated_at) VALUES (?,?,'unrelated-collection',1,1)",
+      unrelated,
+      org,
+    );
+    await run(
+      "INSERT INTO collection_members (collection_id,org_member_id,org_id,read_only,hide_passwords) VALUES (?,?,?,0,0)",
+      unrelated,
+      managerMember,
+      org,
+    );
+    const ids = [manager.cipherId];
+    if (operation === "share-many") {
+      const second = await expectJson<{ id: string }>(
+        await client.json("/api/ciphers", { type: 2, name: "second-personal-note" }),
+      );
+      ids.push(second.id);
+    }
+    const personalRows = () =>
+      h.database.prepare(
+        "SELECT id, user_id, org_id, name, mutation_token FROM ciphers WHERE user_id=? ORDER BY id",
+      ).bind(manager.userId).all();
+    const before = (await personalRows()).results;
+    const accountRevision = async () => expectJson<number>(
+      await client.request("/api/accounts/revision-date"),
+    );
+    const revision = await accountRevision();
+
+    const executeBatch = D1Dialect.prototype.batch;
+    let changedGrant = false;
+    vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+      this: D1Dialect,
+      queries,
+    ) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (!changedGrant && statement && /^(update|insert into) "ciphers"/i.test(statement.sql)) {
+        changedGrant = true;
+        await run(
+          "UPDATE collection_members SET read_only=1 WHERE org_member_id=? AND collection_id=?",
+          managerMember,
+          hidden,
+        );
+      }
+      return executeBatch.call(this, queries);
+    });
+
+    const cipher = itemBody();
+    const collectionIds = [allowed, hidden];
+    const request = {
+      create: () => client.json("/api/ciphers", { ...cipher, collectionIds }),
+      share: () => client.json(
+        `/api/ciphers/${ids[0]}/share`,
+        { cipher, collectionIds },
+        { method: "PUT" },
+      ),
+      "share-many": () => client.json(
+        "/api/ciphers/share",
+        { ciphers: ids.map((id) => ({ ...cipher, id })), collectionIds },
+        { method: "PUT" },
+      ),
+    };
+    expect((await request[operation]()).status).toBe(409);
+    expect(changedGrant).toBe(true);
+    expect((await personalRows()).results).toEqual(before);
+    expect(await accountRevision()).toBe(revision);
+    const shared = await h.database
+      .prepare("SELECT COUNT(*) AS count FROM ciphers WHERE org_id=?")
+      .bind(org)
+      .first<{ count: number }>();
+    expect(shared?.count).toBe(1);
+  },
+);
+
+test.each([
+  ["single", "source-read-only"],
+  ["single", "destination-read-only"],
+  ["bulk", "source-hidden"],
+  ["bulk", "destination-removed"],
+] as const)(
+  "keeps the original collection links on a %s assignment when permissions change (%s)",
+  async (mode, permissionChange) => {
+    const client = h.authenticated(manager.accessToken);
+    const bulk = mode === "bulk";
+    const destination = crypto.randomUUID();
+    await run(
+      "INSERT INTO collections (id, org_id, name, created_at, updated_at) VALUES (?, ?, 'encrypted-destination', 1, 1)",
+      destination,
+      org,
+    );
+    await run(
+      "UPDATE collection_members SET read_only=0, hide_passwords=0 WHERE org_member_id=?",
+      managerMember,
+    );
+    await run(
+      "INSERT INTO collection_members (collection_id, org_member_id, org_id, read_only, hide_passwords) VALUES (?, ?, ?, 0, 0)",
+      destination,
+      managerMember,
+      org,
+    );
+    const ids = [shared];
+    if (bulk) {
+      const second = crypto.randomUUID();
+      await run(
+        "INSERT INTO ciphers (id,org_id,type,name,data,created_at,updated_at) VALUES (?,?,1,'encrypted-second','{}',1,1)",
+        second,
+        org,
+      );
+      await run(
+        "INSERT INTO cipher_collections (cipher_id,collection_id,org_id) VALUES (?,?,?)",
+        second,
+        hidden,
+        org,
+      );
+      await run(
+        "INSERT INTO collection_members (collection_id,org_member_id,org_id,read_only,hide_passwords) VALUES (?,?,?,0,0)",
+        hidden,
+        managerMember,
+        org,
+      );
+      ids.push(second);
+    }
+    const links = async () =>
+      (await h.database
+        .prepare(
+          "SELECT cipher_id, collection_id FROM cipher_collections WHERE org_id=? ORDER BY cipher_id, collection_id",
+        )
+        .bind(org)
+        .all()).results;
+    const before = await links();
+
+    const reviseAccess = {
+      "source-read-only": () => run(
+        "UPDATE collection_members SET read_only=1 WHERE org_member_id=? AND collection_id=?",
+        managerMember,
+        allowed,
+      ),
+      "destination-read-only": () => run(
+        "UPDATE collection_members SET read_only=1 WHERE org_member_id=? AND collection_id=?",
+        managerMember,
+        destination,
+      ),
+      "source-hidden": () => run(
+        "UPDATE collection_members SET hide_passwords=1 WHERE org_member_id=? AND collection_id=?",
+        managerMember,
+        hidden,
+      ),
+      "destination-removed": () => run("DELETE FROM collections WHERE id=?", destination),
+    };
+    const executeBatch = D1Dialect.prototype.batch;
+    let changed = false;
+    vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+      this: D1Dialect,
+      queries,
+    ) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (!changed && statement && /^update "ciphers"/i.test(statement.sql)) {
+        changed = true;
+        await reviseAccess[permissionChange]();
+      }
+      return executeBatch.call(this, queries);
+    });
+
+    const response = bulk
+      ? await client.json("/api/ciphers/bulk-collections", {
+          organizationId: org,
+          cipherIds: ids,
+          collectionIds: [destination],
+          removeCollections: false,
+        })
+      : await client.json(`/api/ciphers/${shared}/collections_v2`, {
+          collectionIds: [destination],
+        }, { method: "PUT" });
+    expect(response.status).toBe(409);
+    expect(changed).toBe(true);
+    expect(await links()).toEqual(before);
+  },
+);
+
 test.each([0, 1])(
   "manager with accessAll=%i cannot administer members",
   async (accessAll) => {
@@ -221,7 +1389,7 @@ test.each(["collections", "collections_v2"])(
   "removing the last visible collection through %s reports success, not a conflict",
   async (endpoint) => {
     await run(
-      "UPDATE collection_members SET read_only=0 WHERE collection_id=? AND org_member_id=?",
+      "UPDATE collection_members SET read_only=0, hide_passwords=0 WHERE collection_id=? AND org_member_id=?",
       allowed,
       managerMember,
     );
@@ -241,9 +1409,7 @@ test.each(["collections", "collections_v2"])(
       .bind(shared)
       .all<{ collection_id: string }>();
     expect(links.results).toHaveLength(0);
-    expect(
-      (await client.request(`/api/ciphers/${shared}`)).status,
-    ).toBe(404);
+    expect((await client.request(`/api/ciphers/${shared}`)).status).toBe(404);
   },
 );
 
@@ -393,7 +1559,7 @@ async function share(bulk: boolean, cipher: Record<string, unknown>) {
 }
 
 test.each([false, true])(
-  "pending attachment uploads block sharing (bulk=%s)",
+  "pending attachment uploads block sharing until they expire (bulk=%s)",
   async (bulk) => {
     await run(
       "INSERT INTO attachment_uploads (id,cipher_id,file_name,size,key,created_at,expires_at) VALUES (?,?,'upload-name',1,'upload-key',1,9999999999999)",
@@ -407,6 +1573,11 @@ test.each([false, true])(
         .bind(owner.cipherId)
         .first(),
     ).toMatchObject({ org_id: null });
+    await run(
+      "UPDATE attachment_uploads SET expires_at = 2 WHERE cipher_id = ?",
+      owner.cipherId,
+    );
+    expect((await share(bulk, itemBody())).status).toBe(200);
   },
 );
 
@@ -414,6 +1585,13 @@ test.each([false, true])(
   "sharing (bulk=%s) persists attachment metadata without echoing request-only fields",
   async (bulk) => {
     const id = await attachment();
+    await run(
+      `INSERT INTO collection_members (collection_id,org_member_id,org_id,read_only,hide_passwords)
+       SELECT ?, id, org_id, 0, 0 FROM org_members WHERE user_id=? AND org_id=?`,
+      hidden,
+      owner.userId,
+      org,
+    );
     expect(
       (await share(bulk, { ...itemBody(), attachments2: { [id]: metadata } }))
         .status,

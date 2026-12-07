@@ -79,6 +79,7 @@ export interface BackupPayload {
     organizations?: SqlRow[];
     org_members?: SqlRow[];
     emergency_access?: SqlRow[];
+    emergency_access_invitations?: SqlRow[];
     collections?: SqlRow[];
     collection_members?: SqlRow[];
     folders: SqlRow[];
@@ -152,6 +153,7 @@ const BACKUP_DB_TABLES = [
   "organizations",
   "org_members",
   "emergency_access",
+  "emergency_access_invitations",
   "collections",
   "collection_members",
   "folders",
@@ -509,6 +511,7 @@ export async function buildBackupArchive(
     organizationRows,
     orgMemberRows,
     emergencyAccessRows,
+    emergencyInvitationRows,
     collectionRows,
     collectionMemberRows,
     folderRows,
@@ -634,6 +637,7 @@ export async function buildBackupArchive(
       organizations: exportedOrganizationRows.length,
       org_members: exportedOrgMemberRows.length,
       emergency_access: emergencyAccessRows.length,
+      emergency_access_invitations: emergencyInvitationRows.length,
       collections: exportedCollectionRows.length,
       collection_members: collectionMemberRows.length,
       folders: exportedFolderRows.length,
@@ -677,6 +681,12 @@ export async function buildBackupArchive(
           organizations: exportedOrganizationRows,
           org_members: exportedOrgMemberRows,
           emergency_access: emergencyAccessRows,
+          emergency_access_invitations: emergencyInvitationRows.map((row) => ({
+            ...row,
+            code: String(row.id),
+            expires_at: 0,
+            sent_at: 0,
+          })),
           collections: exportedCollectionRows,
           collection_members: collectionMemberRows,
           folders: exportedFolderRows,

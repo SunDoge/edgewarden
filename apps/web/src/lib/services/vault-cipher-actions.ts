@@ -1,21 +1,21 @@
 import * as m from "#lib/paraglide/messages.js";
 import type { VaultEditorForm } from "#lib/services/vault-editor.ts";
 import {
-  archiveCipherApi,
   archiveCiphersApi,
   createCipherApi,
-  deleteCipherApi,
   deleteCiphersApi,
   hardDeleteCipherApi,
   hardDeleteCiphersApi,
-  restoreCipherApi,
   restoreCiphersApi,
-  unarchiveCipherApi,
   unarchiveCiphersApi,
   updateCipherApi,
   updateCipherCollectionsApi,
 } from "#lib/services/api-vault.ts";
-import { encryptCipher, rewrapCipherKey } from "#lib/services/cipher-crypto.ts";
+import {
+  encryptCipher,
+  encryptSealedCipher,
+  rewrapCipherKey,
+} from "#lib/services/cipher-crypto.ts";
 import { buildCipherPayload } from "#lib/services/cipher-draft.ts";
 import { vaultCipherToEditorForm } from "#lib/services/vault-editor.ts";
 import {
@@ -23,6 +23,7 @@ import {
   uploadVaultAttachment,
 } from "#lib/services/vault-attachments.ts";
 import type { VaultCipher } from "#lib/services/vault-types.ts";
+import type { CoseVaultKey, VaultSymmetricKey } from "./vault-v2-crypto";
 
 export type CipherOwnerKey = { encKey: Uint8Array; macKey: Uint8Array };
 export type CipherOwnerKeyResolver = (
@@ -43,77 +44,139 @@ export async function saveVaultCipher({
   isCreating,
   isEditing,
   resolveOwnerKey,
+  resolveVaultOwnerKey,
 }: {
   editor: VaultEditorForm;
   selectedItem: VaultCipher | null;
   isCreating: boolean;
   isEditing: boolean;
   resolveOwnerKey: CipherOwnerKeyResolver;
+  resolveVaultOwnerKey?: (
+    organizationId?: string | null,
+  ) => VaultSymmetricKey | null;
 }) {
-  const payload = buildCipherPayload(
-    {
-      type: editor.type,
-      name: editor.name,
-      notes: editor.notes,
-      favorite: editor.favorite,
-      folderId: editor.folderId,
-      login: {
-        username: editor.loginUsername,
-        password: editor.loginPassword,
-        uri: editor.loginUri,
-        uris: editor.loginUris,
-        totp: editor.loginTotp,
-      },
-      card: {
-        cardholderName: editor.cardholderName,
-        number: editor.cardNumber,
-      },
-      identity: {
-        firstName: editor.firstName,
-        lastName: editor.lastName,
-        number: editor.identityNumber,
-      },
-      customFields: editor.customFields,
-      extraData: editor.extraData,
-    },
-    selectedItem,
-    isEditing,
-  );
-  if (editor.organizationId && !editor.collectionIds.length) {
+  const restricted = isEditing && selectedItem?.hidePasswords;
+  const payload = restricted
+    ? {
+        type: selectedItem.type,
+        name: editor.name.trim(),
+        notes: editor.notes.trim() || null,
+        favorite: editor.favorite,
+        folderId: selectedItem.folderId,
+        login: selectedItem.login,
+        card: selectedItem.card,
+        identity: selectedItem.identity,
+        secureNote: selectedItem.secureNote,
+        sshKey: selectedItem.sshKey,
+        bankAccount: selectedItem.bankAccount,
+        driversLicense: selectedItem.driversLicense,
+        passport: selectedItem.passport,
+        fields: selectedItem.fields,
+        passwordHistory: selectedItem.passwordHistory,
+      }
+    : buildCipherPayload(
+        {
+          type: editor.type,
+          name: editor.name,
+          notes: editor.notes,
+          favorite: editor.favorite,
+          folderId: editor.folderId,
+          login: {
+            username: editor.loginUsername,
+            password: editor.loginPassword,
+            uri: editor.loginUri,
+            uris: editor.loginUris,
+            totp: editor.loginTotp,
+          },
+          card: {
+            cardholderName: editor.cardholderName,
+            number: editor.cardNumber,
+          },
+          identity: {
+            firstName: editor.firstName,
+            lastName: editor.lastName,
+            number: editor.identityNumber,
+          },
+          customFields: editor.customFields,
+          extraData: editor.extraData,
+        },
+        selectedItem,
+        isEditing,
+      );
+  const organizationId = restricted
+    ? selectedItem.organizationId
+    : editor.organizationId;
+  const collectionIds = restricted
+    ? selectedItem.collectionIds
+    : editor.collectionIds;
+  const ownershipChanged =
+    Boolean(selectedItem) &&
+    (selectedItem?.organizationId ?? null) !== organizationId;
+  if (!payload.name) throw new Error(m.ui_name_is_required());
+  if (
+    organizationId &&
+    !collectionIds.length &&
+    (isCreating || ownershipChanged)
+  ) {
     throw new Error(
       m.ui_select_at_least_one_collection_for_an_organization_item(),
     );
   }
-  const ownerKey = resolveOwnerKey(editor.organizationId);
-  if (!ownerKey)
+  const v2AwareOwner = resolveVaultOwnerKey?.(organizationId);
+  const v2AwareSource =
+    selectedItem && resolveVaultOwnerKey?.(selectedItem.organizationId);
+  if (selectedItem?.readOnly)
+    throw new Error(m.ui_this_organization_item_is_read_only());
+  const destination = {
+    ...payload,
+    reprompt: restricted ? selectedItem.reprompt : editor.reprompt ? 1 : 0,
+    key: selectedItem?.key ?? null,
+    folderId: organizationId && ownershipChanged ? null : payload.folderId,
+    organizationId,
+    collectionIds: organizationId ? collectionIds : [],
+  };
+  const useSealed =
+    v2AwareOwner &&
+    (v2AwareOwner.algorithm !== "legacy" ||
+      Boolean(selectedItem?.data) ||
+      (v2AwareSource && v2AwareSource.algorithm !== "legacy"));
+  const ownerKey = resolveOwnerKey(organizationId);
+  if (!useSealed && !ownerKey)
     throw new Error(m.ui_keys_are_not_ready_unlock_your_vault_again());
-  const ownershipChanged =
-    Boolean(selectedItem) &&
-    (selectedItem?.organizationId ?? null) !== editor.organizationId;
-  if (ownershipChanged && selectedItem?.key) {
+  if (!useSealed && ownershipChanged && selectedItem?.key) {
     const sourceOwnerKey = resolveOwnerKey(selectedItem.organizationId);
     if (!sourceOwnerKey)
       throw new Error(m.ui_the_original_owner_s_key_is_unavailable());
-    payload.key = await rewrapCipherKey(
+    destination.key = await rewrapCipherKey(
       selectedItem.key,
       sourceOwnerKey.encKey,
       sourceOwnerKey.macKey,
-      ownerKey.encKey,
-      ownerKey.macKey,
+      ownerKey!.encKey,
+      ownerKey!.macKey,
     );
   }
-  const encryptedPayload = await encryptCipher(
-    {
-      ...payload,
-      folderId: editor.organizationId ? null : payload.folderId,
-      organizationId: editor.organizationId,
-      collectionIds: editor.organizationId ? editor.collectionIds : [],
-    },
-    ownerKey.encKey,
-    ownerKey.macKey,
-  );
+  if (useSealed && selectedItem?.key && !v2AwareSource)
+    throw new Error(m.ui_the_original_owner_s_key_is_unavailable());
+  const encryptedPayload = useSealed
+    ? await encryptSealedCipher(
+        destination,
+        v2AwareOwner,
+        selectedItem && v2AwareSource
+          ? {
+              cipher: selectedItem,
+              owner: ownershipChanged ? v2AwareSource : v2AwareOwner,
+            }
+          : undefined,
+      )
+    : await encryptCipher(destination, ownerKey!.encKey, ownerKey!.macKey, {
+        preserveUnkeyed: Boolean(
+          selectedItem?.attachments?.length && !ownershipChanged,
+        ),
+      });
   if (isCreating) return createCipherApi(encryptedPayload);
   if (isEditing && selectedItem) {
+    if (restricted && !useSealed)
+      encryptedPayload.lastKnownRevisionDate = selectedItem.revisionDate;
     const saved = await updateCipherApi(selectedItem.id, encryptedPayload);
     // The update endpoint leaves organization collection links untouched, so
     // assignment edits go through the dedicated collections endpoint. The
@@ -122,9 +185,9 @@ export async function saveVaultCipher({
     if (
       !ownershipChanged &&
       selectedItem.organizationId &&
-      !sameCollectionIds(selectedItem.collectionIds ?? [], editor.collectionIds)
+      !sameCollectionIds(selectedItem.collectionIds ?? [], collectionIds)
     ) {
-      await updateCipherCollectionsApi(selectedItem.id, editor.collectionIds);
+      await updateCipherCollectionsApi(selectedItem.id, collectionIds);
     }
     return saved;
   }
@@ -142,7 +205,7 @@ function sameCollectionIds(
 
 export async function cloneVaultCipherToPersonal(
   item: VaultCipher,
-  personalKeys: CipherOwnerKey,
+  personalKeys: CipherOwnerKey | CoseVaultKey,
 ) {
   const editor = vaultCipherToEditorForm(item);
   const payload = buildCipherPayload(
@@ -174,17 +237,18 @@ export async function cloneVaultCipherToPersonal(
     item,
     false,
   );
-  const encrypted = await encryptCipher(
-    {
-      ...payload,
-      key: null,
-      folderId: null,
-      organizationId: null,
-      collectionIds: [],
-    },
-    personalKeys.encKey,
-    personalKeys.macKey,
-  );
+  const personal = {
+    ...payload,
+    reprompt: item.reprompt,
+    key: null,
+    folderId: null,
+    organizationId: null,
+    collectionIds: [],
+  };
+  const encrypted =
+    "algorithm" in personalKeys
+      ? await encryptSealedCipher(personal, personalKeys)
+      : await encryptCipher(personal, personalKeys.encKey, personalKeys.macKey);
   const created = await createCipherApi(encrypted);
   try {
     for (const attachment of item.attachments ?? []) {
@@ -206,24 +270,7 @@ export async function cloneVaultCipherToPersonal(
   return created;
 }
 
-export async function updateEncryptedVaultCipher(
-  item: VaultCipher,
-  changes: Record<string, unknown>,
-  resolveOwnerKey: CipherOwnerKeyResolver,
-) {
-  if (item.readOnly)
-    throw new Error(m.ui_this_organization_item_is_read_only());
-  const ownerKey = resolveOwnerKey(item.organizationId);
-  if (!ownerKey) throw new Error(m.ui_vault_key_is_unavailable());
-  const encrypted = await encryptCipher(
-    { ...item, ...changes },
-    ownerKey.encKey,
-    ownerKey.macKey,
-  );
-  return updateCipherApi(item.id, encrypted);
-}
-
-const bulkPersonalActions = {
+const bulkCipherActions = {
   delete: deleteCiphersApi,
   restore: restoreCiphersApi,
   permanent: hardDeleteCiphersApi,
@@ -231,26 +278,16 @@ const bulkPersonalActions = {
   unarchive: unarchiveCiphersApi,
 } satisfies Record<VaultBulkAction, (ids: string[]) => Promise<unknown>>;
 
-const singleCipherActions = {
-  delete: deleteCipherApi,
-  restore: restoreCipherApi,
-  permanent: hardDeleteCipherApi,
-  archive: archiveCipherApi,
-  unarchive: unarchiveCipherApi,
-} satisfies Record<VaultBulkAction, (id: string) => Promise<unknown>>;
-
 export async function applyVaultBulkAction(
   action: VaultBulkAction,
   items: VaultActionItem[],
 ) {
-  if (items.some((item) => item.readOnly)) {
+  if (
+    action !== "archive" &&
+    action !== "unarchive" &&
+    items.some((item) => item.readOnly)
+  ) {
     throw new Error(m.ui_the_selection_includes_read_only_organization_items());
   }
-  const personalIds = items
-    .filter((item) => !item.organizationId)
-    .map((item) => item.id);
-  if (personalIds.length) await bulkPersonalActions[action](personalIds);
-  for (const item of items.filter((cipher) => cipher.organizationId)) {
-    await singleCipherActions[action](item.id);
-  }
+  if (items.length) await bulkCipherActions[action](items.map(({ id }) => id));
 }

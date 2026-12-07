@@ -1,14 +1,25 @@
 import { vValidator } from "@hono/valibot-validator";
+import type { Context } from "hono";
+import { sql } from "kysely";
+import type { HonoEnv } from "../env";
 import { factory } from "../http/factory";
+import { redactedValidationHook } from "../middleware/validation";
 import {
+  AccountKeyInitializationSchema,
+  AccountActionVerificationSchema,
+  ChangeKdfSchema,
   ChangePasswordSchema,
-  SetKeysSchema,
   SetUserKeyIdSchema,
   SetVerifyDevicesSchema,
+  UpdateAvatarSchema,
   UpdateProfileSchema,
   VerifyPasswordSchema,
 } from "../schemas/accounts";
+import { isPasswordWrappedV2Key } from "../schemas/registration";
 import { rotateUserApiKey } from "../services/account-api-key";
+import { verifyAccountActionSecret } from "../services/account-action-verification";
+import { notifyAccountLogout } from "../services/account-logout";
+import { newDeviceVerificationEnabled } from "../services/login-email-codes";
 import {
   hashPasswordServer,
   invalidateUserCache,
@@ -37,18 +48,21 @@ function buildProfileResponse(
   user: NonNullable<Awaited<ReturnType<typeof usersDb.getUserById>>>,
   twoFactorPasskeys = 0,
   organizations: Array<Record<string, unknown>> = [],
+  newDeviceEmailAvailable = false,
 ) {
   return {
     id: user.id,
     name: user.name,
     email: user.email,
-    emailVerified: true,
+    emailVerified: user.email_verified === 1,
+    masterPasswordSalt: user.master_password_salt ?? user.email,
     premium: true,
     premiumFromOrganization: false,
     masterPasswordHint: user.master_password_hint,
     culture: "en-US",
     twoFactorEnabled:
       !!user.totp_secret ||
+      !!user.two_factor_email ||
       twoFactorPasskeys > 0 ||
       userYubicoPublicIds(user as any).length > 0,
     key: user.key,
@@ -58,13 +72,15 @@ function buildProfileResponse(
     securityStamp: user.security_stamp,
     forcePasswordReset: false,
     usesKeyConnector: false,
-    avatarColor: null,
+    avatarColor: user.avatar_color,
     kdf: user.kdf_type,
     kdfIterations: user.kdf_iterations,
     kdfMemory: user.kdf_memory ?? null,
     kdfParallelism: user.kdf_parallelism ?? null,
     creationDate: toIso(user.created_at),
     verifyDevices: user.verify_devices === 1,
+    newDeviceEmailAvailable,
+    twoFactorEmailEnabled: Boolean(user.two_factor_email),
     organizations,
     organizationsNew: organizations,
     providers: [],
@@ -108,7 +124,9 @@ export const listAccountOrganizations = factory.createHandlers(async (c) =>
   }),
 );
 
-function buildKeysResponse(user: Parameters<typeof buildAccountKeys>[0]) {
+function buildKeysResponse(
+  user: Parameters<typeof buildAccountKeys>[0] & { key: string },
+) {
   return {
     key: user.key,
     publicKey: user.public_key,
@@ -123,22 +141,28 @@ export const getKeys = factory.createHandlers(async (c) => {
   return c.json(buildKeysResponse(c.get("user")));
 });
 
+async function loadProfileResponse(
+  c: Context<HonoEnv>,
+  user: Parameters<typeof buildProfileResponse>[0],
+) {
+  const db = c.get("db");
+  const [count, organizations, newDeviceEmailAvailable] = await Promise.all([
+    webauthnDb.countAccountPasskeyCredentialsByUserId(db, user.id, "twoFactor"),
+    getProfileOrganizations(db, user.id),
+    newDeviceVerificationEnabled(db, c.env),
+  ]);
+  return buildProfileResponse(
+    user,
+    count,
+    organizations,
+    newDeviceEmailAvailable,
+  );
+}
+
 // GET /api/accounts/profile
-export const getProfile = factory.createHandlers(async (c) => {
-  const user = c.get("user");
-  const count = await webauthnDb.countAccountPasskeyCredentialsByUserId(
-    c.get("db"),
-    user.id,
-    "twoFactor",
-  );
-  return c.json(
-    buildProfileResponse(
-      user,
-      count,
-      await getProfileOrganizations(c.get("db"), user.id),
-    ),
-  );
-});
+export const getProfile = factory.createHandlers(async (c) =>
+  c.json(await loadProfileResponse(c, c.get("user"))),
+);
 
 // PUT /api/accounts/profile
 export const updateProfile = factory.createHandlers(
@@ -180,18 +204,39 @@ export const updateProfile = factory.createHandlers(
 
     const updated = await usersDb.getUserById(db, user.id);
     if (!updated) return errorResponse("Profile not found", 404);
-    const count = await webauthnDb.countAccountPasskeyCredentialsByUserId(
-      db,
-      user.id,
-      "twoFactor",
-    );
-    return c.json(
-      buildProfileResponse(
-        updated,
-        count,
-        await getProfileOrganizations(db, updated.id),
-      ),
-    );
+    return c.json(await loadProfileResponse(c, updated));
+  },
+);
+
+export const updateAvatar = factory.createHandlers(
+  vValidator("json", UpdateAvatarSchema),
+  async (c) => {
+    const { avatarColor } = c.req.valid("json");
+    const user = c.get("user");
+    const db = c.get("db");
+    const timestamp = now();
+    const [changed] = await c.get("dbDialect").batch([
+      db
+        .updateTable("users")
+        .set({
+          avatar_color: avatarColor,
+          updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
+        })
+        .where("id", "=", user.id)
+        .where("security_stamp", "=", user.security_stamp)
+        .where("status", "=", "active")
+        .where("deletion_requested_at", "is", null)
+        .returningAll(),
+      conditionalUserRevisionQuery(db, user.id, user.security_stamp, timestamp),
+    ]);
+    const updated = changed.rows[0];
+    if (!updated)
+      return c.json(
+        { message: "Profile was changed by another request.", Object: "error" },
+        409,
+      );
+    invalidateUserCache(user.id);
+    return c.json(await loadProfileResponse(c, updated));
   },
 );
 
@@ -219,83 +264,262 @@ export const setUserKeyId = factory.createHandlers(
 
 // POST /api/accounts/keys
 export const setKeys = factory.createHandlers(
-  vValidator("json", SetKeysSchema),
+  vValidator("json", AccountKeyInitializationSchema, redactedValidationHook),
   async (c) => {
     const body = c.req.valid("json");
     const user = c.get("user");
     const db = c.get("db");
+    const v2 = body.accountKeys;
+    const publicKey =
+      v2?.publicKeyEncryptionKeyPair.publicKey ?? body.publicKey;
+    const privateKey =
+      v2?.publicKeyEncryptionKeyPair.wrappedPrivateKey ??
+      body.encryptedPrivateKey;
+    if (!publicKey || !privateKey)
+      return errorResponse("Supply a complete account key pair.", 400);
+    if (v2 && !isPasswordWrappedV2Key(user.key))
+      return errorResponse(
+        "V2 initialization requires a password-wrapped user key.",
+        400,
+      );
 
-    let query = db
+    const state = {
+      public_key: publicKey,
+      private_key: privateKey,
+      signed_public_key: v2?.publicKeyEncryptionKeyPair.signedPublicKey ?? null,
+      security_state: v2?.securityState.securityState ?? null,
+      security_version: v2?.securityState.securityVersion ?? null,
+      signature_algorithm: v2?.signatureKeyPair.signatureAlgorithm ?? null,
+      wrapped_signing_key: v2?.signatureKeyPair.wrappedSigningKey ?? null,
+      verifying_key: v2?.signatureKeyPair.verifyingKey ?? null,
+      ...(v2 && body.userKeyId ? { user_key_id: body.userKeyId } : {}),
+    };
+    const timestamp = Math.max(now(), user.updated_at + 1);
+    const initializationId = crypto.randomUUID();
+    const initialize = db
       .updateTable("users")
       .set({
-        public_key: body.publicKey,
-        private_key: body.encryptedPrivateKey,
-        updated_at: now(),
+        ...state,
+        // Fence writes that began before the account acquired its key format.
+        account_key_rotation_id: initializationId,
+        updated_at: timestamp,
       })
-      .where("id", "=", user.id);
-    query = user.public_key
-      ? query.where("public_key", "=", user.public_key)
-      : query.where("public_key", "is", null);
-    query = user.private_key
-      ? query.where("private_key", "=", user.private_key)
-      : query.where("private_key", "is", null);
-    const changed = await query.executeTakeFirst();
-    if (changed.numUpdatedRows !== 1n)
-      return errorResponse(
-        "Account keys were changed by another request.",
-        409,
-      );
-    invalidateUserCache(user.id);
-    const updated = await usersDb.getUserById(db, user.id);
-    if (!updated) return errorResponse("Account not found", 404);
-    return c.json(buildKeysResponse(updated));
+      .where("id", "=", user.id)
+      .where("security_stamp", "=", user.security_stamp)
+      .where("status", "=", "active")
+      .where("deletion_requested_at", "is", null)
+      .where(
+        sql<boolean>`NULLIF(TRIM(public_key), '') IS NULL AND NULLIF(TRIM(private_key), '') IS NULL`,
+      )
+      .where("signature_algorithm", "is", null)
+      .where("signed_public_key", "is", null)
+      .where("security_state", "is", null)
+      .where("security_version", "is", null)
+      .where("verifying_key", "is", null)
+      .where("wrapped_signing_key", "is", null)
+      .$if(Boolean(v2 && body.userKeyId), (query) =>
+        query.where(
+          sql<boolean>`(user_key_id IS NULL OR user_key_id = ${body.userKeyId ?? null})`,
+        ),
+      )
+      // Initialization is not a V1-to-V2 conversion. Existing ciphertext or
+      // key grants must go through a key rotation that rewraps those records.
+      .$if(Boolean(v2), (query) =>
+        query.where(sql<boolean>`
+          NOT EXISTS (SELECT 1 FROM ciphers WHERE user_id = ${user.id})
+          AND NOT EXISTS (SELECT 1 FROM folders WHERE user_id = ${user.id})
+          AND NOT EXISTS (SELECT 1 FROM sends WHERE user_id = ${user.id})
+          AND NOT EXISTS (
+            SELECT 1 FROM org_members WHERE user_id = ${user.id} AND key IS NOT NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM emergency_access WHERE key_encrypted IS NOT NULL
+              AND (grantor_id = ${user.id} OR grantee_id = ${user.id})
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM devices WHERE user_id = ${user.id} AND encrypted_user_key IS NOT NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM webauthn_credentials WHERE user_id = ${user.id} AND encrypted_user_key IS NOT NULL
+          )
+        `),
+      )
+      .returningAll();
+    const [changed] = await c
+      .get("dbDialect")
+      .batch([
+        initialize,
+        conditionalUserRevisionQuery(
+          db,
+          user.id,
+          user.security_stamp,
+          timestamp,
+          initializationId,
+        ),
+      ]);
+    const initialized = changed.rows[0];
+    if (initialized) {
+      invalidateUserCache(user.id);
+      return c.json(buildKeysResponse(initialized));
+    }
+
+    // Accept a retry of the same request without touching its revision.
+    const current = await usersDb.getUserById(db, user.id);
+    if (
+      current?.security_stamp === user.security_stamp &&
+      Object.keys(state).every((field) => {
+        const key = field as keyof typeof state;
+        return state[key] === current[key];
+      })
+    )
+      return c.json(buildKeysResponse(current));
+    return errorResponse(
+      "Account keys already exist or must be changed through key rotation.",
+      409,
+    );
   },
 );
 
-// POST /api/accounts/password (change password)
+async function rewrapMasterPasswordKey(
+  c: Context<HonoEnv>,
+  data: {
+    currentHash: string;
+    newHash: string;
+    key: string;
+    hint?: string | null;
+    kdf?: {
+      kdfType: number;
+      iterations: number;
+      memory?: number | null;
+      parallelism?: number | null;
+    };
+  },
+): Promise<Response> {
+  const user = c.get("user");
+  const db = c.get("db");
+
+  const valid = await verifyPassword(
+    data.currentHash,
+    user.master_password_hash,
+    user.email,
+  );
+  if (!valid) return errorResponse("Current password is incorrect.", 400);
+
+  const newHash = await hashPasswordServer(data.newHash, user.email);
+  const newStamp = crypto.randomUUID();
+
+  const ts = now();
+  const [updated] = await c.get("dbDialect").batch([
+    db
+      .updateTable("users")
+      .set({
+        master_password_hash: newHash,
+        master_password_hint: data.hint ?? user.master_password_hint,
+        key: data.key,
+        ...(data.kdf && {
+          kdf_type: data.kdf.kdfType,
+          kdf_iterations: data.kdf.iterations,
+          kdf_memory: data.kdf.memory ?? null,
+          kdf_parallelism: data.kdf.parallelism ?? null,
+        }),
+        // A password or KDF change rewraps the same user key.
+        security_stamp: newStamp,
+        updated_at: ts,
+      })
+      .where("id", "=", user.id)
+      .where("security_stamp", "=", user.security_stamp)
+      .where("account_key_rotation_id", "is", user.account_key_rotation_id)
+      .where("user_key_id", "is", user.user_key_id)
+      .where("master_password_hash", "=", user.master_password_hash),
+    conditionalRefreshTokenDeletionQuery(db, user.id, newStamp),
+    conditionalUserRevisionQuery(db, user.id, newStamp, ts),
+  ]);
+  if (updated.numAffectedRows !== 1n)
+    return errorResponse("Password was changed by another request.", 409);
+
+  notifyAccountLogout(c);
+  return new Response(null, { status: 200 });
+}
+
 export const changePassword = factory.createHandlers(
-  vValidator("json", ChangePasswordSchema),
-  async (c) => {
+  vValidator("json", ChangePasswordSchema, redactedValidationHook),
+  (c) => {
     const body = c.req.valid("json");
     const user = c.get("user");
-    const db = c.get("db");
+    if (body.authenticationData && body.unlockData) {
+      const salt = user.master_password_salt ?? user.email;
+      if (
+        [body.authenticationData, body.unlockData].some(
+          ({ kdf, salt: inputSalt }) =>
+            inputSalt !== salt ||
+            kdf.kdfType !== user.kdf_type ||
+            kdf.iterations !== user.kdf_iterations ||
+            (kdf.memory ?? null) !== user.kdf_memory ||
+            (kdf.parallelism ?? null) !== user.kdf_parallelism,
+        )
+      )
+        return errorResponse(
+          "Master password salt and KDF must remain unchanged.",
+          400,
+        );
+      if (
+        user.user_key_id &&
+        body.unlockData.containedKeyId &&
+        body.unlockData.containedKeyId !== user.user_key_id
+      )
+        return errorResponse("Invalid user key id.", 400);
+      return rewrapMasterPasswordKey(c, {
+        currentHash: body.masterPasswordHash,
+        newHash: body.authenticationData.masterPasswordAuthenticationHash,
+        key: body.unlockData.masterKeyWrappedUserKey,
+        hint: body.masterPasswordHint,
+      });
+    }
+    if (!body.newMasterPasswordHash || !body.key)
+      return errorResponse("Master password change data required.", 400);
+    return rewrapMasterPasswordKey(c, {
+      currentHash: body.masterPasswordHash,
+      newHash: body.newMasterPasswordHash,
+      key: body.key,
+      hint: body.masterPasswordHint,
+    });
+  },
+);
 
-    const valid = await verifyPassword(
-      body.masterPasswordHash,
-      user.master_password_hash,
-      user.email,
-    );
-    if (!valid) return errorResponse("Current password is incorrect.", 400);
+export const changeKdf = factory.createHandlers(
+  vValidator("json", ChangeKdfSchema, redactedValidationHook),
+  (c) => {
+    const { authenticationData, unlockData, masterPasswordHash } =
+      c.req.valid("json");
+    const user = c.get("user");
+    const salt = user.master_password_salt ?? user.email.toLowerCase();
+    const kdf = unlockData.kdf;
+    const authKdf = authenticationData.kdf;
+    if (authenticationData.salt !== salt || unlockData.salt !== salt)
+      return errorResponse("Invalid master password salt.", 400);
+    if (
+      authKdf.kdfType !== kdf.kdfType ||
+      authKdf.iterations !== kdf.iterations ||
+      (authKdf.memory ?? null) !== (kdf.memory ?? null) ||
+      (authKdf.parallelism ?? null) !== (kdf.parallelism ?? null)
+    )
+      return errorResponse(
+        "Authentication and unlock KDF settings must match.",
+        400,
+      );
+    if (
+      user.user_key_id &&
+      unlockData.containedKeyId &&
+      unlockData.containedKeyId !== user.user_key_id
+    )
+      return errorResponse("Invalid user key id.", 400);
 
-    const newHash = await hashPasswordServer(
-      body.newMasterPasswordHash,
-      user.email,
-    );
-    const newStamp = crypto.randomUUID();
-
-    const ts = now();
-    const [updated] = await c.get("dbDialect").batch([
-      db
-        .updateTable("users")
-        .set({
-          master_password_hash: newHash,
-          master_password_hint:
-            body.masterPasswordHint ?? user.master_password_hint,
-          key: body.key,
-          // A password change rewraps the same user key; keep user_key_id.
-          security_stamp: newStamp,
-          updated_at: ts,
-        })
-        .where("id", "=", user.id)
-        .where("master_password_hash", "=", user.master_password_hash),
-      conditionalRefreshTokenDeletionQuery(db, user.id, newStamp),
-      conditionalUserRevisionQuery(db, user.id, newStamp, ts),
-    ]);
-    if (updated.numAffectedRows !== 1n)
-      return errorResponse("Password was changed by another request.", 409);
-
-    invalidateUserCache(user.id);
-    return new Response(null, { status: 200 });
+    return rewrapMasterPasswordKey(c, {
+      currentHash: masterPasswordHash,
+      newHash: authenticationData.masterPasswordAuthenticationHash,
+      key: unlockData.masterKeyWrappedUserKey,
+      kdf,
+    });
   },
 );
 
@@ -323,7 +547,7 @@ export const setVerifyDevices = factory.createHandlers(
     const user = c.get("user");
     if (
       !(await verifyPassword(
-        body.masterPasswordHash,
+        body.secret,
         user.master_password_hash,
         user.email,
       ))
@@ -356,35 +580,29 @@ export const getRevisionDate = factory.createHandlers(async (c) => {
   return c.json(revisionDate);
 });
 
-// POST /api/accounts/password-hint
-export const requestPasswordHint = factory.createHandlers(async () => {
-  // Never reveal hint over API — Bitwarden sends it via email
-  // For self-hosted: just return 200 (or implement email later)
-  return new Response(null, { status: 200 });
-});
-
-// API keys are account credentials. Match the current Bitwarden contract and
-// require fresh master-password verification before revealing or rotating one.
+// API keys are account credentials and require fresh account verification.
 export const getApiKey = factory.createHandlers(
-  vValidator("json", VerifyPasswordSchema),
+  vValidator("json", AccountActionVerificationSchema, redactedValidationHook),
   async (c) => {
     const user = c.get("user");
-    const { masterPasswordHash } = c.req.valid("json");
-    if (
-      !(await verifyPassword(
-        masterPasswordHash,
-        user.master_password_hash,
-        user.email,
-      ))
-    )
-      return errorResponse("Invalid password.", 400);
+    if (!(await verifyAccountActionSecret(c, c.req.valid("json"))))
+      return errorResponse("User verification failed.", 400);
 
     const db = c.get("db");
+    const currentKey = db
+      .selectFrom("users")
+      .select("api_key_encrypted")
+      .where("id", "=", user.id)
+      .where("security_stamp", "=", user.security_stamp)
+      .where("status", "=", "active")
+      .where("deletion_requested_at", "is", null);
+    const account = await currentKey.executeTakeFirst();
+    if (!account) return errorResponse("Account security changed.", 409);
     let key: string;
-    if (user.api_key_encrypted) {
+    if (account.api_key_encrypted) {
       try {
         key = await decryptCredential(
-          user.api_key_encrypted,
+          account.api_key_encrypted,
           c.env.DATA_ENCRYPTION_SECRET,
           "api-key",
         );
@@ -405,17 +623,16 @@ export const getApiKey = factory.createHandlers(
           updated_at: now(),
         })
         .where("id", "=", user.id)
+        .where("security_stamp", "=", user.security_stamp)
+        .where("status", "=", "active")
+        .where("deletion_requested_at", "is", null)
         .where("api_key_encrypted", "is", null)
         .executeTakeFirst();
       if (created.numUpdatedRows === 1n) {
         key = candidate;
         invalidateUserCache(user.id);
       } else {
-        const winner = await db
-          .selectFrom("users")
-          .select("api_key_encrypted")
-          .where("id", "=", user.id)
-          .executeTakeFirst();
+        const winner = await currentKey.executeTakeFirst();
         if (!winner?.api_key_encrypted)
           return errorResponse("API key creation conflicted", 409);
         try {
@@ -434,24 +651,18 @@ export const getApiKey = factory.createHandlers(
 );
 
 export const rotateApiKey = factory.createHandlers(
-  vValidator("json", VerifyPasswordSchema),
+  vValidator("json", AccountActionVerificationSchema, redactedValidationHook),
   async (c) => {
     const user = c.get("user");
-    const { masterPasswordHash } = c.req.valid("json");
-    if (
-      !(await verifyPassword(
-        masterPasswordHash,
-        user.master_password_hash,
-        user.email,
-      ))
-    )
-      return errorResponse("Invalid password.", 400);
+    if (!(await verifyAccountActionSecret(c, c.req.valid("json"))))
+      return errorResponse("User verification failed.", 400);
 
     const key = await rotateUserApiKey(
       c.get("db"),
       user.id,
       user.api_key_encrypted,
       c.env.DATA_ENCRYPTION_SECRET,
+      user.security_stamp,
     );
     if (!key)
       return errorResponse("API key was rotated by another request.", 409);

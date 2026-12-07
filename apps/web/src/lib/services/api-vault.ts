@@ -100,6 +100,19 @@ export async function updateCipherApi(
   return rpcJson(response) as Promise<CipherResponse>;
 }
 
+export async function updateCipherPartialApi(
+  id: string,
+  folderId: string | null,
+  favorite: boolean,
+): Promise<void> {
+  rpcVoid(
+    await rpc.api.ciphers[":id"].partial.$put({
+      param: { id },
+      json: { folderId, favorite },
+    }),
+  );
+}
+
 /**
  * 8b. Update an organization item's collection assignments.
  *
@@ -203,9 +216,16 @@ export async function downloadAttachmentApi(
   cipherId: string,
   attachmentId: string,
 ): Promise<Uint8Array> {
-  const metadataResponse = await rpc.api.ciphers[":id"].attachment[
-    ":attachmentId"
-  ].$get({ param: { id: cipherId, attachmentId } });
+  return downloadAttachmentBytes(
+    await rpc.api.ciphers[":id"].attachment[":attachmentId"].$get({
+      param: { id: cipherId, attachmentId },
+    }),
+  );
+}
+
+export async function downloadAttachmentBytes(
+  metadataResponse: Response,
+): Promise<Uint8Array> {
   if (!metadataResponse.ok)
     throw new ApiError(
       m.ui_attachment_download_failed_value({

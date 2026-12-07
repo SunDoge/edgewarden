@@ -1,4 +1,4 @@
-import { type Insertable, type Kysely, sql } from "kysely";
+import { type Insertable, type Kysely, type RawBuilder, sql } from "kysely";
 import type { DB, WebauthnCredentials } from "../../../types/db";
 import { now } from "../../../utils/time";
 
@@ -85,13 +85,19 @@ export function conditionalUserRevisionQuery(
   userId: string,
   securityStamp: string,
   timestamp = now(),
+  rotationId?: string,
 ) {
+  const committedRotation =
+    rotationId === undefined
+      ? sql``
+      : sql`AND account_key_rotation_id = ${rotationId}`;
   return sql`
 		INSERT INTO user_revisions (user_id, revision_date)
 		SELECT id, ${timestamp}
 		FROM users
 		WHERE id = ${userId}
 		  AND security_stamp = ${securityStamp}
+		  ${committedRotation}
 		ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
 			user_revisions.revision_date + 1,
 			excluded.revision_date
@@ -194,6 +200,7 @@ export function conditionalWebauthnCredentialInsertQuery(
   db: Kysely<DB>,
   credential: Insertable<WebauthnCredentials>,
   securityStamp: string,
+  eligible: RawBuilder<boolean> = sql<boolean>`TRUE`,
 ) {
   return sql`
 		INSERT INTO webauthn_credentials (
@@ -215,45 +222,41 @@ export function conditionalWebauthnCredentialInsertQuery(
 		FROM users
 		WHERE id = ${credential.user_id}
 		  AND security_stamp = ${securityStamp}
+		  AND ${eligible}
 	`.compile(db);
 }
 
-export function conditionalAccountPasskeyClaimQuery(
+export function conditionalAccountPasskeyInsertQuery(
   db: Kysely<DB>,
-  userId: string,
-  expectedSecurityStamp: string,
-  credentialId: string,
+  credential: Insertable<WebauthnCredentials>,
   securityStamp: string,
   maximumCredentials: number,
+  challengeHash: string,
   timestamp = now(),
-  challenge?: { hash: string; scope: string },
 ) {
-  return sql`
-		UPDATE users
-		SET security_stamp = ${securityStamp}, updated_at = ${timestamp}
-		WHERE id = ${userId}
-		  AND security_stamp = ${expectedSecurityStamp}
-		  AND NOT EXISTS (
+  return conditionalWebauthnCredentialInsertQuery(
+    db,
+    credential,
+    securityStamp,
+    sql<boolean>`
+      NOT EXISTS (
 		    SELECT 1 FROM webauthn_credentials
-		    WHERE credential_id = ${credentialId}
+		    WHERE credential_id = ${credential.credential_id}
 		  )
 		  AND (
 		    SELECT COUNT(*) FROM webauthn_credentials
-		    WHERE user_id = ${userId} AND purpose = 'login'
+		    WHERE user_id = ${credential.user_id} AND purpose = 'login'
 		  ) < ${maximumCredentials}
-		  AND ${
-        challenge
-          ? sql<boolean>`EXISTS (
+		  AND EXISTS (
 		    SELECT 1 FROM webauthn_challenges
-		    WHERE challenge_hash = ${challenge.hash}
-		      AND scope = ${challenge.scope}
-		      AND user_id = ${userId}
+		    WHERE challenge_hash = ${challengeHash}
+		      AND scope = 'register'
+		      AND user_id = ${credential.user_id}
 		      AND used_at IS NULL
 		      AND expires_at > ${timestamp}
-		  )`
-          : sql<boolean>`TRUE`
-      }
-	`.compile(db);
+		  )
+	`,
+  );
 }
 
 export function conditionalWebauthnChallengeConsumptionQuery(

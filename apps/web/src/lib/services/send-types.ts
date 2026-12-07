@@ -7,7 +7,7 @@ export interface SendFileData {
   id: string;
   fileName: string;
   sizeName?: string;
-  size?: number;
+  size?: string | null;
 }
 
 export interface OwnedSend {
@@ -23,6 +23,7 @@ export interface OwnedSend {
   accessCount: number;
   password: string | null;
   authType: number | null;
+  emails?: string | null;
   disabled: boolean;
   hideEmail: boolean;
   revisionDate: string | null;
@@ -63,6 +64,7 @@ export interface SendMutationPayload {
   disabled: boolean;
   hideEmail: boolean;
   authType?: number;
+  emails?: string | null;
   password?: string;
   text?: SendTextData;
   file?: Omit<SendFileData, "id">;

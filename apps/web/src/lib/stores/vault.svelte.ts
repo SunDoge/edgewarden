@@ -33,11 +33,12 @@ import {
 } from "#lib/services/vault-events.ts";
 import {
   applyOrganizationAccess,
+  decryptVaultCipher,
+  decryptVaultFolder,
+  decryptVaultSend,
   hydrateEncryptedVaultSnapshot,
 } from "#lib/services/vault-hydration.ts";
-import { decryptCipher } from "#lib/services/cipher-crypto.ts";
-import { decryptStr } from "#lib/services/crypto.ts";
-import { decryptOwnedSend } from "#lib/services/send-crypto.ts";
+import type { VaultSymmetricKey } from "#lib/services/vault-v2-crypto.ts";
 import type { EncryptedOwnedSend } from "#lib/services/send-types.ts";
 import type { VaultResourceChange } from "#lib/services/vault-realtime.ts";
 
@@ -81,8 +82,17 @@ if (typeof window !== "undefined" && import.meta.env.DEV) {
 
 /** Master key lives in memory only in production; in development, it is restored from sessionStorage to persist across hot reloads */
 let _masterKey = $state<ArrayBuffer | null>(initialMasterKey);
-let _symEncKey = $state<Uint8Array | null>(initialSymEncKey);
-let _symMacKey = $state<Uint8Array | null>(initialSymMacKey);
+let _userKey = $state.raw<VaultSymmetricKey | null>(
+  initialSymEncKey && initialSymMacKey
+    ? {
+        algorithm: "legacy",
+        encKey: initialSymEncKey,
+        macKey: initialSymMacKey,
+      }
+    : null,
+);
+let currentWrappedKey: string | null = null;
+let pendingUnlockKey: VaultSymmetricKey | null = null;
 const _organizationKeys = new Map<
   string,
   { encKey: Uint8Array; macKey: Uint8Array }
@@ -90,13 +100,13 @@ const _organizationKeys = new Map<
 
 function persistDevKeys() {
   if (typeof window !== "undefined" && import.meta.env.DEV) {
-    if (_masterKey && _symEncKey && _symMacKey) {
+    if (_masterKey && _userKey?.algorithm === "legacy") {
       sessionStorage.setItem(
         "dev_master_key",
         bytesToBase64(new Uint8Array(_masterKey)),
       );
-      sessionStorage.setItem("dev_sym_enc_key", bytesToBase64(_symEncKey));
-      sessionStorage.setItem("dev_sym_mac_key", bytesToBase64(_symMacKey));
+      sessionStorage.setItem("dev_sym_enc_key", bytesToBase64(_userKey.encKey));
+      sessionStorage.setItem("dev_sym_mac_key", bytesToBase64(_userKey.macKey));
     } else {
       sessionStorage.removeItem("dev_master_key");
       sessionStorage.removeItem("dev_sym_enc_key");
@@ -152,7 +162,10 @@ function markVaultUnlocked(): void {
  */
 export const vault = {
   get isUnlocked() {
-    return _symEncKey !== null && _symMacKey !== null;
+    return _userKey !== null;
+  },
+  get usesV2Encryption() {
+    return _userKey !== null && _userKey.algorithm !== "legacy";
   },
   get ciphers() {
     return _vault.ciphers;
@@ -191,10 +204,10 @@ export const vault = {
     return _vault.status === "syncing";
   },
   get symEncKey() {
-    return _symEncKey;
+    return _userKey?.algorithm === "legacy" ? _userKey.encKey : null;
   },
   get symMacKey() {
-    return _symMacKey;
+    return _userKey?.algorithm === "legacy" ? _userKey.macKey : null;
   },
 };
 
@@ -209,21 +222,84 @@ export function getOrganizationKey(
 
 export { applyOrganizationAccess };
 
+export function getVaultOwnerKey(
+  organizationId?: string | null,
+): VaultSymmetricKey | null {
+  if (!organizationId) return _userKey;
+  const keys = getOrganizationKey(organizationId);
+  return keys ? { algorithm: "legacy", ...keys } : null;
+}
+
 // ── Private Key Setup & Decryption ──────────────────────────────────────────
 
-async function setupUserKeys(profileKey: string): Promise<void> {
-  if (!_masterKey) throw new Error("Vault is locked");
-
+async function setupUserKeys(
+  profile: SyncResponse["profile"],
+  decryption?: SyncResponse["userDecryption"],
+): Promise<void> {
   const generation = vaultGeneration;
-  const masterKey = new Uint8Array(_masterKey);
-  const encKey = await hkdfExpand(masterKey, "enc", 32);
-  const macKey = await hkdfExpand(masterKey, "mac", 32);
-  const keyBytes = await decryptBw(profileKey, encKey, macKey);
+  const isV2 = profile.privateKey?.startsWith("7.") ?? false;
+  if (
+    _userKey &&
+    currentWrappedKey === profile.key &&
+    (_userKey.algorithm !== "legacy") === isV2
+  )
+    return;
 
+  let key: VaultSymmetricKey;
+  const availableKey = pendingUnlockKey ?? _userKey;
+  if (isV2) {
+    const v2 = await import("#lib/services/vault-v2-crypto.ts");
+    if (availableKey?.algorithm === "legacy" && decryption?.v2UpgradeToken)
+      key = await v2.upgradeUnlockedVaultKey(
+        availableKey,
+        decryption.v2UpgradeToken,
+      );
+    else if (pendingUnlockKey && pendingUnlockKey.algorithm !== "legacy")
+      key = pendingUnlockKey;
+    else if (_masterKey)
+      key = await v2.unlockPasswordWrappedVaultKey(profile.key, _masterKey);
+    else throw new Error(m.ui_v2_password_unlock_required());
+    if (key.algorithm === "legacy") throw new Error("Invalid V2 account key");
+    const id = v2.vaultCoseKeyId(key);
+    if (decryption?.userKeyId && id !== decryption.userKeyId.toLowerCase())
+      throw new Error("V2 account key ID mismatch");
+    // Check the account-key envelope before exposing an unlocked vault, even when it has no items.
+    const privateKey = await v2.decryptV2AccountPrivateKey(
+      profile.privateKey!,
+      key,
+    );
+    privateKey.fill(0);
+  } else {
+    if (availableKey && availableKey.algorithm !== "legacy")
+      throw new Error("Vault encryption downgrade");
+    if (availableKey && (!currentWrappedKey || !_masterKey)) {
+      key = availableKey;
+      if (pendingUnlockKey && profile.privateKey) {
+        const privateKey = await decryptBw(
+          profile.privateKey,
+          key.encKey,
+          key.macKey,
+        );
+        privateKey.fill(0);
+      }
+    } else {
+      if (!_masterKey) throw new Error("Vault is locked");
+      const masterKey = new Uint8Array(_masterKey);
+      const encKey = await hkdfExpand(masterKey, "enc", 32);
+      const macKey = await hkdfExpand(masterKey, "mac", 32);
+      const bytes = await decryptBw(profile.key, encKey, macKey);
+      if (bytes.length !== 64) throw new Error("Invalid profile key");
+      key = {
+        algorithm: "legacy",
+        encKey: bytes.slice(0, 32),
+        macKey: bytes.slice(32),
+      };
+    }
+  }
   assertVaultGeneration(generation);
-  if (!keyBytes || keyBytes.length < 64) throw new Error("Invalid profile key");
-  _symEncKey = keyBytes.slice(0, 32);
-  _symMacKey = keyBytes.slice(32, 64);
+  _userKey = key;
+  pendingUnlockKey = null;
+  currentWrappedKey = profile.key;
   persistDevKeys();
 }
 
@@ -231,12 +307,9 @@ async function hydrateVaultSnapshot(
   snapshot: Omit<VaultSnapshot, "accountId">,
   status: SyncStatus,
 ): Promise<void> {
-  if (!_symEncKey || !_symMacKey) throw new Error("Vault is locked");
+  if (!_userKey) throw new Error("Vault is locked");
   const generation = vaultGeneration;
-  const hydrated = await hydrateEncryptedVaultSnapshot(snapshot, {
-    encKey: _symEncKey,
-    macKey: _symMacKey,
-  });
+  const hydrated = await hydrateEncryptedVaultSnapshot(snapshot, _userKey);
   assertVaultGeneration(generation);
   _organizationKeys.clear();
   for (const [id, keys] of hydrated.organizationKeys)
@@ -268,12 +341,12 @@ async function performVaultSync(generation: number): Promise<void> {
   _vault.error = null;
   _vault.warning = null;
 
+  let receivedSnapshot = false;
   try {
     const { data, revision } = await syncVault();
     assertVaultGeneration(generation);
-
-    // Decrypt keys in memory
-    if (!_symEncKey || !_symMacKey) await setupUserKeys(data.profile.key);
+    receivedSnapshot = true;
+    await setupUserKeys(data.profile, data.userDecryption);
     markVaultUnlocked();
     const syncedAt = Date.now();
     await hydrateVaultSnapshot(
@@ -320,6 +393,13 @@ async function performVaultSync(generation: number): Promise<void> {
   } catch (error) {
     assertVaultGeneration(generation);
     fullSyncRevision = null;
+    if (receivedSnapshot) {
+      _vault.status = "error";
+      _vault.error =
+        error instanceof Error ? error.message : m.ui_action_failed();
+      rejectUnlock?.(error);
+      throw error;
+    }
     console.error("Sync error:", error);
     // Network unavailable — try the local cache
     const cached = await loadVaultSnapshot();
@@ -327,7 +407,7 @@ async function performVaultSync(generation: number): Promise<void> {
     if (cached) {
       try {
         // Initialize keys from cached snapshot
-        await setupUserKeys(cached.profile.key);
+        await setupUserKeys(cached.profile);
         markVaultUnlocked();
         await hydrateVaultSnapshot(cached, "offline");
       } catch (decErr) {
@@ -388,7 +468,8 @@ async function performVaultResourceUpdate(
   generation: number,
 ): Promise<void> {
   assertVaultGeneration(generation);
-  if (!_symEncKey || !_symMacKey || !_vault.profile)
+  const userKey = _userKey;
+  if (!userKey || !_vault.profile)
     throw new Error("Vault is not ready for an incremental update");
   const accountId = _vault.profile.id;
   let encrypted:
@@ -411,11 +492,20 @@ async function performVaultResourceUpdate(
       _vault.ciphers = _vault.ciphers.filter((item) => item.id !== change.id);
     } else {
       const cipher = encrypted as CipherResponse;
-      const keys = cipher.organizationId
+      const organizationKey = cipher.organizationId
         ? _organizationKeys.get(cipher.organizationId)
-        : { encKey: _symEncKey, macKey: _symMacKey };
-      if (!keys) throw new Error("Organization key unavailable");
-      const decrypted = await decryptCipher(cipher, keys.encKey, keys.macKey);
+        : undefined;
+      if (cipher.organizationId && !organizationKey)
+        throw new Error("Organization key unavailable");
+      const decrypted = await decryptVaultCipher(
+        cipher,
+        organizationKey
+          ? {
+              algorithm: "legacy",
+              ...organizationKey,
+            }
+          : userKey,
+      );
       assertVaultGeneration(generation);
       _vault.ciphers = replaceById(
         _vault.ciphers,
@@ -427,20 +517,16 @@ async function performVaultResourceUpdate(
       _vault.folders = _vault.folders.filter((item) => item.id !== change.id);
     } else {
       const folder = encrypted as FolderResponse;
-      const name = await decryptStr(folder.name, _symEncKey, _symMacKey);
+      const decrypted = await decryptVaultFolder(folder, userKey);
       assertVaultGeneration(generation);
-      _vault.folders = replaceById(_vault.folders, {
-        ...folder,
-        name,
-      });
+      _vault.folders = replaceById(_vault.folders, decrypted);
     }
   } else if (change.action === "delete") {
     _vault.sends = _vault.sends.filter((item) => item.id !== change.id);
   } else {
-    const send = await decryptOwnedSend(
+    const send = await decryptVaultSend(
       encrypted as EncryptedOwnedSend,
-      _symEncKey,
-      _symMacKey,
+      userKey,
     );
     assertVaultGeneration(generation);
     _vault.sends = replaceById(_vault.sends, send);
@@ -493,23 +579,67 @@ export function ensureVaultData(): Promise<void> {
   return _vault.profile ? Promise.resolve() : syncVaultData();
 }
 
+export async function verifyVaultMasterPassword(
+  password: string,
+): Promise<boolean> {
+  const key = _userKey;
+  const profile = _vault.profile;
+  const generation = vaultGeneration;
+  if (!key || !profile) return false;
+  try {
+    const { verifyPasswordWrappedVaultKey } = await import(
+      "#lib/services/vault-v2-crypto.ts"
+    );
+    const masterKey = await deriveMasterKey(
+      password,
+      profile.masterPasswordSalt ?? profile.email,
+      profile,
+    );
+    try {
+      const valid = await verifyPasswordWrappedVaultKey(
+        profile.key,
+        masterKey,
+        key,
+      );
+      return (
+        valid &&
+        vaultGeneration === generation &&
+        _userKey === key &&
+        _vault.profile?.key === profile.key
+      );
+    } finally {
+      new Uint8Array(masterKey).fill(0);
+    }
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Derive master key from the user's master password and sync the vault.
  * KDF settings are read from the cached profile so this works offline.
  */
 export async function unlock(password: string): Promise<void> {
+  const generation = vaultGeneration;
   const cached = await loadVaultSnapshot();
+  assertVaultGeneration(generation);
   if (!cached) {
     throw new Error(
       m.ui_no_local_cache_is_available_log_in_online_before_using_offline_features(),
     );
   }
 
-  const { email, kdfIterations } = cached.profile;
-  _masterKey = await deriveMasterKey(password, email, kdfIterations);
+  const { profile } = cached;
+  const masterKey = await deriveMasterKey(
+    password,
+    profile.masterPasswordSalt ?? profile.email,
+    profile,
+  );
+  assertVaultGeneration(generation);
+  setMasterKey(masterKey);
 
   // Setup local keys and perform decryption from cache first (so UI updates instantly)
-  await setupUserKeys(cached.profile.key);
+  await setupUserKeys(cached.profile);
   await hydrateVaultSnapshot(cached, "idle");
 
   // Attempt online sync in the background
@@ -527,17 +657,19 @@ export async function unlock(password: string): Promise<void> {
  * Set master key directly (called after a fresh login/sync).
  */
 export function setMasterKey(key: ArrayBuffer): void {
+  _userKey = null;
+  pendingUnlockKey = null;
+  currentWrappedKey = null;
   _masterKey = key;
 }
 
-/** Set a user key recovered through a WebAuthn PRF credential. */
-export function setSymmetricKeys(encKey: Uint8Array, macKey: Uint8Array): void {
-  if (encKey.length !== 32 || macKey.length !== 32)
-    throw new Error("Invalid vault key");
-  _symEncKey = new Uint8Array(encKey);
-  _symMacKey = new Uint8Array(macKey);
+/** Stage a key recovered by another unlock method until it matches the account. */
+export function setVaultUnlockKey(key: VaultSymmetricKey): void {
+  _masterKey = null;
+  currentWrappedKey = null;
+  _userKey = null;
+  pendingUnlockKey = key;
   persistDevKeys();
-  markVaultUnlocked();
 }
 
 /**
@@ -550,8 +682,9 @@ function clearVaultMemory(): void {
   syncPromise = null;
   resourceUpdateQueue = Promise.resolve();
   _masterKey = null;
-  _symEncKey = null;
-  _symMacKey = null;
+  _userKey = null;
+  pendingUnlockKey = null;
+  currentWrappedKey = null;
   _organizationKeys.clear();
   persistDevKeys();
   _vault = {
@@ -578,9 +711,13 @@ export function lock(): void {
  */
 export async function logout(): Promise<void> {
   clearVaultMemory();
-  await clearVaultSnapshot();
-  broadcastVaultEvent({ type: "logged-out" });
-  await apiLogout();
+  const revokeSession = apiLogout();
+  try {
+    await clearVaultSnapshot();
+  } finally {
+    broadcastVaultEvent({ type: "logged-out" });
+    await revokeSession;
+  }
 }
 
 async function applyRemoteVaultEvent(event: VaultEvent): Promise<void> {
@@ -596,14 +733,17 @@ async function applyRemoteVaultEvent(event: VaultEvent): Promise<void> {
     return;
   }
   if (
-    !_symEncKey ||
-    !_symMacKey ||
+    !_userKey ||
     _vault.status === "syncing" ||
     _vault.profile?.id !== event.accountId
   )
     return;
   const cached = await loadVaultSnapshot();
   if (!cached || cached.accountId !== event.accountId) return;
+  if (cached.profile.key !== currentWrappedKey) {
+    await reconcileVaultData();
+    return;
+  }
   _vault.warning = null;
   await hydrateVaultSnapshot(cached, "idle");
 }

@@ -1,0 +1,599 @@
+import assert from "node:assert/strict";
+import { createHash, X509Certificate } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  importAccountPublicKey,
+  wrapAccountUserKey,
+} from "../apps/web/src/lib/services/account-key-rsa.ts";
+import {
+  bytesToBase64,
+  decryptBw,
+  encryptBw,
+} from "../apps/web/src/lib/services/crypto.ts";
+import {
+  decryptSealedVaultItem,
+  sealVaultItem,
+  unwrapVaultKey,
+  type VaultSymmetricKey,
+  vaultCoseKeyId,
+} from "../apps/web/src/lib/services/vault-v2-crypto.ts";
+
+import {
+  type LocalAccount,
+  type LocalAccountFixture,
+  openLocalAccount,
+} from "./bw-local-account-fixture.ts";
+
+async function encryptedLogin(
+  name: string,
+  username: string,
+  password: string,
+  uri: string,
+  vaultKey: VaultSymmetricKey,
+) {
+  const encoder = new TextEncoder();
+  if (vaultKey.algorithm === "legacy") {
+    const encrypt = (value: string) =>
+      encryptBw(encoder.encode(value), vaultKey.encKey, vaultKey.macKey);
+    return {
+      type: 1,
+      name: await encrypt(name),
+      login: {
+        username: await encrypt(username),
+        password: await encrypt(password),
+        uris: [{ uri: await encrypt(uri), match: 3 }],
+      },
+    };
+  }
+  const hash = await crypto.subtle.digest("SHA-256", encoder.encode(uri));
+  const item = await sealVaultItem(
+    {
+      name,
+      typeData: {
+        type: "login",
+        username,
+        password,
+        httpAuthenticationEnabled: false,
+        uris: [
+          { uri, match: 3, uriChecksum: bytesToBase64(new Uint8Array(hash)) },
+        ],
+      },
+      fields: [],
+      passwordHistory: [],
+    },
+    vaultKey,
+  );
+  return { ...item, type: 1, encryptedByKeyId: vaultCoseKeyId(vaultKey) };
+}
+
+async function decryptCipherName(
+  cipher: { data?: string | null; name?: string | null; key?: string | null },
+  vaultKey: VaultSymmetricKey,
+): Promise<string> {
+  const itemKey = cipher.key
+    ? await unwrapVaultKey(cipher.key, vaultKey)
+    : vaultKey;
+  if (cipher.data) {
+    const item = (await decryptSealedVaultItem(cipher.data, itemKey)) as {
+      content?: { name?: string };
+    };
+    const name = item.content?.name;
+    assert(typeof name === "string");
+    return name;
+  }
+  assert(itemKey.algorithm === "legacy" && cipher.name);
+  return new TextDecoder().decode(
+    await decryptBw(cipher.name, itemKey.encKey, itemKey.macKey),
+  );
+}
+
+async function waitForCondition(
+  condition: () => Promise<boolean>,
+  message: string,
+) {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (await condition()) return;
+    await delay(250);
+  }
+  assert.fail(message);
+}
+
+async function createNewDeviceEmailFixture(
+  server: URL,
+  email: string,
+  token: string,
+  masterPasswordHash: string,
+) {
+  const settings = await fetch(new URL("/api/admin/email", server), {
+    method: "PUT",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      enabled: true,
+      provider: "cloudflare",
+      from: "vault@example.com",
+      replyTo: null,
+      privacyMode: "minimal",
+      newDeviceVerification: true,
+      masterPasswordHash,
+    }),
+  });
+  assert.equal(
+    settings.status,
+    200,
+    "Could not enable local device verification",
+  );
+
+  const explorer = new URL("/cdn-cgi/local/explorer/api/", server);
+  async function localResult<T>(path: string, body?: object) {
+    const response = await fetch(new URL(path, explorer), {
+      method: body ? "POST" : "GET",
+      headers: { "content-type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert(
+      response.ok,
+      `Local Explorer returned HTTP ${response.status} for ${path.split("?")[0]}`,
+    );
+    const { result, success } = (await response.json()) as {
+      result: T;
+      success: boolean;
+    };
+    assert(success, "Local Explorer operation failed");
+    return result;
+  }
+  const databases = await localResult<{ uuid: string }[]>("d1/database");
+  assert.equal(databases.length, 1, "Expected one isolated D1 database");
+  const d1Path = `d1/database/${encodeURIComponent(databases[0].uuid)}/raw`;
+  const update = (sql: string) => localResult(d1Path, { sql, params: [email] });
+  await update("UPDATE users SET created_at = 1 WHERE email = ?");
+
+  const delivered = new Set<string>();
+  async function waitForCode() {
+    let code: string | undefined;
+    await waitForCondition(async () => {
+      const path = "local/email/sending";
+      const messages =
+        await localResult<
+          {
+            messageId: string;
+            subject: string;
+            to: string[];
+          }[]
+        >(path);
+      const message = messages.find(
+        (message) =>
+          message.to.includes(email) &&
+          message.subject === "Your Edgewarden new device verification code" &&
+          !delivered.has(message.messageId),
+      );
+      if (!message) return false;
+      const { text } = await localResult<{ text?: string }>(
+        `${path}?${new URLSearchParams({ email_id: message.messageId })}`,
+      );
+      code = /Your verification code is (\d{6})\./.exec(text ?? "")?.[1];
+      assert(code, "The captured message did not contain the expected code");
+      delivered.add(message.messageId);
+      return true;
+    }, "No verification email was captured locally");
+    assert(code);
+    return code;
+  }
+
+  return {
+    waitForCode,
+    allowResend: () =>
+      update(
+        "UPDATE login_email_codes SET resend_at = 0 WHERE recipient = ? AND purpose = 'new-device'",
+      ),
+  };
+}
+
+export async function verifyBrowserExtension(
+  {
+    server,
+    certificatePath,
+    email,
+    password,
+  }: LocalAccountFixture & { certificatePath: string },
+  account: LocalAccount,
+  {
+    verifyNewDevice = false,
+    verifyDeviceLogin = false,
+  }: { verifyNewDevice?: boolean; verifyDeviceLogin?: boolean } = {},
+) {
+  const url = new URL(server);
+  assert(url.protocol === "https:" && url.hostname === "127.0.0.1");
+  assert(
+    !verifyNewDevice || !verifyDeviceLogin,
+    "Run new-device email verification and known-device login separately",
+  );
+  const extensionDirectory = process.env.BW_BROWSER_EXTENSION;
+  const playwright = process.env.BW_PLAYWRIGHT_PACKAGES;
+  assert(
+    extensionDirectory,
+    "Set BW_BROWSER_EXTENSION to the unpacked extension directory",
+  );
+  assert(
+    playwright,
+    "Set BW_PLAYWRIGHT_PACKAGES to a directory containing Playwright",
+  );
+  const extension = resolve(extensionDirectory);
+  const manifest = JSON.parse(
+    await readFile(join(extension, "manifest.json"), "utf8"),
+  );
+  const popupPath = manifest.action?.default_popup;
+  assert(popupPath, "The extension manifest does not declare a browser action");
+
+  const { chromium } = createRequire(resolve(playwright, "package.json"))(
+    "playwright",
+  );
+  const cert = new X509Certificate(await readFile(certificatePath));
+  const fingerprint = createHash("sha256")
+    .update(cert.publicKey.export({ type: "spki", format: "der" }))
+    .digest("base64");
+  const fixtureUrl = new URL("/__browser-extension-fixture.html", server).href;
+  const fixtureName = "Edgewarden browser login fixture";
+  const fixtureUsername = "fixture-user";
+  const fixturePassword = crypto.randomUUID();
+  const { masterPasswordHash, vaultKey } = await openLocalAccount(
+    { server, email, password },
+    account,
+  );
+  const approverDevice = crypto.randomUUID();
+  const passwordLogin = (deviceIdentifier: string) =>
+    fetch(new URL("/identity/connect/token", server), {
+      method: "POST",
+      body: new URLSearchParams({
+        grant_type: "password",
+        client_id: "browser",
+        deviceType: "0",
+        deviceIdentifier,
+        username: email,
+        password: masterPasswordHash,
+      }),
+    });
+  const login = await passwordLogin(approverDevice);
+  assert.equal(login.status, 200, "Cannot sign in to populate the fixture");
+  const { access_token: token } = await login.json();
+  const created = await fetch(new URL("/api/ciphers", server), {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(
+      await encryptedLogin(
+        fixtureName,
+        fixtureUsername,
+        fixturePassword,
+        fixtureUrl,
+        vaultKey,
+      ),
+    ),
+  });
+  assert.equal(
+    created.status,
+    200,
+    "Cannot create the encrypted login fixture",
+  );
+  const deviceEmail = verifyNewDevice
+    ? await createNewDeviceEmailFixture(url, email, token, masterPasswordHash)
+    : null;
+
+  const profile = await mkdtemp(
+    join(tmpdir(), "edgewarden-extension-profile-"),
+  );
+  try {
+    const context = await chromium.launchPersistentContext(profile, {
+      channel: "chromium",
+      headless: false,
+      locale: "en-US",
+      args: [
+        `--load-extension=${extension}`,
+        `--disable-extensions-except=${extension}`,
+        `--ignore-certificate-errors-spki-list=${fingerprint}`,
+      ],
+    });
+    try {
+      const worker =
+        context.serviceWorkers()[0] ??
+        (await context.waitForEvent("serviceworker"));
+      const popup = new URL(popupPath, worker.url()).href;
+      const page = await context.newPage();
+      page.setDefaultTimeout(15_000);
+      await page.goto(verifyDeviceLogin ? `${popup}#/login` : popup);
+
+      const emailInput = page.getByRole("textbox", { name: /email address/i });
+      const defaultManagerPrompt = page.locator(
+        "autofill-default-password-manager-prompt",
+      );
+      const skip = defaultManagerPrompt.getByRole("button", {
+        name: /^(skip|skip for now)$/i,
+      });
+      const intro = page
+        .locator("app-intro-carousel")
+        .getByRole("button", { name: "Log in", exact: true });
+      await emailInput.or(skip).or(intro).first().waitFor({ state: "visible" });
+      if (await skip.isVisible()) await skip.press("Enter");
+      await emailInput.or(intro).first().waitFor({ state: "visible" });
+      if (await intro.isVisible()) {
+        await intro.press("Enter");
+        await page.goto(`${popup}#/login`);
+      }
+      await emailInput.waitFor({ state: "visible" });
+
+      await page
+        .locator('environment-selector button[aria-haspopup="menu"]')
+        .press("Enter");
+      await page.getByRole("menuitem", { name: /self-hosted/i }).press("Enter");
+      await page
+        .locator("#self_hosted_env_settings_form_input_base_url")
+        .fill(server);
+      await page
+        .getByRole("button", { name: "Save", exact: true })
+        .press("Enter");
+      const knownDeviceUrl = new URL("/api/devices/knowndevice", server).href;
+      if (verifyDeviceLogin) {
+        // Register the extension's own identifier through the same password
+        // grant used by a device that has previously signed into this server.
+        await page.route(
+          knownDeviceUrl,
+          async (route: any) => {
+            const device = route.request().headers()["x-device-identifier"];
+            assert(device && device !== approverDevice);
+            const registered = await passwordLogin(device);
+            assert.equal(
+              registered.status,
+              200,
+              "Could not register the known device",
+            );
+            await registered.body?.cancel();
+            await route.continue();
+          },
+          { times: 1 },
+        );
+      }
+      await emailInput.fill(email);
+      await page
+        .getByRole("button", { name: "Continue", exact: true })
+        .press("Enter");
+      if (verifyDeviceLogin) {
+        const [createdRequest] = await Promise.all([
+          page.waitForResponse(
+            (response: { url(): string; request(): { method(): string } }) =>
+              new URL(response.url()).pathname.replace(/\/$/, "") ===
+                "/api/auth-requests" && response.request().method() === "POST",
+          ),
+          page.getByTestId("login-with-device-button").press("Enter"),
+        ]);
+        assert.equal(createdRequest.status(), 200);
+        const { id: requestId, publicKey } = await createdRequest.json();
+        assert(typeof requestId === "string" && typeof publicKey === "string");
+        const approved = await fetch(
+          new URL(`/api/auth-requests/${requestId}`, server),
+          {
+            method: "PUT",
+            headers: {
+              authorization: `Bearer ${token}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              deviceIdentifier: approverDevice,
+              requestApproved: true,
+              key: await wrapAccountUserKey(
+                await importAccountPublicKey(publicKey),
+                vaultKey,
+              ),
+            }),
+          },
+        );
+        assert.equal(
+          approved.status,
+          200,
+          "The other device could not approve the request",
+        );
+      } else {
+        await page.locator('input[type="password"]').fill(password);
+        await page
+          .getByRole("button", {
+            name: /log in with master password|^log in$/i,
+          })
+          .click();
+      }
+      if (deviceEmail) {
+        const verificationCode = page.locator("#verificationCode");
+        await verificationCode.waitFor({ state: "visible" });
+        await deviceEmail.waitForCode();
+        await deviceEmail.allowResend();
+        await page.getByRole("button", { name: /resend code/i }).click();
+        await verificationCode.fill(await deviceEmail.waitForCode());
+        await page
+          .getByRole("button", { name: /continue logging in/i })
+          .click();
+      }
+      await page.waitForURL(/#\/tabs\//, { timeout: 30_000 });
+      if (deviceEmail)
+        console.log(
+          "[bw extension] New-device verification prompt, resend, and sign-in passed",
+        );
+      await page.goto(`${popup}#/tabs/vault`);
+      await page
+        .getByText(fixtureName, { exact: true })
+        .first()
+        .waitFor({ state: "visible" });
+      console.log(
+        `[bw extension] ${manifest.version} signed in ${verifyDeviceLogin ? "with device" : "with password"} and decrypted the synced ${vaultKey.algorithm === "legacy" ? "V1" : "V2"} item`,
+      );
+      if (verifyDeviceLogin) return;
+
+      await page.goto(`${popup}#/autofill`);
+      await page.locator("#autofillOnPageLoad").check();
+      await page.locator("#defaultAutofill").click();
+      await page
+        .getByRole("option", { name: "Autofill on page load", exact: true })
+        .click();
+      const loginPage = await context.newPage();
+      await loginPage.route(fixtureUrl, (route: any) =>
+        route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html lang="en"><title>Login fixture</title>
+            <form method="post">
+              <label>Username <input name="username" autocomplete="username"></label>
+              <label>Password <input name="password" type="password" autocomplete="current-password"></label>
+              <button type="submit">Sign in</button>
+            </form></html>`,
+        }),
+      );
+      await loginPage.goto(fixtureUrl);
+      await loginPage.waitForFunction(
+        ({ username, password }: { username: string; password: string }) =>
+          document.querySelector<HTMLInputElement>("input[name=username]")
+            ?.value === username &&
+          document.querySelector<HTMLInputElement>("input[name=password]")
+            ?.value === password,
+        { username: fixtureUsername, password: fixturePassword },
+        { timeout: 15_000 },
+      );
+      console.log(
+        "[bw extension] Autofilled both fields on the matching local login form",
+      );
+      await loginPage.close();
+
+      const newName = "Created in the Bitwarden extension";
+      await page.goto(`${popup}#/add-cipher?type=1`);
+      const itemName = page.locator('input[formcontrolname="name"]');
+      const save = page.getByRole("button", { name: "Save", exact: true });
+      await itemName.fill(newName);
+      await save.click();
+      await page.waitForURL(/#\/view-cipher\?cipherId=/);
+      const id = new URLSearchParams(
+        new URL(page.url()).hash.split("?")[1],
+      ).get("cipherId");
+      assert(id && /^[a-f0-9-]{36}$/i.test(id));
+      const cipherUrl = `${server}/api/ciphers/${id}`;
+      const readCipher = async () => {
+        const response = await fetch(cipherUrl, {
+          headers: { authorization: `Bearer ${token}` },
+        });
+        assert.equal(
+          response.status,
+          200,
+          "The extension item is missing from the server",
+        );
+        return response.json();
+      };
+      const beforeEdit = await readCipher();
+      assert.equal(await decryptCipherName(beforeEdit, vaultKey), newName);
+      const viewUrl = `${popup}#/view-cipher?cipherId=${id}`;
+      const updatedName = "Edited in the Bitwarden extension";
+      await page.getByRole("button", { name: "Edit", exact: true }).click();
+      await page.waitForURL(/#\/edit-cipher\?/);
+      await itemName.fill(updatedName);
+      await save.click();
+      await waitForCondition(
+        async () =>
+          (await decryptCipherName(await readCipher(), vaultKey)) ===
+          updatedName,
+        "The extension did not save the edited item",
+      );
+      await page.goto("about:blank");
+      await page.goto(`${popup}#/tabs/vault`);
+      await page
+        .getByText(updatedName, { exact: true })
+        .first()
+        .waitFor({ state: "visible" });
+
+      await page.goto(viewUrl);
+      await page.getByRole("button", { name: "Archive", exact: true }).click();
+      await page
+        .getByRole("dialog")
+        .getByRole("button", { name: "Archive", exact: true })
+        .click();
+      await page
+        .getByRole("button", { name: "Archived", exact: true })
+        .waitFor({ state: "visible" });
+      await page.goto(`${popup}#/archive`);
+      const archivedItem = page
+        .locator("bit-item")
+        .filter({ hasText: updatedName });
+      await archivedItem.waitFor({ state: "visible" });
+      assert(
+        (await readCipher()).archivedDate,
+        "The archived item was not saved",
+      );
+      await archivedItem.getByRole("button", { name: /options/i }).click();
+      await page.getByRole("menuitem", { name: /unarchive/i }).click();
+      await archivedItem.waitFor({ state: "hidden" });
+      assert(
+        !(await readCipher()).archivedDate,
+        "The unarchived item was not saved",
+      );
+      console.log(
+        "[bw extension] Archive and unarchive updated the extension and server vaults",
+      );
+
+      const attachmentsUrl = `${popup}?uilocation=popout#/attachments?cipherId=${id}`;
+      const attachmentPage = await context.newPage();
+      attachmentPage.setDefaultTimeout(15_000);
+      const filename = "edgewarden-extension-test.txt";
+      const contents = Buffer.from(
+        "Attachment uploaded by the official browser extension\n",
+      );
+      await attachmentPage.goto(attachmentsUrl);
+      await attachmentPage.locator('input[type="file"]').setInputFiles({
+        name: filename,
+        mimeType: "text/plain",
+        buffer: contents,
+      });
+      await attachmentPage
+        .getByRole("button", { name: "Upload", exact: true })
+        .click();
+      await waitForCondition(
+        async () => (await readCipher()).attachments?.length === 1,
+        "Upload did not add an attachment",
+      );
+      await attachmentPage.goto("about:blank");
+      await attachmentPage.goto(attachmentsUrl);
+      const downloadButton = attachmentPage
+        .locator("app-download-attachment")
+        .getByRole("button");
+      const [download] = await Promise.all([
+        attachmentPage.waitForEvent("download"),
+        downloadButton.click(),
+      ]);
+      assert.equal(download.suggestedFilename(), filename);
+      assert.deepEqual(await readFile(await download.path()), contents);
+      console.log(
+        "[bw extension] Uploaded an attachment and decrypted the downloaded bytes",
+      );
+
+      await attachmentPage.close();
+      await page.goto(viewUrl);
+      await page.getByRole("button", { name: "Delete", exact: true }).click();
+      await page
+        .getByRole("dialog")
+        .getByRole("button", { name: /^(Yes|Delete)$/ })
+        .click();
+      await waitForCondition(
+        async () => Boolean((await readCipher()).deletedDate),
+        "The deleted item was not in the trash",
+      );
+      console.log(
+        "[bw extension] Created, edited, and moved an item to the trash",
+      );
+    } finally {
+      await context.close();
+    }
+  } finally {
+    await rm(profile, { recursive: true, force: true });
+  }
+}

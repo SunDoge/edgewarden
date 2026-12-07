@@ -1,3 +1,4 @@
+import { matchesAccountCiphertextFormat } from "../utils/user-decryption";
 import { vValidator } from "@hono/valibot-validator";
 import type { Context } from "hono";
 import { type Selectable, sql } from "kysely";
@@ -42,7 +43,10 @@ export const createFolder = factory.createHandlers(
   vValidator("json", FolderSchema),
   async (c) => {
     const { name } = c.req.valid("json");
-    const userId = c.get("user").id;
+    const user = c.get("user");
+    if (!matchesAccountCiphertextFormat(user, name))
+      return errorResponse("Invalid folder encryption format", 422);
+    const userId = user.id;
     const db = c.get("db");
     const id = crypto.randomUUID();
     const ts = now();
@@ -66,7 +70,10 @@ export const updateFolder = factory.createHandlers(
   vValidator("json", FolderSchema),
   async (c) => {
     const { name } = c.req.valid("json");
-    const userId = c.get("user").id;
+    const user = c.get("user");
+    if (!matchesAccountCiphertextFormat(user, name))
+      return errorResponse("Invalid folder encryption format", 422);
+    const userId = user.id;
     const db = c.get("db");
     const existing = c.get("folder");
     const id = existing.id;
@@ -106,12 +113,11 @@ export const deleteFolder = factory.createHandlers(async (c) => {
       .where("user_id", "=", userId)
       .where(sql<boolean>`mutation_token IS ${folder.mutation_token}`),
     conditionalFolderRevisionQuery(db, userId, mutationToken, ts),
+    // Folder-delete notifications remove the folder reference in clients
+    // without reloading their ciphers. Keep the ciphertext revision stable.
     db
       .updateTable("ciphers")
-      .set({
-        folder_id: null,
-        updated_at: sql<number>`MAX(updated_at + 1, ${ts})`,
-      })
+      .set({ folder_id: null })
       .where("folder_id", "=", id)
       .where("user_id", "=", userId)
       .where((eb) =>
@@ -191,10 +197,7 @@ async function deleteOwnedFolders(c: Context<HonoEnv>, requestedIds: string[]) {
     conditionalFolderRevisionQuery(db, userId, mutationToken, ts),
     db
       .updateTable("ciphers")
-      .set({
-        folder_id: null,
-        updated_at: sql<number>`MAX(updated_at + 1, ${ts})`,
-      })
+      .set({ folder_id: null })
       .where("user_id", "=", userId)
       .where((eb) =>
         eb(

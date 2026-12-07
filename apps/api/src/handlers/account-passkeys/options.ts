@@ -6,6 +6,7 @@ import {
 } from "@simplewebauthn/server";
 import { type Selectable, sql } from "kysely";
 import { factory } from "../../http/factory";
+import { redactedValidationHook } from "../../middleware/validation";
 import {
   PasskeyAssertionOptionsSchema,
   PasskeyEncryptionSchema,
@@ -15,15 +16,14 @@ import {
 import {
   assertAccountPasskeyCredential,
   handleGetAccountPasskeyAssertionOptions,
-  verifyUserSecret,
 } from "../../services/account-passkey-auth";
+import { verifyAccountActionSecret } from "../../services/account-action-verification";
 import {
   auditEventInsertQuery,
   auditRequestMetadata,
 } from "../../services/audit";
 import { invalidateUserCache } from "../../services/auth";
 import {
-  conditionalAccountPasskeyClaimQuery,
   conditionalRefreshTokenDeletionQuery,
   conditionalUserRevisionQuery,
   conditionalWebauthnChallengeConsumptionQuery,
@@ -45,6 +45,7 @@ import {
   normalizeAccountPasskeyName,
   normalizeRegistrationResponse,
   normalizeTransports,
+  passkeyManagementAuthorization,
   parseTransports,
   userIdToWebAuthnUserId,
   verifyAccountPasskeyToken,
@@ -65,24 +66,21 @@ export const listAccountPasskeys = factory.createHandlers(async (c) => {
   );
   return jsonResponse({
     data: credentials.map(accountPasskeyCredentialToResponse),
-    Data: credentials.map(accountPasskeyCredentialToResponse),
     object: "list",
-    Object: "list",
     continuationToken: null,
-    ContinuationToken: null,
   });
 });
 
 // POST /api/webauthn/attestation-options
 export const getAccountPasskeyAttestationOptions = factory.createHandlers(
-  vValidator("json", PasskeySecretSchema),
+  vValidator("json", PasskeySecretSchema, redactedValidationHook),
   async (c) => {
     const db = c.get("db");
     const user = c.get("user");
     const body = c.req.valid("json");
 
-    if (!(await verifyUserSecret(user, body))) {
-      return errorResponse("Master password verification failed", 400);
+    if (!(await verifyAccountActionSecret(c, body))) {
+      return errorResponse("User verification failed", 400);
     }
 
     const credentials = await webauthnDb.listAccountPasskeyCredentialsByUserId(
@@ -135,34 +133,34 @@ export const getAccountPasskeyAttestationOptions = factory.createHandlers(
       userId: user.id,
       rpId,
       purpose: "login",
+      management: passkeyManagementAuthorization(user),
     });
 
     return jsonResponse({
       options,
       token,
       object: "webAuthnRegisterAttestationOptions",
-      Object: "webAuthnRegisterAttestationOptions",
     });
   },
 );
 
 // POST /api/webauthn/assertion-options
 export const getAccountPasskeyActionAssertionOptions = factory.createHandlers(
-  vValidator("json", PasskeyAssertionOptionsSchema),
+  vValidator("json", PasskeyAssertionOptionsSchema, redactedValidationHook),
   async (c) => {
     const db = c.get("db");
     const user = c.get("user");
     const body = c.req.valid("json");
 
-    if (!(await verifyUserSecret(user, body))) {
-      return errorResponse("Master password verification failed", 400);
+    if (!(await verifyAccountActionSecret(c, body))) {
+      return errorResponse("User verification failed", 400);
     }
 
     let credentials = await webauthnDb.listAccountPasskeyCredentialsByUserId(
       db,
       user.id,
     );
-    const requestedId = String(body.credentialId || body.id || "").trim();
+    const requestedId = body.credentialId;
     if (requestedId) {
       credentials = credentials.filter((cred) => cred.id === requestedId);
       if (!credentials.length)
@@ -205,13 +203,14 @@ export const getAccountPasskeyActionAssertionOptions = factory.createHandlers(
       userId: user.id,
       rpId,
       purpose: "login",
+      management: passkeyManagementAuthorization(user),
+      credentialId: requestedId ? credentials[0]?.credential_id : undefined,
     });
 
     return jsonResponse({
       options,
       token,
       object: "webAuthnLoginAssertionOptions",
-      Object: "webAuthnLoginAssertionOptions",
     });
   },
 );

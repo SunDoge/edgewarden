@@ -1,5 +1,5 @@
 import { vValidator } from "@hono/valibot-validator";
-import { type Kysely, sql } from "kysely";
+import { sql } from "kysely";
 import { LIMITS } from "../config";
 import { factory } from "../http/factory";
 import { redactedValidationHook } from "../middleware/validation";
@@ -16,7 +16,12 @@ import {
   getCipherPermissions,
   getVisibleCipherCollectionIds,
 } from "../services/ciphers/access";
+import { notifyOrganizationCipherChange } from "../services/ciphers/notifications";
 import { cipherToResponse } from "../services/ciphers/presentation";
+import {
+  authorizedAttachmentDownloadQuery,
+  writableAttachmentCipherQuery,
+} from "../services/db/attachment-access";
 import * as attachmentUploadsDb from "../services/db/attachment-uploads";
 import * as attachmentsDb from "../services/db/attachments";
 import {
@@ -28,65 +33,26 @@ import {
   executeBatch,
   publishPendingAttachmentQuery,
 } from "../services/db/batch";
-import * as ciphersDb from "../services/db/ciphers";
-import { textColumnInJson } from "../services/db/json-array";
 import {
   logPushRelayFailure,
   publishPushVaultChange,
 } from "../services/push-relay";
-import { publishMutationVaultChange } from "../services/realtime";
-import type { DB } from "../types/db";
+import { publishVaultChange } from "../services/realtime";
 import {
   buildDirectUploadUrl,
   getSafeJwtSecret,
   parseDirectUploadPayload,
 } from "../utils/direct-upload";
 import {
+  attachmentSessionDevice,
   createAttachmentDownloadToken,
   createAttachmentUploadToken,
   verifyAttachmentDownloadToken,
   verifyAttachmentUploadToken,
 } from "../utils/jwt";
 import { errorResponse } from "../utils/response";
-import { now } from "../utils/time";
-
-async function canUploadAttachment(
-  db: Kysely<DB>,
-  cipher: { id: string; user_id: string | null; org_id: string | null },
-  userId: string,
-) {
-  if (cipher.user_id) return cipher.user_id === userId;
-  if (!cipher.org_id) return false;
-  const member = await db
-    .selectFrom("org_members")
-    .selectAll()
-    .where("org_id", "=", cipher.org_id)
-    .where("user_id", "=", userId)
-    .where("status", "=", "confirmed")
-    .executeTakeFirst();
-  if (!member) return false;
-  if (["manager", "admin", "owner"].includes(member.role) || member.access_all)
-    return true;
-  const links = await db
-    .selectFrom("cipher_collections")
-    .select("collection_id")
-    .where("cipher_id", "=", cipher.id)
-    .execute();
-  if (!links.length) return false;
-  const writable = await db
-    .selectFrom("collection_members")
-    .select("collection_id")
-    .where("org_member_id", "=", member.id)
-    .where(
-      textColumnInJson(
-        "collection_id",
-        links.map((link) => link.collection_id),
-      ),
-    )
-    .where("read_only", "=", 0)
-    .execute();
-  return writable.length === links.length;
-}
+import { now, toIso } from "../utils/time";
+import { loadCipherResponse } from "./ciphers/response";
 
 function sizeName(bytes: number): string {
   if (bytes < 1024) return `${bytes} Bytes`;
@@ -100,7 +66,37 @@ export const createAttachment = factory.createHandlers(
   vValidator("json", CreateAttachmentSchema, redactedValidationHook),
   async (c) => {
     const cipher = c.get("cipher");
+    const user = c.get("user");
+    if (cipher.deleted_at !== null)
+      return errorResponse("Cipher not found", 404);
     const body = c.req.valid("json");
+    const db = c.get("db");
+    const timestamp = now();
+    const authorized = writableAttachmentCipherQuery(
+      db,
+      cipher.id,
+      user.id,
+      timestamp,
+      user.security_stamp,
+      {
+        organizationAdmin: body.adminRequest,
+        device: attachmentSessionDevice(c.get("payload")),
+      },
+    );
+    if (body.adminRequest) {
+      if (!(await authorized.executeTakeFirst()))
+        return errorResponse("Cipher not found", 404);
+    }
+    if (
+      body.lastKnownRevisionDate &&
+      Math.floor(Date.parse(body.lastKnownRevisionDate) / 1000) !==
+        cipher.updated_at
+    ) {
+      return errorResponse(
+        "Cipher has been modified since it was last retrieved",
+        409,
+      );
+    }
     const secret = getSafeJwtSecret(c.env);
     if (!secret) return errorResponse("Server configuration error", 500);
     const maxBytes = getBlobStorageMaxBytes(
@@ -111,8 +107,9 @@ export const createAttachment = factory.createHandlers(
       return errorResponse("Attachment storage limit exceeded", 413);
 
     const id = crypto.randomUUID();
-    const db = c.get("db");
-    const timestamp = now();
+    // The client retains this response after sending the file. Plan the item
+    // revision here and apply it when the bytes are committed.
+    const cipherRevision = Math.max(timestamp, cipher.updated_at + 1);
     const attachments = await attachmentsDb.listByCipherIds(db, [cipher.id]);
     const collectionIds = await getVisibleCipherCollectionIds(
       db,
@@ -138,7 +135,7 @@ export const createAttachment = factory.createHandlers(
       created_at: now(),
     };
     const token = await createAttachmentUploadToken(
-      c.get("user").id,
+      c.get("payload"),
       cipher.id,
       id,
       {
@@ -148,29 +145,60 @@ export const createAttachment = factory.createHandlers(
       },
       secret,
     );
-    await db
+    const staged = await db
       .insertInto("attachment_uploads")
-      .values({
-        id,
-        cipher_id: cipher.id,
-        file_name: body.fileName,
-        size: body.fileSize,
-        key: body.key,
-        created_at: timestamp,
-        expires_at: timestamp + LIMITS.attachment.pendingUploadTtlSeconds,
-      })
-      .execute();
+      .columns([
+        "id",
+        "cipher_id",
+        "uploader_id",
+        "security_stamp",
+        "organization_admin",
+        "file_name",
+        "size",
+        "key",
+        "created_at",
+        "expires_at",
+        "cipher_revision",
+      ])
+      .expression(
+        authorized
+          .where("cipher.updated_at", "=", cipher.updated_at)
+          .clearSelect()
+          .select([
+            sql<string>`${id}`.as("id"),
+            "cipher.id as cipher_id",
+            sql<string>`${user.id}`.as("uploader_id"),
+            sql<string>`${user.security_stamp}`.as("security_stamp"),
+            sql<number>`${Number(body.adminRequest)}`.as("organization_admin"),
+            sql<string>`${body.fileName}`.as("file_name"),
+            sql<number>`${body.fileSize}`.as("size"),
+            sql<string>`${body.key}`.as("key"),
+            sql<number>`${timestamp}`.as("created_at"),
+            sql<number>`${timestamp + LIMITS.attachment.pendingUploadTtlSeconds}`.as(
+              "expires_at",
+            ),
+            sql<number>`${cipherRevision}`.as("cipher_revision"),
+          ]),
+      )
+      .executeTakeFirst();
+    if (staged.numInsertedOrUpdatedRows !== 1n)
+      return errorResponse("Cipher changed while preparing the upload", 409);
+    const projected = { ...cipher, updated_at: cipherRevision };
+    const response = cipherToResponse(
+      body.adminRequest
+        ? { ...projected, folder_id: null, favorite: 0, archived_at: null }
+        : projected,
+      [...attachments, pendingAttachment],
+      collectionIds,
+      permissions,
+      body.adminRequest ? "cipherMini" : "cipher",
+    );
     return c.json({
       object: "attachment-fileUpload",
       attachmentId: id,
       fileUploadType: 0,
-      cipherResponse: cipherToResponse(
-        cipher,
-        [...attachments, pendingAttachment],
-        collectionIds,
-        permissions,
-        "cipher",
-      ),
+      cipherResponse: body.adminRequest ? null : response,
+      cipherMiniResponse: body.adminRequest ? response : null,
       url: buildDirectUploadUrl(
         c.req.raw,
         `/api/ciphers/${cipher.id}/attachment/${id}`,
@@ -201,6 +229,8 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
     : pendingWithoutToken && authenticatedUser
       ? {
           userId: authenticatedUser.id,
+          securityStamp: authenticatedUser.security_stamp,
+          device: attachmentSessionDevice(c.get("payload")),
           cipherId: pendingWithoutToken.cipher_id,
           attachmentId: pendingWithoutToken.id,
           fileName: pendingWithoutToken.file_name,
@@ -216,34 +246,42 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
     claims.attachmentId !== c.req.param("attachmentId")
   )
     return errorResponse("Invalid or expired upload token", 401);
-  const cipher = await ciphersDb.getCipherById(
-    c.get("db"),
+  const db = c.get("db");
+  const timestamp = now();
+  const pending =
+    pendingWithoutToken ??
+    (await attachmentUploadsDb.getPendingAttachmentUpload(
+      db,
+      claims.attachmentId,
+      claims.cipherId,
+      timestamp,
+    ));
+  const organizationAdmin = Boolean(pending?.organization_admin);
+  const authorized = writableAttachmentCipherQuery(
+    db,
     claims.cipherId,
     claims.userId,
+    timestamp,
+    claims.securityStamp,
+    { organizationAdmin, device: claims.device },
   );
-  const attachment = await attachmentsDb.getByIdIncludingDeleted(
-    c.get("db"),
-    claims.attachmentId,
-  );
-  if (
-    !cipher ||
-    !(await canUploadAttachment(c.get("db"), cipher, claims.userId))
-  )
-    return errorResponse("Attachment not found", 404);
+  const [cipher, attachment] = await Promise.all([
+    authorized
+      .select(["cipher.org_id", "cipher.updated_at"])
+      .executeTakeFirst(),
+    attachmentsDb.getByIdIncludingDeleted(db, claims.attachmentId),
+  ]);
+  if (!cipher) return errorResponse("Attachment not found", 404);
   if (attachment) {
     return attachment.cipher_id === cipher.id && attachment.deleted_at === null
       ? new Response(null, { status: 201 })
       : errorResponse("Attachment not found", 404);
   }
-  const timestamp = now();
-  const pending = await attachmentUploadsDb.getPendingAttachmentUpload(
-    c.get("db"),
-    claims.attachmentId,
-    cipher.id,
-    timestamp,
-  );
   if (
     !pending ||
+    (pending.uploader_id !== null && pending.uploader_id !== claims.userId) ||
+    (pending.security_stamp !== null &&
+      pending.security_stamp !== claims.securityStamp) ||
     pending.file_name !== claims.fileName ||
     pending.key !== claims.key ||
     pending.size !== claims.fileSize
@@ -264,7 +302,7 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
     cipher.id,
     claims.attachmentId,
   );
-  const publicationTimestamp = Math.max(timestamp, cipher.updated_at + 1);
+  const publicationTimestamp = Math.max(now(), cipher.updated_at + 1);
   try {
     await putBlobObject(c.env, objectKey, upload.body, {
       size: upload.size,
@@ -278,13 +316,17 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
       publishPendingAttachmentQuery(c.get("db"), {
         attachmentId: claims.attachmentId,
         cipherId: cipher.id,
+        userId: claims.userId,
+        securityStamp: claims.securityStamp,
+        device: claims.device,
+        organizationAdmin,
         fileName: claims.fileName,
         key: claims.key,
         fileSize: claims.fileSize,
         sizeName: sizeName(claims.fileSize),
         storageKey: objectKey,
         timestamp: publicationTimestamp,
-        authorizationTime: timestamp,
+        authorizationTime: now(),
       }),
       completePendingAttachmentUploadQuery(
         c.get("db"),
@@ -296,7 +338,7 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
         cipher.id,
         claims.attachmentId,
         objectKey,
-        publicationTimestamp,
+        pending.cipher_revision ?? publicationTimestamp,
       ),
       attachmentRevisionQuery(
         c.get("db"),
@@ -309,34 +351,60 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
     await discardUnpublishedBlob(c.env, objectKey).catch(() => undefined);
     throw error;
   }
-  const published = await attachmentsDb.getByIdIncludingDeleted(
-    c.get("db"),
-    claims.attachmentId,
-  );
+  const published = await db
+    .selectFrom("attachments as attachment")
+    .innerJoin("ciphers as cipher", "cipher.id", "attachment.cipher_id")
+    .select([
+      "attachment.storage_key",
+      "attachment.deleted_at",
+      "cipher.updated_at",
+    ])
+    .where("attachment.id", "=", claims.attachmentId)
+    .executeTakeFirst();
   if (published?.storage_key !== objectKey) {
     await discardUnpublishedBlob(c.env, objectKey);
-    if (!published)
+    if (!published || published.deleted_at !== null)
       return errorResponse("Attachment upload is no longer available", 409);
+    return new Response(null, { status: 201 });
+  }
+  const contextId = c.req.header("X-Device-Identifier") ?? null;
+  const resource = {
+    resource: "cipher",
+    action: "upsert",
+    operation: "update",
+    id: cipher.id,
+    contextId,
+    resourceRevisionDate: toIso(published.updated_at),
+  } as const;
+  if (cipher.org_id) {
+    c.executionCtx.waitUntil(
+      notifyOrganizationCipherChange(c.env, {
+        actorId: claims.userId,
+        organizationId: cipher.org_id,
+        revision: publicationTimestamp,
+        change: resource,
+        actorOnly: false,
+      }).catch((error) =>
+        logPushRelayFailure("organization.cipher.realtime.failed", error),
+      ),
+    );
+    return new Response(null, { status: 201 });
   }
   c.executionCtx.waitUntil(
     Promise.all([
-      publishMutationVaultChange(
+      publishVaultChange(
         c.env,
-        claims.userId,
-        cipher.org_id,
-        {
-          resource: "cipher",
-          action: "upsert",
-          id: cipher.id,
-        },
+        [claims.userId],
         publicationTimestamp,
+        resource,
       ).catch((error) => logPushRelayFailure("realtime.publish.failed", error)),
       publishPushVaultChange(
         c.env,
         claims.userId,
-        cipher.org_id,
-        c.req.header("X-Device-Identifier") ?? null,
+        null,
+        contextId,
         publicationTimestamp,
+        { resource },
       ).catch((error) => logPushRelayFailure("push.publish.failed", error)),
     ]),
   );
@@ -345,19 +413,38 @@ export const uploadAttachment = factory.createHandlers(async (c, next) => {
 
 export const renewAttachmentUpload = factory.createHandlers(async (c) => {
   const cipher = c.get("cipher");
+  const user = c.get("user");
   const attachmentId = c.req.param("attachmentId");
   if (!attachmentId) return errorResponse("Attachment id required", 400);
+  if (cipher.deleted_at !== null) return errorResponse("Cipher not found", 404);
   const pending = await attachmentUploadsDb.getPendingAttachmentUpload(
     c.get("db"),
     attachmentId,
     cipher.id,
     now(),
   );
-  if (!pending) return errorResponse("Attachment upload not found", 404);
+  if (
+    !pending ||
+    (pending.uploader_id !== null && pending.uploader_id !== user.id) ||
+    (pending.security_stamp !== null &&
+      pending.security_stamp !== user.security_stamp)
+  )
+    return errorResponse("Attachment upload not found", 404);
+  if (pending.organization_admin) {
+    const authorized = await writableAttachmentCipherQuery(
+      c.get("db"),
+      cipher.id,
+      user.id,
+      now(),
+      user.security_stamp,
+      { organizationAdmin: true },
+    ).executeTakeFirst();
+    if (!authorized) return errorResponse("Attachment upload not found", 404);
+  }
   const secret = getSafeJwtSecret(c.env);
   if (!secret) return errorResponse("Server configuration error", 500);
   const token = await createAttachmentUploadToken(
-    c.get("user").id,
+    c.get("payload"),
     cipher.id,
     pending.id,
     {
@@ -389,12 +476,16 @@ export const getAttachment = factory.createHandlers(async (c) => {
   if (!secret || !attachment.storage_key)
     return errorResponse("Attachment content not found", 404);
   const token = await createAttachmentDownloadToken(
-    c.get("user").id,
+    c.get("payload"),
     cipher.id,
     attachment.id,
     attachment.storage_key,
     secret,
+    c.get("organizationCipherAdminGuard")
+      ? { organizationAdmin: true }
+      : undefined,
   );
+  c.header("Cache-Control", "private, no-store");
   return c.json({
     object: "attachment",
     id: attachment.id,
@@ -416,15 +507,14 @@ export const downloadAttachment = factory.createHandlers(async (c) => {
   if (!secret || !token) return errorResponse("Download token required", 401);
   const claims = await verifyAttachmentDownloadToken(token, secret);
   if (!claims) return errorResponse("Invalid or expired download token", 401);
-  const attachment = await attachmentsDb.getById(
+  const allowed = await authorizedAttachmentDownloadQuery(
     c.get("db"),
-    claims.attachmentId,
-  );
-  if (
-    !attachment ||
-    attachment.cipher_id !== claims.cipherId ||
-    attachment.storage_key !== claims.storageKey
-  )
+    claims,
+    now(),
+  ).executeTakeFirst();
+  if (!allowed && claims.emergencyAccessId)
+    return errorResponse("Emergency access is no longer approved.", 403);
+  if (!allowed?.attachment_id)
     return errorResponse("Attachment not found", 404);
   const object = await getBlobObject(c.env, claims.storageKey);
   if (!object?.body) return errorResponse("Attachment content not found", 404);
@@ -439,21 +529,40 @@ export const downloadAttachment = factory.createHandlers(async (c) => {
 
 export const deleteAttachment = factory.createHandlers(async (c) => {
   const cipher = c.get("cipher");
+  const user = c.get("user");
   const id = c.req.param("attachmentId");
   if (!id) return errorResponse("Attachment id required", 400);
-  const attachment = await attachmentsDb.getById(c.get("db"), id);
-  if (!attachment || attachment.cipher_id !== cipher.id)
-    return errorResponse("Attachment not found", 404);
+  const db = c.get("db");
+  const organizationAdmin = Boolean(c.get("organizationCipherAdminGuard"));
   const ts = Math.max(now(), cipher.updated_at + 1);
   const deletionToken = crypto.randomUUID();
-  const [deleted] = await c.get("dbDialect").batch([
-    c
-      .get("db")
+  const authorized = writableAttachmentCipherQuery(
+    db,
+    cipher.id,
+    user.id,
+    now(),
+    user.security_stamp,
+    { allowTrashed: true, organizationAdmin },
+  );
+  // The official client cancels a failed direct upload through the ordinary
+  // attachment delete endpoint. Pending and published rows cannot coexist.
+  const [cancelled, deleted] = await c.get("dbDialect").batch([
+    db
+      .deleteFrom("attachment_uploads")
+      .where("id", "=", id)
+      .where("cipher_id", "=", cipher.id)
+      .where("uploader_id", "=", user.id)
+      .where("security_stamp", "=", user.security_stamp)
+      .where("organization_admin", "=", Number(organizationAdmin))
+      .where(({ exists }) => exists(authorized)),
+    db
       .updateTable("attachments")
       .set({ deleted_at: ts, deletion_token: deletionToken })
       .where("id", "=", id)
       .where("cipher_id", "=", cipher.id)
-      .where("deleted_at", "is", null),
+      .where("deleted_at", "is", null)
+      .where(({ exists }) => exists(authorized))
+      .where(c.get("organizationCipherAdminGuard") ?? sql<boolean>`true`),
     deletedAttachmentCipherUpdateQuery(
       c.get("db"),
       cipher.id,
@@ -482,7 +591,13 @@ export const deleteAttachment = factory.createHandlers(async (c) => {
       ts,
     ),
   ]);
-  if (deleted.numAffectedRows !== 1n)
+  if (cancelled.numAffectedRows !== 1n && deleted.numAffectedRows !== 1n)
     return errorResponse("Attachment not found", 404);
-  return new Response(null, { status: 204 });
+  const updated = await loadCipherResponse(c, cipher.id);
+  return updated
+    ? c.json({
+        cipher: { ...updated, object: "cipherMini" },
+        object: "deleteAttachment",
+      })
+    : errorResponse("Cipher access changed after attachment deletion", 409);
 });

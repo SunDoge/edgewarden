@@ -5,13 +5,14 @@ import {
   checkAccountRateLimit,
   checkIpRateLimit,
 } from "../middleware/rate-limit";
+import { AccountActionVerificationSchema } from "../schemas/accounts";
 import {
   AuthenticatorDeleteSchema,
   DisableTotpSchema,
   RecoverTwoFactorSchema,
-  SecretVerificationSchema,
   TotpSetupSchema,
 } from "../schemas/two-factor";
+import { verifyAccountActionSecret } from "../services/account-action-verification";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
 import { invalidateUserCache, verifyPassword } from "../services/auth";
 import {
@@ -33,6 +34,10 @@ import {
   twoFactorRecoveryResponse,
 } from "../services/two-factor-presentation";
 import {
+  completeTwoFactorRecovery,
+  matchesTwoFactorRecoveryCode,
+} from "../services/two-factor-recovery";
+import {
   createTwoFactorAuthenticatorToken,
   verifyTwoFactorAuthenticatorToken,
 } from "../utils/jwt";
@@ -51,7 +56,7 @@ function randomBase32Secret(length = 32): string {
   return out;
 }
 
-function generateRecoveryCode(): string {
+export function generateRecoveryCode(): string {
   const bytes = new Uint8Array(8);
   crypto.getRandomValues(bytes);
   return Array.from(bytes)
@@ -65,6 +70,8 @@ export const listTwoFactor = factory.createHandlers(async (c) => {
     [];
   if (isTotpEnabled(c.get("user").totp_secret))
     providers.push({ enabled: true, type: 0, object: "twoFactorProvider" });
+  if (c.get("user").two_factor_email)
+    providers.push({ enabled: true, type: 1, object: "twoFactorProvider" });
   if (userYubicoPublicIds(c.get("user") as any).length)
     providers.push({ enabled: true, type: 3, object: "twoFactorProvider" });
   if (
@@ -79,17 +86,10 @@ export const listTwoFactor = factory.createHandlers(async (c) => {
 });
 
 export const getAuthenticator = factory.createHandlers(
-  vValidator("json", SecretVerificationSchema),
+  vValidator("json", AccountActionVerificationSchema),
   async (c) => {
     const user = c.get("user");
-    const { masterPasswordHash } = c.req.valid("json");
-    if (
-      !(await verifyPassword(
-        masterPasswordHash,
-        user.master_password_hash,
-        user.email,
-      ))
-    ) {
+    if (!(await verifyAccountActionSecret(c, c.req.valid("json")))) {
       return errorResponse("User verification failed.", 400);
     }
     const encryptedSecret = user.totp_secret;
@@ -229,7 +229,7 @@ export const disableAuthenticator = factory.createHandlers(
         .updateTable("users")
         .set({
           totp_secret: null,
-          totp_recovery_code: null,
+          ...(user.two_factor_email ? {} : { totp_recovery_code: null }),
           security_stamp: securityStamp,
           updated_at: ts,
         })
@@ -287,6 +287,7 @@ export const disableTwoFactor = factory.createHandlers(
         .updateTable("users")
         .set({
           totp_secret: null,
+          two_factor_email: null,
           totp_recovery_code: null,
           yubikey_config: serializeYubikeyConfig({ keys: [], nfc: false }),
           security_stamp: securityStamp,
@@ -326,17 +327,10 @@ export const disableTwoFactor = factory.createHandlers(
 );
 
 export const getRecoveryCode = factory.createHandlers(
-  vValidator("json", SecretVerificationSchema),
+  vValidator("json", AccountActionVerificationSchema),
   async (c) => {
     const user = c.get("user");
-    const { masterPasswordHash } = c.req.valid("json");
-    if (
-      !(await verifyPassword(
-        masterPasswordHash,
-        user.master_password_hash,
-        user.email,
-      ))
-    ) {
+    if (!(await verifyAccountActionSecret(c, c.req.valid("json")))) {
       return errorResponse("User verification failed.", 400);
     }
     const encrypted = user.totp_recovery_code;
@@ -357,20 +351,6 @@ export const getRecoveryCode = factory.createHandlers(
   },
 );
 
-function normalizeRecoveryCode(value: string): string {
-  return value.replace(/[\s-]/g, "").toUpperCase();
-}
-
-function constantTimeEqual(a: string, b: string): boolean {
-  const left = new TextEncoder().encode(a);
-  const right = new TextEncoder().encode(b);
-  let difference = left.length ^ right.length;
-  const length = Math.max(left.length, right.length);
-  for (let index = 0; index < length; index++)
-    difference |= (left[index] ?? 0) ^ (right[index] ?? 0);
-  return difference === 0;
-}
-
 /** Public recovery requires both independent secrets and always returns a generic failure. */
 export const recoverTwoFactor = factory.createHandlers(
   vValidator("json", RecoverTwoFactorSchema),
@@ -385,7 +365,6 @@ export const recoverTwoFactor = factory.createHandlers(
     }
     const db = c.get("db");
     const user = await usersDb.getUserByEmail(db, email);
-    const suppliedCode = normalizeRecoveryCode(body.recoveryCode);
     const validPassword = user
       ? await verifyPassword(
           body.masterPasswordHash,
@@ -405,53 +384,15 @@ export const recoverTwoFactor = factory.createHandlers(
         storedRecoveryCode = null;
       }
     }
-    const validCode = storedRecoveryCode
-      ? constantTimeEqual(
-          suppliedCode,
-          normalizeRecoveryCode(storedRecoveryCode),
-        )
-      : false;
-    if (!user || user.status !== "active" || !validPassword || !validCode) {
+    if (
+      !user ||
+      !validPassword ||
+      !storedRecoveryCode ||
+      !matchesTwoFactorRecoveryCode(body.recoveryCode, storedRecoveryCode) ||
+      !(await completeTwoFactorRecovery(c, user))
+    ) {
       return errorResponse("Invalid credentials or recovery code.", 400);
     }
-    const ts = now();
-    const securityStamp = crypto.randomUUID();
-    const [updated] = await c.get("dbDialect").batch([
-      db
-        .updateTable("users")
-        .set({
-          totp_secret: null,
-          totp_recovery_code: null,
-          yubikey_config: serializeYubikeyConfig({ keys: [], nfc: false }),
-          security_stamp: securityStamp,
-          updated_at: ts,
-        })
-        .where("id", "=", user.id)
-        .where("totp_recovery_code", "=", user.totp_recovery_code),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
-      conditionalTwoFactorCredentialDeletionQuery(db, user.id, securityStamp),
-      conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
-      auditEventInsertQuery(
-        db,
-        {
-          actorUserId: user.id,
-          action: "account.two_factor.recovered",
-          category: "auth",
-          level: "warning",
-          targetType: "user",
-          targetId: user.id,
-          metadata: { ...auditRequestMetadata(c.req.raw), email },
-        },
-        sql<boolean>`EXISTS (
-					SELECT 1 FROM users
-					WHERE id = ${user.id} AND security_stamp = ${securityStamp}
-				)`,
-        ts,
-      ),
-    ]);
-    if (updated.numAffectedRows !== 1n)
-      return errorResponse("Invalid credentials or recovery code.", 400);
-    invalidateUserCache(user.id);
     return new Response(null, { status: 204 });
   },
 );

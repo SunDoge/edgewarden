@@ -200,7 +200,9 @@ export function filterAndSortVaultItems<T extends CipherResponse>(
     .sort((a, b) =>
       match(options.sort)
         .with("name", () =>
-          a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+          (a.name ?? "").localeCompare(b.name ?? "", undefined, {
+            sensitivity: "base",
+          }),
         )
         .with(
           "created",

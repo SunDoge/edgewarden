@@ -29,7 +29,7 @@ export const prelogin = factory.createHandlers(
         memory: user?.kdf_memory ?? null,
         parallelism: user?.kdf_parallelism ?? null,
       },
-      salt: email.toLowerCase(),
+      salt: user?.master_password_salt ?? email.toLowerCase(),
     });
   },
 );

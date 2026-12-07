@@ -3,3 +3,29 @@
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
   Permissions-Policy: camera=(self), microphone=(), geolocation=(), payment=(), usb=()
+
+/webauthn-connector.html
+  ! X-Frame-Options
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'self' chrome-extension: moz-extension: safari-web-extension: file:; base-uri 'none'; form-action 'none'
+  Cache-Control: no-store
+
+/webauthn-connector
+  ! X-Frame-Options
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'self' chrome-extension: moz-extension: safari-web-extension: file:; base-uri 'none'; form-action 'none'
+  Cache-Control: no-store
+
+/webauthn-fallback-connector.html
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'
+  Cache-Control: no-store
+
+/webauthn-fallback-connector
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'
+  Cache-Control: no-store
+
+/webauthn-mobile-connector.html
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'
+  Cache-Control: no-store
+
+/webauthn-mobile-connector
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'
+  Cache-Control: no-store

@@ -3,6 +3,8 @@ export interface VaultRealtimeClientOptions {
   onOpen?: () => Promise<void> | void;
   onRevision: (revision: number) => Promise<void> | void;
   onAuthRequest?: (authRequestId: string) => Promise<void> | void;
+  onLogout?: () => Promise<void> | void;
+  deviceIdentifier?: string;
   onResource?: (change: VaultResourceChange) => Promise<void> | void;
   origin?: string;
   createSocket?: (url: string) => WebSocket;
@@ -22,6 +24,8 @@ export class VaultRealtimeClient {
   readonly #onOpen: () => Promise<void> | void;
   readonly #onRevision: (revision: number) => Promise<void> | void;
   readonly #onAuthRequest: (authRequestId: string) => Promise<void> | void;
+  readonly #onLogout: () => Promise<void> | void;
+  readonly #deviceIdentifier: string | undefined;
   readonly #onResource: (change: VaultResourceChange) => Promise<void> | void;
   readonly #origin: string;
   readonly #createSocket: (url: string) => WebSocket;
@@ -37,6 +41,8 @@ export class VaultRealtimeClient {
     this.#onOpen = options.onOpen ?? (() => undefined);
     this.#onRevision = options.onRevision;
     this.#onAuthRequest = options.onAuthRequest ?? (() => undefined);
+    this.#onLogout = options.onLogout ?? (() => undefined);
+    this.#deviceIdentifier = options.deviceIdentifier;
     this.#onResource = options.onResource ?? (() => undefined);
     this.#origin = options.origin ?? window.location.origin;
     this.#createSocket = options.createSocket ?? ((url) => new WebSocket(url));
@@ -74,6 +80,18 @@ export class VaultRealtimeClient {
       socket.addEventListener("message", (event) => {
         if (this.#socket !== socket || this.#stopped) return;
         const raw = String(event.data);
+        const logout = safeParseJsonWithSchema(raw, LogoutMessageSchema);
+        if (logout) {
+          if (logout.contextId !== this.#deviceIdentifier) {
+            this.stop();
+            void Promise.resolve()
+              .then(this.#onLogout)
+              .catch((error) => {
+                console.warn("Vault realtime logout failed", error);
+              });
+          }
+          return;
+        }
         const revision = safeParseJsonWithSchema(
           raw,
           VaultRevisionMessageSchema,
@@ -132,6 +150,11 @@ import * as v from "valibot";
 const VaultRevisionMessageSchema = v.object({
   type: v.literal("vault-revision"),
   revisionDate: v.pipe(v.number(), v.finite()),
+});
+
+const LogoutMessageSchema = v.object({
+  type: v.literal("logout"),
+  contextId: v.nullable(v.string()),
 });
 
 const AuthRequestMessageSchema = v.object({

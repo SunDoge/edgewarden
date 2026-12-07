@@ -1,18 +1,20 @@
-import type { CipherInput } from "@edgewarden/shared";
+import { type CipherInput, isSealedCipherData } from "@edgewarden/shared";
 import { vValidator } from "@hono/valibot-validator";
 import type { Context } from "hono";
-import { sql } from "kysely";
+import { type RawBuilder, sql } from "kysely";
 import type { HonoEnv } from "../../env";
 import { factory } from "../../http/factory";
 import { redactedValidationHook } from "../../middleware/validation";
 import { CipherSchema, CipherShareSchema } from "../../schemas/ciphers";
 import {
+  cipherWriteGuard,
   conditionalCipherRevisionQuery,
   getCipherPermissions,
   getVisibleCipherCollectionIds,
   organizationCipherViewStateQuery,
   validateOrganizationCollections,
 } from "../../services/ciphers/access";
+import { matchesAccountEncryptionKey } from "../../services/ciphers/encryption-context";
 import {
   buildCipherData,
   cipherToResponse,
@@ -52,12 +54,35 @@ export const getCipher = factory.createHandlers(async (c) => {
   );
 });
 
+export const getCipherAdmin = factory.createHandlers(async (c) => {
+  const response = await loadCipherResponse(
+    c,
+    c.get("cipher").id,
+    undefined,
+    "cipherMiniDetails",
+  );
+  return response ? c.json(response) : errorResponse("Not found", 404);
+});
+
 // PUT /api/ciphers/:id
 const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
   const user = c.get("user");
   const db = c.get("db");
   const cipher = c.get("cipher");
+  const adminGuard = c.get("organizationCipherAdminGuard");
+  if (adminGuard && body.encryptedFor && body.encryptedFor !== user.id)
+    return errorResponse("Cipher was not encrypted for the current user", 400);
   const requestedOrganizationId = body.organizationId ?? null;
+  if (
+    isSealedCipherData(JSON.parse(cipher.data).data) &&
+    !isSealedCipherData(body.data)
+  )
+    return errorResponse(
+      "This item requires a client that supports sealed items.",
+      422,
+    );
+  if (!requestedOrganizationId && !matchesAccountEncryptionKey(body, user))
+    return errorResponse("Invalid key cipher", 422);
   const sharingPersonalCipher =
     cipher.org_id === null && requestedOrganizationId !== null;
   if (
@@ -65,19 +90,21 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
     !sharingPersonalCipher
   )
     return errorResponse("Cipher ownership cannot be changed", 400);
-  const collectionIds = body.collectionIds ?? [];
+  const collectionIds = [...new Set(body.collectionIds ?? [])];
   if (!requestedOrganizationId && collectionIds.length)
     return errorResponse("Personal ciphers cannot use collections", 400);
   if (
+    !adminGuard &&
     body.folderId &&
     !(await foldersDb.getFolderById(db, body.folderId, user.id))
   ) {
     return errorResponse("Folder not found", 400);
   }
+  let destinationGuard: RawBuilder<boolean> | undefined;
   if (sharingPersonalCipher) {
     const access = await validateOrganizationCollections(
       db,
-      user.id,
+      user,
       requestedOrganizationId,
       collectionIds,
     );
@@ -86,6 +113,7 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
         access.error,
         access.error.includes("not found") ? 404 : 403,
       );
+    destinationGuard = access.writeGuard;
   }
   if (body.lastKnownRevisionDate) {
     const expectedRevision = Math.floor(
@@ -134,6 +162,7 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
     .where("id", "=", cipher.id)
     .where(sql<boolean>`mutation_token IS ${cipher.mutation_token}`)
     .where(attachmentMutation.guard)
+    .where(adminGuard ?? destinationGuard ?? cipherWriteGuard(db, user, cipher))
     .$if(Boolean(body.lastKnownRevisionDate), (query) =>
       query.where("updated_at", "=", cipher.updated_at),
     );
@@ -144,7 +173,7 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
     .where("mutation_token", "=", mutationToken);
   const followupQueries: EdgewardenBatchQuery[] = [
     ...attachmentMutation.queries,
-    ...(requestedOrganizationId
+    ...(requestedOrganizationId && !adminGuard
       ? [
           organizationCipherViewStateQuery(db, {
             cipherId: cipher.id,

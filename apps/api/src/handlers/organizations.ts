@@ -1,5 +1,5 @@
 import { vValidator } from "@hono/valibot-validator";
-import { sql } from "kysely";
+import { type Kysely, sql } from "kysely";
 import * as v from "valibot";
 import { factory } from "../http/factory";
 import {
@@ -16,6 +16,7 @@ import {
 } from "../services/db/batch";
 import { organizationAdminToResponse } from "../services/organizations/admin-presentation";
 import { profileOrganizationToResponse } from "../services/organizations/profile-presentation";
+import type { DB } from "../types/db";
 import { errorResponse } from "../utils/response";
 import { now } from "../utils/time";
 
@@ -79,15 +80,27 @@ export const getOrganizationPublicKey = factory.createHandlers(
   },
 );
 
+const publicKeyUser = vValidator(
+  "param",
+  v.object({ userId: v.pipe(v.string(), v.uuid()) }),
+);
+
+function activeUserForPublicKey(db: Kysely<DB>, userId: string) {
+  return db
+    .selectFrom("users")
+    .where("id", "=", userId)
+    .where("status", "=", "active")
+    .where("deletion_requested_at", "is", null);
+}
+
 export const getUserPublicKey = factory.createHandlers(
-  vValidator("param", v.object({ userId: v.pipe(v.string(), v.uuid()) })),
+  publicKeyUser,
   async (c) => {
-    const user = await c
-      .get("db")
-      .selectFrom("users")
+    const user = await activeUserForPublicKey(
+      c.get("db"),
+      c.req.valid("param").userId,
+    )
       .select(["id", "public_key"])
-      .where("id", "=", c.req.valid("param").userId)
-      .where("status", "=", "active")
       .executeTakeFirst();
     if (!user?.public_key)
       return errorResponse("User public key not found", 404);
@@ -95,6 +108,26 @@ export const getUserPublicKey = factory.createHandlers(
       userId: user.id,
       publicKey: user.public_key,
       object: "userKey",
+    });
+  },
+);
+
+export const getUserPublicKeys = factory.createHandlers(
+  publicKeyUser,
+  async (c) => {
+    const user = await activeUserForPublicKey(
+      c.get("db"),
+      c.req.valid("param").userId,
+    )
+      .select(["public_key", "signed_public_key", "verifying_key"])
+      .executeTakeFirst();
+    if (!user?.public_key)
+      return errorResponse("User public keys not found", 404);
+    return c.json({
+      object: "publicKeys",
+      publicKey: user.public_key,
+      signedPublicKey: user.signed_public_key,
+      verifyingKey: user.verifying_key,
     });
   },
 );

@@ -87,6 +87,7 @@
           bind:form={editor}
           {isCreating}
           {isEditing}
+          restrictFields={Boolean(isEditing && selectedItem?.hidePasswords)}
           {folders}
           {organizations}
           {collections}
@@ -98,20 +99,22 @@
         <VaultItemDetail
           item={selectedItem}
           {folders}
-          canShare={organizations.length > 0}
           {totp}
           {attachmentBusy}
-          {cloneBusy}
-          {onFavorite}
-          {onArchive}
-          {onRestore}
-          {onEdit}
-          {onCloneToPersonal}
-          onShare={onEdit}
-          {onDelete}
-          {onAttachmentUpload}
           {onAttachmentDownload}
-          {onAttachmentDelete}
+          actions={{
+            canShare: organizations.length > 0,
+            cloneBusy,
+            onFavorite,
+            onArchive,
+            onRestore,
+            onEdit,
+            onCloneToPersonal,
+            onShare: onEdit,
+            onDelete,
+            onAttachmentUpload,
+            onAttachmentDelete,
+          }}
         />
       {:else if isSyncing}
         <div class="flex flex-col gap-6" aria-label={m.ui_loading_item_details()}>

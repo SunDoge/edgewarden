@@ -63,12 +63,15 @@ Use different secrets for development, demo, and production.
 
 ### Optional integrations
 
+After signing in as an administrator, open **Settings → Cloudflare** to copy
+deployment key names and see where to configure each one.
+
 You can leave **all of these unset** for an initial deployment. Omit unused
 settings rather than entering placeholder credentials.
 
 | Name                    | Type                                                       | When needed / what to enter                                                                                                                                 |
 | ----------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `EMAIL_FROM`            | Variable                                                   | Enables transactional email when a provider is available. Use a verified sender such as `Edgewarden <vault@example.com>`. Leave unset to disable all email. |
+| `EMAIL_FROM`            | Variable                                                   | Overrides the sender saved in the Email tab and enables delivery when a provider is available. Use a verified sender such as `Edgewarden <vault@example.com>`. |
 | `EMAIL_PRIVACY_MODE`    | Variable                                                   | `minimal` (default) keeps Emergency Access mail generic; `detailed` includes the event and actor identity.                                                  |
 | `EMAIL_PROVIDER`        | Variable                                                   | Optional: `auto` (default), `cloudflare`, or `resend`. `auto` prefers the native Cloudflare Email Service binding, then Resend.                             |
 | `EMAIL_REPLY_TO`        | Variable                                                   | Optional verified reply-to address for transactional messages.                                                                                              |
@@ -84,13 +87,15 @@ settings rather than entering placeholder credentials.
 Turnstile protection is enabled when its secret is present, so do not configure
 the secret without the matching public site key.
 
-Transactional email is used for account invitations and Emergency Access state changes. The repository
+Transactional email is used for account invitations, Emergency Access notices,
+password hints, account email verification and changes, new-device sign-in
+and two-step recovery notices, and Send recipient verification codes. The repository
 already declares the native `EMAIL` binding; Cloudflare delivery requires an
 onboarded sending domain and an account plan that permits the intended
 recipients. Resend is an independent alternative. Email delivery runs in the
 background and never changes whether the underlying vault operation succeeds.
-Administrators can manage the provider, sender, privacy mode, and encrypted
-Resend credential from the Email tab in user management. The variables above
+Administrators can manage the provider, sender, privacy mode, encrypted
+Resend credential, and new-device verification from the Email tab in user management. The variables above
 remain deployment-level overrides for existing installations.
 
 ### Ordinary variables and deployment credentials

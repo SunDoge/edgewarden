@@ -35,6 +35,7 @@
     form = $bindable(),
     isCreating,
     isEditing,
+    restrictFields = false,
     folders,
     organizations,
     collections,
@@ -45,6 +46,7 @@
     form: VaultEditorForm;
     isCreating: boolean;
     isEditing: boolean;
+    restrictFields?: boolean;
     folders: FolderOption[];
     organizations: OrganizationOption[];
     collections: CollectionOption[];
@@ -192,7 +194,7 @@
             <Field.Field orientation="horizontal" data-disabled={Boolean(collection.readOnly)}
               ><Checkbox
                 checked={form.collectionIds.includes(collection.id)}
-                disabled={Boolean(collection.readOnly)}
+                disabled={restrictFields || Boolean(collection.readOnly)}
                 onCheckedChange={(checked) => toggleCollection(collection.id, checked)}
               /><Field.Label
                 >{collection.name}{collection.readOnly ? m.ui_read_only_2() : ""}</Field.Label
@@ -229,7 +231,18 @@
       ></Field.Field
     >
 
-    {#if form.type === CipherType.Login}
+    {#if !restrictFields}
+      <Field.Field orientation="horizontal">
+        <Checkbox id="item-reprompt" bind:checked={form.reprompt} />
+        <Field.Label for="item-reprompt">{m.ui_reprompt_setting()}</Field.Label>
+      </Field.Field>
+    {/if}
+
+    {#if restrictFields}
+      <Field.Description>{m.ui_hidden_organization_fields_preserved()}</Field.Description>
+    {/if}
+
+    {#if !restrictFields && form.type === CipherType.Login}
       <Field.FieldSet class="border-t pt-4"
         ><Field.FieldLegend>{m.ui_login_details()}</Field.FieldLegend><Field.FieldGroup>
           <Field.Field
@@ -311,7 +324,7 @@
       >
     {/if}
 
-    {#if form.type === CipherType.Card}
+    {#if !restrictFields && form.type === CipherType.Card}
       <Field.FieldSet class="border-t pt-4"
         ><Field.FieldLegend>{m.ui_card()}</Field.FieldLegend><Field.FieldGroup
           ><Field.Field
@@ -329,7 +342,7 @@
       >
     {/if}
 
-    {#if form.type >= CipherType.SshKey}
+    {#if !restrictFields && form.type >= CipherType.SshKey}
       <Field.Field class="border-t pt-4"
         ><Field.Label>{m.ui_type_specific_data_json()}</Field.Label><Textarea
           bind:value={form.extraData}
@@ -341,6 +354,7 @@
       >
     {/if}
 
+    {#if !restrictFields}
     <div class="flex flex-col gap-3 border-t pt-4">
       <div class="flex items-center justify-between">
         <Field.Label>{m.ui_custom_fields()}</Field.Label><Button
@@ -385,7 +399,9 @@
       {/each}
     </div>
 
-    {#if form.type === CipherType.Identity}
+    {/if}
+
+    {#if !restrictFields && form.type === CipherType.Identity}
       <Field.FieldSet class="border-t pt-4"
         ><Field.FieldLegend>{m.ui_identity()}</Field.FieldLegend><Field.FieldGroup
           ><div class="grid grid-cols-2 gap-2">

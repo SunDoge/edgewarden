@@ -1,12 +1,59 @@
 import { safeParseJsonWithSchema } from "@edgewarden/shared";
 import * as v from "valibot";
+import type { VaultResourceMessage } from "./realtime";
 
 export const SIGNALR_RECORD_SEPARATOR = String.fromCharCode(0x1e);
 export const SIGNALR_HANDSHAKE_ACK = new TextEncoder().encode(
   `{}${SIGNALR_RECORD_SEPARATOR}`,
 );
 export const SIGNALR_SYNC_VAULT = 5;
+export const SIGNALR_SYNC_SETTINGS = 10;
+export const SIGNALR_LOGOUT = 11;
 export const SIGNALR_AUTH_REQUEST = 15;
+const SIGNALR_AUTH_REQUEST_RESPONSE = 16;
+
+const VAULT_RESOURCE_TYPES = {
+  cipher: { create: 1, update: 0, delete: 2 },
+  folder: { create: 7, update: 8, delete: 3 },
+  send: { create: 12, update: 13, delete: 14 },
+} as const;
+
+export function vaultResourceNotification(
+  resource: Pick<
+    VaultResourceMessage,
+    | "resource"
+    | "id"
+    | "operation"
+    | "resourceRevisionDate"
+    | "organizationId"
+    | "collectionIds"
+  >,
+  userId: string,
+  revisionDate: number,
+) {
+  if (!resource.operation) return null;
+  return {
+    type: VAULT_RESOURCE_TYPES[resource.resource][resource.operation],
+    payload: {
+      id: resource.id,
+      userId,
+      revisionDate:
+        resource.resourceRevisionDate ??
+        new Date(revisionDate * 1000).toISOString(),
+      ...(resource.resource === "cipher"
+        ? {
+            organizationId: resource.organizationId ?? null,
+            // A null list lets Bitwarden fetch a newly created item without
+            // requiring a match against its locally cached collections.
+            collectionIds:
+              resource.organizationId && !resource.collectionIds?.length
+                ? null
+                : (resource.collectionIds ?? []),
+          }
+        : {}),
+    },
+  };
+}
 
 export type SignalRProtocol = "json" | "messagepack";
 const SignalRHandshakeSchema = v.object({
@@ -123,15 +170,51 @@ export function encodeSignalRInvocation(
   payload: Record<string, unknown>,
   contextId: string | null = null,
 ): string | Uint8Array {
-  const notification = {
+  return encodeInvocation(protocol, "ReceiveMessage", {
     ContextId: contextId,
     Type: updateType,
     Payload: payload,
-  };
+  });
+}
+
+export function encodeAuthRequestApproval(
+  protocol: SignalRProtocol,
+  id: string,
+  userId: string,
+) {
+  // The official method name intentionally retains the wire spelling.
+  return encodeInvocation(protocol, "AuthRequestResponseRecieved", {
+    Type: SIGNALR_AUTH_REQUEST_RESPONSE,
+    UserId: userId,
+    Payload: { Id: id, UserId: userId },
+  });
+}
+
+export const SIGNALR_JSON_PING = `{"type":6}${SIGNALR_RECORD_SEPARATOR}`;
+export const SIGNALR_MESSAGEPACK_PING = frameBinary(encodeMessagePack([6]));
+
+export function isSignalRMessagePackPing(
+  message: string | ArrayBuffer | ArrayBufferView,
+) {
+  if (typeof message === "string") return false;
+  const bytes = ArrayBuffer.isView(message)
+    ? new Uint8Array(message.buffer, message.byteOffset, message.byteLength)
+    : new Uint8Array(message);
+  return (
+    bytes.length === SIGNALR_MESSAGEPACK_PING.length &&
+    bytes.every((byte, index) => byte === SIGNALR_MESSAGEPACK_PING[index])
+  );
+}
+
+function encodeInvocation(
+  protocol: SignalRProtocol,
+  target: string,
+  notification: Record<string, unknown>,
+) {
   if (protocol === "json") {
-    return `${JSON.stringify({ type: 1, target: "ReceiveMessage", arguments: [notification] })}${SIGNALR_RECORD_SEPARATOR}`;
+    return `${JSON.stringify({ type: 1, target, arguments: [notification] })}${SIGNALR_RECORD_SEPARATOR}`;
   }
   return frameBinary(
-    encodeMessagePack([1, {}, null, "ReceiveMessage", [notification], []]),
+    encodeMessagePack([1, {}, null, target, [notification], []]),
   );
 }

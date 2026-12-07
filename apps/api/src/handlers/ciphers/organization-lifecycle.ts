@@ -1,0 +1,156 @@
+import { vValidator } from "@hono/valibot-validator";
+import { sql } from "kysely";
+import * as v from "valibot";
+import { LIMITS } from "../../config";
+import { factory } from "../../http/factory";
+import {
+  auditEventInsertQuery,
+  auditRequestMetadata,
+} from "../../services/audit";
+import {
+  bulkCipherMutationClaimQuery,
+  conditionalCipherRevisionQuery,
+  organizationCipherMembership,
+} from "../../services/ciphers/access";
+import { cipherToResponse } from "../../services/ciphers/presentation";
+import { textColumnInJson } from "../../services/db/json-array";
+import { errorResponse } from "../../utils/response";
+import { now } from "../../utils/time";
+
+const BulkAdminCiphersSchema = v.object({
+  organizationId: v.pipe(v.string(), v.uuid()),
+  ids: v.pipe(v.array(v.pipe(v.string(), v.uuid())), v.minLength(1)),
+});
+
+function organizationCipherLifecycle(
+  operation: "trash" | "restore" | "delete",
+) {
+  return factory.createHandlers(
+    vValidator("json", BulkAdminCiphersSchema),
+    async (c) => {
+      const { organizationId, ids } = c.req.valid("json");
+      const uniqueIds = [...new Set(ids)];
+      const db = c.get("db");
+      const user = c.get("user");
+      const timestamp = now();
+      const membership = organizationCipherMembership(
+        db,
+        user,
+        organizationId,
+        true,
+      ).select("member.id");
+      const [admin, selected] = await c.get("dbDialect").batch([
+        membership,
+        db
+          .selectFrom("ciphers")
+          .select(["id", "deleted_at", "mutation_token", "purge_token"])
+          .where("org_id", "=", organizationId)
+          .where(textColumnInJson("id", uniqueIds))
+          .where(({ exists }) => exists(membership))
+          .where((eb) =>
+            eb.or([
+              eb("purge_after", "is", null),
+              eb("purge_after", ">", timestamp),
+            ]),
+          ),
+      ]);
+      if (!admin.rows.length || selected.rows.length !== uniqueIds.length)
+        return errorResponse("Organization or cipher not found", 404);
+
+      const restoring = operation === "restore";
+      const candidates = selected.rows.filter((cipher) =>
+        operation === "trash"
+          ? cipher.deleted_at === null
+          : operation === "restore"
+            ? cipher.deleted_at !== null && cipher.purge_token === null
+            : true,
+      );
+      const first = candidates[0];
+      if (!first) {
+        return restoring
+          ? c.json({ data: [], object: "list", continuationToken: null })
+          : c.body(null, 200);
+      }
+
+      const mutationToken = crypto.randomUUID();
+      const committed = db
+        .selectFrom("ciphers")
+        .select("id")
+        .where("org_id", "=", organizationId)
+        .where("mutation_token", "=", mutationToken);
+      const [claimed, changed, attachments] = await c.get("dbDialect").batch([
+        bulkCipherMutationClaimQuery(db, candidates, mutationToken, {
+          organizationId,
+        }).where(({ exists }) => exists(membership)),
+        db
+          .updateTable("ciphers")
+          .set({
+            deleted_at: restoring ? null : timestamp,
+            purge_after: restoring
+              ? null
+              : operation === "trash"
+                ? timestamp + LIMITS.cipher.trashRetentionSeconds
+                : timestamp,
+            updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
+          })
+          .where("org_id", "=", organizationId)
+          .where("mutation_token", "=", mutationToken)
+          .returningAll(),
+        db
+          .selectFrom("attachments")
+          .selectAll()
+          .where("deleted_at", "is", null)
+          .where("cipher_id", "in", committed)
+          .where(sql<boolean>`${restoring}`),
+        conditionalCipherRevisionQuery(db, first.id, mutationToken, timestamp),
+        auditEventInsertQuery(
+          db,
+          {
+            actorUserId: user.id,
+            action: restoring
+              ? "cipher.restore.bulk"
+              : operation === "trash"
+                ? "cipher.delete.bulk"
+                : "cipher.delete.permanent.bulk",
+            category: "vault",
+            level: operation === "delete" ? "warning" : "info",
+            targetType: "organization",
+            targetId: organizationId,
+            metadata: {
+              ...auditRequestMetadata(c.req.raw),
+              count: candidates.length,
+            },
+          },
+          sql<boolean>`EXISTS ${committed}`,
+          timestamp,
+        ),
+      ]);
+      if (claimed.numAffectedRows !== BigInt(candidates.length))
+        return errorResponse("Cipher or organization access changed", 409);
+      c.set("organizationVaultMutation", organizationId);
+      if (!restoring) return c.body(null, 200);
+      const attachmentsByCipher = Map.groupBy(
+        attachments.rows,
+        (row) => row.cipher_id,
+      );
+      return c.json({
+        data: changed.rows.map((cipher) =>
+          cipherToResponse(
+            { ...cipher, folder_id: null, favorite: 0, archived_at: null },
+            attachmentsByCipher.get(cipher.id),
+            [],
+            undefined,
+            "cipherMini",
+          ),
+        ),
+        object: "list",
+        continuationToken: null,
+      });
+    },
+  );
+}
+
+export const trashOrganizationCiphers = organizationCipherLifecycle("trash");
+export const restoreOrganizationCiphers =
+  organizationCipherLifecycle("restore");
+export const deleteOrganizationCiphers = organizationCipherLifecycle("delete");

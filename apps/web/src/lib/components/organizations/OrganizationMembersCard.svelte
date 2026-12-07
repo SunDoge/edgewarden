@@ -25,6 +25,9 @@
     collectionIds = $bindable<string[]>([]),
     busy,
     oninvite,
+    onadd,
+    onresend,
+    onconfirm,
     onedit,
     onremove,
   }: {
@@ -37,6 +40,9 @@
     collectionIds: string[];
     busy: boolean;
     oninvite: () => void;
+    onadd: () => void;
+    onresend: (member: OrganizationMember) => void;
+    onconfirm: (member: OrganizationMember) => void;
     onedit: (member: OrganizationMember) => void;
     onremove: (member: OrganizationMember) => void;
   } = $props();
@@ -48,6 +54,26 @@
   }
 </script>
 
+{#snippet invitationControl(member: OrganizationMember)}
+  {#if member.status === "invited"}
+    <Button size="sm" variant="outline" onclick={() => onresend(member)} disabled={busy}>
+      {m.ui_org_resend_invitation()}
+    </Button>
+  {:else if member.status === "accepted"}
+    <Button size="sm" variant="outline" onclick={() => onconfirm(member)} disabled={busy}>
+      {m.ui_org_confirm_membership()}
+    </Button>
+  {/if}
+{/snippet}
+
+{#snippet invitationStatus(member: OrganizationMember)}
+  {#if member.status === "invited"}
+    <p class="text-xs text-muted-foreground">{m.ui_org_awaiting_acceptance()}</p>
+  {:else if member.status === "accepted"}
+    <p class="text-xs text-muted-foreground">{m.ui_org_awaiting_confirmation()}</p>
+  {/if}
+{/snippet}
+
 <Card.Root>
   <Card.Header>
     <Card.Title>{m.ui_members()}</Card.Title>
@@ -56,11 +82,11 @@
     >
   </Card.Header>
   <Card.Content class="flex flex-col gap-4">
-    <div class="grid gap-3 md:grid-cols-[1fr_10rem_auto]">
+    <div class="grid gap-3 md:grid-cols-[1fr_10rem]">
       <Input
         type="email"
         bind:value={email}
-        placeholder={m.ui_registered_user_s_email()}
+        placeholder={m.ui_member_email()}
         aria-label={m.ui_member_email()}
       />
       <Select.Root type="single" bind:value={role}>
@@ -74,9 +100,14 @@
           ></Select.Content
         >
       </Select.Root>
-      <Button onclick={oninvite} disabled={!email.trim() || busy}
-        ><UserPlus data-icon="inline-start" />{m.ui_add()}</Button
-      >
+    </div>
+    <div class="flex flex-wrap gap-2">
+      <Button onclick={oninvite} disabled={!email.trim() || busy}>
+        <UserPlus data-icon="inline-start" />{m.ui_org_send_invitation()}
+      </Button>
+      <Button variant="outline" onclick={onadd} disabled={!email.trim() || busy}>
+        {m.ui_org_add_existing_account()}
+      </Button>
     </div>
     <Field.Field orientation="horizontal"
       ><Checkbox id="invite-access-all" bind:checked={accessAll} /><Field.Label
@@ -111,6 +142,7 @@
                   ? m.ui_all_collections()
                   : m.ui_collections_value({ value0: member.collections?.length ?? 0 })}
               </p>
+              {@render invitationStatus(member)}
             </div>
             {#if member.role !== "owner"}<div class="flex shrink-0">
                 <Button
@@ -128,6 +160,9 @@
                 >
               </div>{/if}
           </div>
+          {#if member.status === "invited" || member.status === "accepted"}
+            <div class="mt-2">{@render invitationControl(member)}</div>
+          {/if}
         </div>
       {:else}<p class="py-4 text-center text-sm text-muted-foreground">
           {m.ui_no_other_members_yet()}
@@ -144,13 +179,13 @@
           ></Table.Header
         ><Table.Body
           >{#each members as member (member.id)}<Table.Row
-              ><Table.Cell>{member.email}</Table.Cell><Table.Cell>{member.role}</Table.Cell
+              ><Table.Cell>{member.email}{@render invitationStatus(member)}</Table.Cell><Table.Cell>{member.role}</Table.Cell
               ><Table.Cell
                 >{member.accessAll
                   ? m.ui_all()
                   : m.ui_collections_value({ value0: member.collections?.length ?? 0 })}</Table.Cell
               ><Table.Cell class="text-right"
-                >{#if member.role !== "owner"}<Button
+                >{@render invitationControl(member)}{#if member.role !== "owner"}<Button
                     variant="ghost"
                     size="icon-sm"
                     onclick={() => onedit(member)}

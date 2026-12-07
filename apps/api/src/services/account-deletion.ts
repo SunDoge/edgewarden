@@ -9,11 +9,20 @@ export interface AccountDeletionResult {
   sends: number;
 }
 
+export const lastOrganizationOwnerMessage =
+  "Add another organization owner, transfer ownership, or delete the organization before deleting this account.";
+
+type AccountDeletionAuthorization = {
+  email: string;
+  securityStamp: string;
+};
+
 export async function deleteAccountData(
   db: Kysely<DB>,
   dialect: D1Dialect,
   userId: string,
   auditEvent?: AuditEventInput,
+  authorization?: AccountDeletionAuthorization,
 ): Promise<AccountDeletionResult | null> {
   const timestamp = now();
   const deletionToken = crypto.randomUUID();
@@ -28,31 +37,56 @@ export async function deleteAccountData(
     .where("id", "=", userId)
     .where("security_stamp", "=", deletionToken)
     .where("deletion_requested_at", "=", timestamp);
-  const statements: EdgewardenBatchQuery[] = [
-    db
-      .updateTable("users")
-      .set({
-        status: "banned",
-        // Keep the encrypted records and original KDF identity, but release the
-        // unique login address so a replacement account gets a fresh user id.
-        ...archivedIdentity,
-        deletion_requested_at: timestamp,
-        security_stamp: deletionToken,
-        updated_at: timestamp,
-      })
-      .where("id", "=", userId)
-      .where("deletion_requested_at", "is", null)
-      .where(({ not, exists, selectFrom }) =>
-        not(
-          exists(
-            selectFrom("org_members")
-              .select("id")
-              .where("user_id", "=", userId)
-              .where("role", "=", "owner")
-              .where("status", "=", "confirmed"),
-          ),
+  const claim = db
+    .updateTable("users")
+    .set({
+      status: "banned",
+      // Keep the encrypted records and original KDF identity, but release the
+      // unique login address so a replacement account gets a fresh user id.
+      ...archivedIdentity,
+      deletion_requested_at: timestamp,
+      security_stamp: deletionToken,
+      updated_at: timestamp,
+    })
+    .where("id", "=", userId)
+    .where("deletion_requested_at", "is", null)
+    .where(({ not, exists, selectFrom }) =>
+      not(
+        exists(
+          selectFrom("org_members as owned")
+            .select("owned.id")
+            .where("owned.user_id", "=", userId)
+            .where("owned.role", "=", "owner")
+            .where("owned.status", "=", "confirmed")
+            .where(({ not, exists, selectFrom }) =>
+              not(
+                exists(
+                  selectFrom("org_members as other")
+                    .innerJoin(
+                      "users as account",
+                      "account.id",
+                      "other.user_id",
+                    )
+                    .select("other.id")
+                    .whereRef("other.org_id", "=", "owned.org_id")
+                    .where("other.user_id", "!=", userId)
+                    .where("other.role", "=", "owner")
+                    .where("other.status", "=", "confirmed")
+                    .where("account.status", "=", "active")
+                    .where("account.deletion_requested_at", "is", null),
+                ),
+              ),
+            ),
         ),
       ),
+    );
+  const statements: EdgewardenBatchQuery[] = [
+    authorization
+      ? claim
+          .where("email", "=", authorization.email)
+          .where("security_stamp", "=", authorization.securityStamp)
+          .where("status", "=", "active")
+      : claim,
     db
       .updateTable("ciphers")
       .set({
@@ -93,6 +127,7 @@ export async function deleteAccountData(
   const [deletedUser, deletedCiphers, deletedSends] =
     await dialect.batch(statements);
   if (deletedUser.numAffectedRows !== 1n) {
+    if (authorization) return null;
     // A retained tombstone is already deleted, not an organization owner.
     // This also makes concurrent/retried administrative deletion idempotent.
     const deleted = await db

@@ -2,6 +2,8 @@ export interface AccountProfile {
   id: string;
   name: string | null;
   email: string;
+  emailVerified: boolean;
+  masterPasswordSalt?: string;
   key: string;
   privateKey: string | null;
   publicKey: string | null;
@@ -10,6 +12,9 @@ export interface AccountProfile {
   kdfMemory: number | null;
   kdfParallelism: number | null;
   twoFactorEnabled: boolean;
+  twoFactorEmailEnabled?: boolean;
+  newDeviceEmailAvailable?: boolean;
+  verifyDevices?: boolean;
   masterPasswordHint: string | null;
   object: string;
 }

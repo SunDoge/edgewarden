@@ -7,6 +7,7 @@ import {
 } from "#lib/services/api-folders.ts";
 import { moveCiphersApi } from "#lib/services/api-vault.ts";
 import { encryptStr } from "#lib/services/crypto.ts";
+import type { CoseVaultKey } from "./vault-v2-crypto";
 
 export type FolderEditorMode = "create" | "rename";
 
@@ -16,18 +17,25 @@ export async function saveVaultFolder({
   folderId,
   encKey,
   macKey,
+  v2Key,
 }: {
   mode: FolderEditorMode;
   name: string;
   folderId?: string;
   encKey?: Uint8Array | null;
   macKey?: Uint8Array | null;
+  v2Key?: CoseVaultKey | null;
 }) {
   const normalizedName = name.trim();
   if (!normalizedName) return;
-  if (!encKey || !macKey)
+  if (!v2Key && (!encKey || !macKey))
     throw new Error(m.ui_keys_are_not_ready_unlock_your_vault_again());
-  const encryptedName = await encryptStr(normalizedName, encKey, macKey);
+  const encryptedName = v2Key
+    ? await (await import("./vault-v2-crypto")).encryptV2VaultText(
+        normalizedName,
+        v2Key,
+      )
+    : await encryptStr(normalizedName, encKey!, macKey!);
   if (mode === "create") return createFolderApi({ name: encryptedName });
   else if (folderId) return updateFolderApi(folderId, { name: encryptedName });
   else throw new Error(m.ui_the_folder_to_rename_could_not_be_found());

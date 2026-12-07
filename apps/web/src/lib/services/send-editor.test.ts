@@ -13,7 +13,8 @@ describe("send editor draft", () => {
       expirationDate: "",
       deletionDays: 7,
       password: "",
-      protectWithPassword: false,
+      accessMode: "link",
+      recipientEmails: "",
       hideEmail: false,
       disabled: false,
     });
@@ -41,7 +42,7 @@ describe("send editor draft", () => {
       deletionDays: 7,
       expirationDate: "2026-08-13T09:30",
       password: "",
-      protectWithPassword: true,
+      accessMode: "password",
       hideEmail: true,
       disabled: true,
     });

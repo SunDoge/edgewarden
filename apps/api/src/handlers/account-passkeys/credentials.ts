@@ -6,6 +6,7 @@ import {
 } from "@simplewebauthn/server";
 import { type Selectable, sql } from "kysely";
 import { factory } from "../../http/factory";
+import { redactedValidationHook } from "../../middleware/validation";
 import {
   PasskeyAssertionOptionsSchema,
   PasskeyEncryptionSchema,
@@ -15,23 +16,18 @@ import {
 import {
   assertAccountPasskeyCredential,
   handleGetAccountPasskeyAssertionOptions,
-  verifyUserSecret,
 } from "../../services/account-passkey-auth";
+import { verifyAccountActionSecret } from "../../services/account-action-verification";
 import {
   auditEventInsertQuery,
   auditRequestMetadata,
 } from "../../services/audit";
-import { invalidateUserCache } from "../../services/auth";
 import {
-  conditionalAccountPasskeyClaimQuery,
-  conditionalRefreshTokenDeletionQuery,
-  conditionalUserRevisionQuery,
+  conditionalAccountPasskeyInsertQuery,
   conditionalWebauthnChallengeConsumptionQuery,
-  conditionalWebauthnCredentialDeletionClaimQuery,
-  conditionalWebauthnCredentialDeletionQuery,
-  conditionalWebauthnCredentialInsertQuery,
   conditionalWebauthnEncryptionRevisionQuery,
   conditionalWebauthnEncryptionUpdateQuery,
+  webauthnCredentialRevisionQuery,
 } from "../../services/db/batch";
 import * as webauthnDb from "../../services/db/webauthn";
 import type { WebauthnCredentials } from "../../types/db";
@@ -42,6 +38,7 @@ import {
   createAccountPasskeyToken,
   getAccountPasskeyRpConfig,
   isSerializedEncString,
+  matchesPasskeyManagementAuthorization,
   normalizeAccountPasskeyName,
   normalizeRegistrationResponse,
   normalizeTransports,
@@ -53,7 +50,6 @@ import { bytesToBase64Url } from "../../utils/passkey";
 import { errorResponse, jsonResponse } from "../../utils/response";
 import { now } from "../../utils/time";
 
-// Credential claims, encrypted PRF material, security-stamp rotation, and revision updates are committed as one guarded D1 batch.
 const MAX_ACCOUNT_PASSKEYS = 5;
 
 function hasCompletePrfKeySet(body: Record<string, any>): boolean {
@@ -102,7 +98,11 @@ export const createAccountPasskey = factory.createHandlers(
       "CreateCredential",
       "login",
     );
-    if (!payload || payload.userId !== user.id) {
+    if (
+      !payload ||
+      payload.userId !== user.id ||
+      !matchesPasskeyManagementAuthorization(payload, user)
+    ) {
       return errorResponse(
         "Passkey challenge token is invalid or expired",
         400,
@@ -192,19 +192,15 @@ export const createAccountPasskey = factory.createHandlers(
       updated_at: ts,
     };
 
-    const securityStamp = crypto.randomUUID();
-    const [claimed, inserted, consumed] = await c.get("dbDialect").batch([
-      conditionalAccountPasskeyClaimQuery(
+    const [inserted, consumed] = await c.get("dbDialect").batch([
+      conditionalAccountPasskeyInsertQuery(
         db,
-        user.id,
+        credential,
         user.security_stamp,
-        credential.credential_id,
-        securityStamp,
         MAX_ACCOUNT_PASSKEYS,
+        challengeHash,
         ts,
-        { hash: challengeHash, scope: "register" },
       ),
-      conditionalWebauthnCredentialInsertQuery(db, credential, securityStamp),
       conditionalWebauthnChallengeConsumptionQuery(db, {
         challengeHash,
         scope: "register",
@@ -213,8 +209,7 @@ export const createAccountPasskey = factory.createHandlers(
         mutationToken: credential.mutation_token,
         timestamp: ts,
       }),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
-      conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
+      webauthnCredentialRevisionQuery(db, user.id, credential.id, ts),
       auditEventInsertQuery(
         db,
         {
@@ -237,17 +232,13 @@ export const createAccountPasskey = factory.createHandlers(
         ts,
       ),
     ]);
-    if (claimed.numAffectedRows !== 1n)
+    if (inserted.numAffectedRows !== 1n)
       return errorResponse(
         "Passkey settings changed or reached their limit",
         409,
       );
-    if (inserted.numAffectedRows !== 1n)
-      return errorResponse("Passkey registration could not be persisted", 500);
     if (consumed.numAffectedRows !== 1n)
       return errorResponse("Passkey challenge could not be consumed", 500);
-    invalidateUserCache(user.id);
-
     return jsonResponse(accountPasskeyCredentialToResponse(credential as any));
   },
 );
@@ -347,36 +338,25 @@ export const updateAccountPasskeyEncryption = factory.createHandlers(
 
 // POST /api/webauthn/:id/delete
 export const deleteAccountPasskey = factory.createHandlers(
-  vValidator("json", PasskeySecretSchema),
+  vValidator("json", PasskeySecretSchema, redactedValidationHook),
   async (c) => {
     const db = c.get("db");
     const user = c.get("user");
     const id = c.get("accountPasskey").id;
     const body = c.req.valid("json");
 
-    if (!(await verifyUserSecret(user, body))) {
-      return errorResponse("Master password verification failed", 400);
+    if (!(await verifyAccountActionSecret(c, body))) {
+      return errorResponse("User verification failed", 400);
     }
 
-    const securityStamp = crypto.randomUUID();
-    const [claimed, deleted] = await c.get("dbDialect").batch([
-      conditionalWebauthnCredentialDeletionClaimQuery(
-        db,
-        user.id,
-        id,
-        "login",
-        user.security_stamp,
-        securityStamp,
-      ),
-      conditionalWebauthnCredentialDeletionQuery(
-        db,
-        user.id,
-        id,
-        "login",
-        securityStamp,
-      ),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
-      conditionalUserRevisionQuery(db, user.id, securityStamp),
+    const target = db
+      .selectFrom("webauthn_credentials")
+      .select("id")
+      .where("id", "=", id)
+      .where("user_id", "=", user.id)
+      .where("purpose", "=", "login");
+    const [, , deleted] = await c.get("dbDialect").batch([
+      webauthnCredentialRevisionQuery(db, user.id, id),
       auditEventInsertQuery(
         db,
         {
@@ -388,17 +368,12 @@ export const deleteAccountPasskey = factory.createHandlers(
           targetId: id,
           metadata: auditRequestMetadata(c.req.raw),
         },
-        sql<boolean>`EXISTS (
-						SELECT 1 FROM users
-						WHERE id = ${user.id} AND security_stamp = ${securityStamp}
-					)`,
+        sql<boolean>`EXISTS ${target}`,
       ),
+      db.deleteFrom("webauthn_credentials").where("id", "in", target),
     ]);
-    if (claimed.numAffectedRows !== 1n)
-      return errorResponse("Passkey settings changed by another request", 409);
     if (deleted.numAffectedRows !== 1n)
-      return errorResponse("Passkey deletion could not be persisted", 500);
-    invalidateUserCache(user.id);
+      return errorResponse("Passkey settings changed by another request", 409);
 
     return jsonResponse({ success: true });
   },

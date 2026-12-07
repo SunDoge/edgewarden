@@ -1,4 +1,4 @@
-import { setCookie } from "hono/cookie";
+import { getCookie, setCookie } from "hono/cookie";
 import type { Kysely, Selectable } from "kysely";
 import { LIMITS } from "../config";
 import { decryptCredential } from "../services/credential-protection";
@@ -13,6 +13,8 @@ import { parseYubikeyConfig, userYubicoPublicIds } from "../utils/yubico";
 import { buildTwoFactorPasskeyAssertion } from "./two-factor-passkeys";
 
 export const TWO_FACTOR_AUTHENTICATOR = 0;
+export const TWO_FACTOR_EMAIL = 1;
+export const TWO_FACTOR_REMEMBER = 5;
 export const TWO_FACTOR_RECOVERY = 8;
 export const TWO_FACTOR_WEBAUTHN = 7;
 export const TWO_FACTOR_YUBIKEY = 3;
@@ -22,7 +24,7 @@ export async function twoFactorRequiredResponse(
   env: CloudflareBindings,
   db: Kysely<DB>,
   user: Selectable<Users>,
-  options: { nativeClient?: boolean } = {},
+  client: { native: boolean; deviceIdentifier: string },
 ): Promise<Response> {
   const providers: string[] = [];
   const totpSecret = user.totp_secret
@@ -36,31 +38,30 @@ export async function twoFactorRequiredResponse(
     providers.push(String(TWO_FACTOR_AUTHENTICATOR));
   if (userYubicoPublicIds(user).length)
     providers.push(String(TWO_FACTOR_YUBIKEY));
+  if (user.two_factor_email) providers.push(String(TWO_FACTOR_EMAIL));
   const webAuthn = await buildTwoFactorPasskeyAssertion(
     request,
     env,
     db,
-    user.id,
+    user,
+    client,
   );
-  // Edgewarden's web client wraps its passkey challenge in a signed token,
-  // while official native clients expect Bitwarden's legacy flat WebAuthn
-  // challenge. Do not let that incompatible provider outrank a working TOTP
-  // or YubiKey method on native clients. If it is the only method, retain it so
-  // native clients can still expose their recovery-code entry point.
-  const exposeWebAuthn = Boolean(
-    webAuthn && (!options.nativeClient || providers.length === 0),
-  );
-  if (exposeWebAuthn) providers.push(String(TWO_FACTOR_WEBAUTHN));
+  if (webAuthn) providers.push(String(TWO_FACTOR_WEBAUTHN));
   const providers2: Record<string, Record<string, unknown> | null> = {};
   // Bitwarden represents providers without challenge metadata (including
   // authenticator-app TOTP) as null. Native clients use the key's presence to
   // discover the method, so retain the key without inventing an empty model.
   for (const provider of providers) providers2[provider] = null;
-  if (webAuthn && exposeWebAuthn)
-    providers2[String(TWO_FACTOR_WEBAUTHN)] = {
-      Email: null,
-      Challenge: webAuthn,
+  if (user.two_factor_email) {
+    const [local, domain] = user.two_factor_email.split("@");
+    providers2[String(TWO_FACTOR_EMAIL)] = {
+      Email: `${local.slice(0, 1)}***@${domain}`,
     };
+  }
+  if (webAuthn)
+    providers2[String(TWO_FACTOR_WEBAUTHN)] = client.native
+      ? { ...webAuthn.options }
+      : { Email: null, Challenge: webAuthn };
   if (userYubicoPublicIds(user).length)
     providers2[String(TWO_FACTOR_YUBIKEY)] = {
       Email: null,
@@ -101,7 +102,7 @@ export function readDeviceInfo(body: Record<string, unknown>) {
 
 export function buildTokenResponse(
   accessToken: string,
-  refreshToken: string,
+  refreshToken: string | null,
   user: Selectable<Users>,
   twoFactorToken?: string,
   webAuthnPrfOption: unknown = null,
@@ -111,12 +112,13 @@ export function buildTokenResponse(
     access_token: accessToken,
     expires_in: LIMITS.auth.accessTokenTtlSeconds,
     token_type: "Bearer",
-    ...(exposeRefreshToken ? { refresh_token: refreshToken } : {}),
+    ...(exposeRefreshToken && refreshToken
+      ? { refresh_token: refreshToken }
+      : {}),
     ...(twoFactorToken ? { TwoFactorToken: twoFactorToken } : {}),
     Key: user.key,
     PrivateKey: user.private_key,
     AccountKeys: buildAccountKeys(user),
-    accountKeys: buildAccountKeys(user),
     Kdf: user.kdf_type,
     KdfIterations: user.kdf_iterations,
     KdfMemory: user.kdf_memory ?? null,
@@ -125,7 +127,7 @@ export function buildTokenResponse(
     ResetMasterPassword: false,
     MasterPasswordPolicy: { Object: "masterPasswordPolicy" },
     ApiUseKeyConnector: false,
-    scope: "api offline_access",
+    scope: refreshToken ? "api offline_access" : "api",
     unofficialServer: true,
     userDecryptionOptions: buildUserDecryptionOptions(user, webAuthnPrfOption),
   };
@@ -151,5 +153,31 @@ export function setWebRefreshCookie(
     sameSite: "Strict",
     path: "/",
     maxAge: LIMITS.auth.refreshTokenTtlSeconds,
+  });
+}
+
+function rememberedDeviceCookieName(requestUrl: string, userId: string) {
+  const prefix = new URL(requestUrl).protocol === "https:" ? "__Secure-" : "";
+  return `${prefix}edgewarden_2fa_${userId}`;
+}
+
+export function getWebRememberedDeviceToken(
+  c: Parameters<typeof getCookie>[0],
+  userId: string,
+): string | undefined {
+  return getCookie(c, rememberedDeviceCookieName(c.req.url, userId));
+}
+
+export function setWebRememberedDeviceToken(
+  c: Parameters<typeof setCookie>[0],
+  userId: string,
+  token: string,
+): void {
+  setCookie(c, rememberedDeviceCookieName(c.req.url, userId), token, {
+    httpOnly: true,
+    secure: new URL(c.req.url).protocol === "https:",
+    sameSite: "Strict",
+    path: "/identity/connect/token",
+    maxAge: token ? LIMITS.auth.twoFactorRememberTtlSeconds : 0,
   });
 }

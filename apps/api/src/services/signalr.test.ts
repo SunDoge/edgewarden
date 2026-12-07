@@ -4,9 +4,28 @@ import {
   parseSignalRHandshake,
   SIGNALR_HANDSHAKE_ACK,
   SIGNALR_RECORD_SEPARATOR,
+  vaultResourceNotification,
 } from "./signalr";
 
 describe("SignalR wire protocol", () => {
+  it("allows a client to fetch newly created organization items without a collection", () => {
+    expect(
+      vaultResourceNotification(
+        {
+          resource: "cipher",
+          operation: "create",
+          id: "cipher-id",
+          organizationId: "organization-id",
+          collectionIds: [],
+        },
+        "owner-id",
+        1234,
+      ),
+    ).toMatchObject({
+      type: 1,
+      payload: { organizationId: "organization-id", collectionIds: null },
+    });
+  });
   it("accepts the protocols used by official Bitwarden clients", () => {
     expect(
       parseSignalRHandshake(

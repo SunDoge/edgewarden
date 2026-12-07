@@ -13,9 +13,12 @@ const deletionDateString = v.pipe(
     return remaining > 0 && remaining <= 30 * 24 * 60 * 60 * 1000;
   }, "Send deletionDate must be in the future and no more than 30 days away"),
 );
-const emailAddress = v.pipe(v.string(), v.email());
+const emailAddress = v.pipe(v.string(), v.maxLength(254), v.email());
 const sendEmails = v.pipe(
-  v.union([v.pipe(v.string(), v.trim()), v.array(emailAddress)]),
+  v.union([
+    v.pipe(v.string(), v.trim(), v.maxLength(2500)),
+    v.array(emailAddress),
+  ]),
   v.transform((value) =>
     typeof value === "string"
       ? value
@@ -25,7 +28,9 @@ const sendEmails = v.pipe(
       : value,
   ),
   v.check(
-    (emails) => emails.every((email) => v.is(emailAddress, email)),
+    (emails) =>
+      emails.join(",").length <= 2500 &&
+      emails.every((email) => v.is(emailAddress, email)),
     "Send emails must be valid email addresses",
   ),
 );
@@ -70,6 +75,9 @@ export const CreateTextSendSchema = v.pipe(
       Boolean(body.key ?? body.Key) &&
       Boolean(body.deletionDate ?? body.DeletionDate) &&
       Boolean(body.text ?? body.Text) &&
+      ((body.authType ?? body.AuthType) !== 0 ||
+        (Boolean((body.emails ?? body.Emails)?.length) &&
+          !(body.password ?? body.Password))) &&
       ((body.authType ?? body.AuthType) !== 1 ||
         Boolean(body.password ?? body.Password)),
     "A text Send requires type, name, key, deletionDate and text",
@@ -92,25 +100,20 @@ export const CreateFileSendSchema = v.pipe(
       Boolean(body.key ?? body.Key) &&
       Boolean(body.deletionDate ?? body.DeletionDate) &&
       Boolean(body.file ?? body.File) &&
+      ((body.authType ?? body.AuthType) !== 0 ||
+        (Boolean((body.emails ?? body.Emails)?.length) &&
+          !(body.password ?? body.Password))) &&
       ((body.authType ?? body.AuthType) !== 1 ||
         Boolean(body.password ?? body.Password)),
     "A file Send requires type, fileLength, name, key, deletionDate and file",
   ),
 );
 
-export const UpdateSendSchema = v.pipe(
-  v.looseObject({
-    ...sendAliases,
-    text: v.optional(v.record(v.string(), v.unknown())),
-    Text: v.optional(v.record(v.string(), v.unknown())),
-  }),
-  v.check(
-    (body) =>
-      (body.authType ?? body.AuthType) !== 1 ||
-      Boolean(body.password ?? body.Password),
-    "Password authentication requires a password",
-  ),
-);
+export const UpdateSendSchema = v.looseObject({
+  ...sendAliases,
+  text: v.optional(v.record(v.string(), v.unknown())),
+  Text: v.optional(v.record(v.string(), v.unknown())),
+});
 
 export const SendAccessSchema = v.looseObject({
   password: v.optional(v.string()),

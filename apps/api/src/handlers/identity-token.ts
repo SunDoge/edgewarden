@@ -10,9 +10,18 @@ import { authenticateApiKey } from "../services/identity-api-key";
 import { refreshIdentitySession } from "../services/identity-refresh";
 import { issueIdentitySession } from "../services/identity-session";
 import * as sendsDb from "../services/db/sends";
+import { isDemoRuntime } from "../demo/policy";
+import { scheduleTransactionalEmail } from "../services/email";
+import { scheduleNewDeviceLoginEmail } from "../services/new-device-login-email";
 import { getSafeSendJwtSecret } from "../services/sends/jwt-secret";
 import { verifySendPassword } from "../services/sends/password";
 import { fromAccessId, isSendAvailable } from "../services/sends/presentation";
+import {
+  isAllowedSendRecipient,
+  prepareSendRecipientEmail,
+  sendAccessPolicy,
+  verifySendRecipientCode,
+} from "../services/sends/recipient-codes";
 import {
   logPushRelayFailure,
   pushDeviceRegistrationFromDatabase,
@@ -85,14 +94,58 @@ export const connectToken = factory.createHandlers(async (c) => {
         "send_id_invalid",
       );
     }
-    if (send.auth_type === 0) {
-      return sendAccessError(
-        body.email ? "email and otp are required." : "email is required.",
-        "invalid_request",
-        body.email ? "email_and_otp_required" : "email_required",
+    const sendSecret = getSafeSendJwtSecret(c.env);
+    if (!sendSecret)
+      return identityErrorResponse(
+        "Server configuration error",
+        "server_error",
+        500,
       );
-    }
-    if (send.password_hash) {
+    const policy = await sendAccessPolicy(send, sendSecret);
+    let recipient: string | undefined;
+    if (send.auth_type === 0) {
+      recipient = body.email?.trim().toLowerCase();
+      if (!recipient)
+        return sendAccessError(
+          "email is required.",
+          "invalid_request",
+          "email_required",
+        );
+      const allowed = isAllowedSendRecipient(send, recipient);
+      if (allowed && !body.otp && !isDemoRuntime(c.env)) {
+        const email = recipient;
+        const env = c.env;
+        scheduleTransactionalEmail(
+          c.executionCtx,
+          env,
+          async (_settings, db) => {
+            const rate = await env.RL_ACCOUNT.limit({
+              key: `send-code:${send.id}`,
+            });
+            return rate.success
+              ? prepareSendRecipientEmail(db, send.id, email, sendSecret)
+              : null;
+          },
+        );
+      }
+      if (
+        !allowed ||
+        !body.otp ||
+        !(await verifySendRecipientCode(
+          db,
+          send.id,
+          recipient,
+          body.otp.trim(),
+          policy,
+          sendSecret,
+        ))
+      )
+        return sendAccessError(
+          "email and otp are required.",
+          "invalid_request",
+          "email_and_otp_required",
+        );
+    } else if (send.auth_type === 1 || send.password_hash) {
       if (!body.password_hash_b64) {
         return sendAccessError(
           "password_hash_b64 is required.",
@@ -108,15 +161,13 @@ export const connectToken = factory.createHandlers(async (c) => {
         );
       }
     }
-    const sendSecret = getSafeSendJwtSecret(c.env);
-    if (!sendSecret)
-      return identityErrorResponse(
-        "Server configuration error",
-        "server_error",
-        500,
-      );
     return c.json({
-      access_token: await createSendAccessToken(send.id, sendSecret),
+      access_token: await createSendAccessToken(
+        send.id,
+        sendSecret,
+        policy,
+        recipient,
+      ),
       expires_in: LIMITS.auth.sendAccessTokenTtlSeconds,
       token_type: "Bearer",
       scope: "api.send.access",
@@ -199,14 +250,21 @@ export const connectToken = factory.createHandlers(async (c) => {
       user,
       device: deviceInfo,
       jwtSecret: secret,
+      loginPasskeyId: credential.id,
     });
     if (!session)
       return identityErrorResponse(
-        "Unable to create session",
-        "server_error",
-        500,
+        "Passkey sign-in state changed. Try again.",
+        "invalid_grant",
+        400,
       );
     const { accessToken, refreshToken, deviceSession } = session;
+    scheduleNewDeviceLoginEmail(
+      c.executionCtx,
+      c.env,
+      user,
+      session.registeredDevice,
+    );
     const webAuthnPrfOption =
       buildAccountPasskeyTokenUserDecryptionOption(credential);
     if (deviceInfo.pushToken && deviceSession) {
@@ -346,11 +404,15 @@ export const connectToken = factory.createHandlers(async (c) => {
   }
 
   if (grantType === "client_credentials") {
+    const device = readDeviceInfo(body);
+    if (device.pushToken && !(await resolvePushRelayStatus(db, c.env)).enabled)
+      device.pushToken = null;
     const authenticated = await authenticateApiKey({
       db,
       clientId: body.client_id ?? "",
       clientSecret: body.client_secret ?? "",
       jwtSecret: secret,
+      device,
     });
     if (!authenticated.ok && authenticated.reason === "invalid_client_id") {
       return identityErrorResponse(
@@ -366,12 +428,25 @@ export const connectToken = factory.createHandlers(async (c) => {
         400,
       );
     }
-    return c.json({
-      access_token: authenticated.accessToken,
-      expires_in: LIMITS.auth.accessTokenTtlSeconds,
-      token_type: "Bearer",
-      scope: "api",
-    });
+    scheduleNewDeviceLoginEmail(
+      c.executionCtx,
+      c.env,
+      authenticated.user,
+      authenticated.registeredDevice,
+    );
+    if (device.identifier && device.pushToken)
+      c.executionCtx.waitUntil(
+        pushDeviceRegistrationFromDatabase(
+          c.env,
+          authenticated.user.id,
+          device.identifier,
+        ).catch((error) =>
+          logPushRelayFailure("push.device.login-register.failed", error),
+        ),
+      );
+    return c.json(
+      buildTokenResponse(authenticated.accessToken, null, authenticated.user),
+    );
   }
 
   return identityErrorResponse(

@@ -15,6 +15,30 @@ class FakeSocket extends EventTarget {
 }
 
 describe("vault realtime client", () => {
+  it("logs out without waiting for a pending sync and ignores the originating device", async () => {
+    const socket = new FakeSocket();
+    const onLogout = vi.fn();
+    const onOpen = vi.fn(() => new Promise<void>(() => {}));
+    const createSocket = vi.fn(() => socket as unknown as WebSocket);
+    const client = new VaultRealtimeClient({
+      getTicket: async () => "ticket",
+      origin: "https://vault.example.test",
+      deviceIdentifier: "local-device",
+      onRevision: vi.fn(),
+      onOpen,
+      onLogout,
+      createSocket,
+    });
+    client.start();
+    await vi.waitFor(() => expect(createSocket).toHaveBeenCalledOnce());
+    socket.dispatchEvent(new Event("open"));
+    await vi.waitFor(() => expect(onOpen).toHaveBeenCalledOnce());
+    socket.message({ type: "logout", contextId: "local-device" });
+    expect(socket.closed).toBe(false);
+    socket.message({ type: "logout", contextId: "another-device" });
+    await vi.waitFor(() => expect(onLogout).toHaveBeenCalledOnce());
+    expect(socket.closed).toBe(true);
+  });
   it("uses a short-lived ticket and forwards revision events", async () => {
     const socket = new FakeSocket();
     const onRevision = vi.fn();

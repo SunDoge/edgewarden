@@ -2,6 +2,7 @@ import { vValidator } from "@hono/valibot-validator";
 import type { Context } from "hono";
 import { sql } from "kysely";
 import type { HonoEnv } from "../env";
+import { createEmergencyInvitation } from "./emergency-access-invitations";
 import { factory } from "../http/factory";
 import {
   EmergencyAccessConfirmSchema,
@@ -10,24 +11,50 @@ import {
   EmergencyAccessUpdateSchema,
   emergencyAccessType,
 } from "../schemas/emergency-access";
+import { notifyRevokedAccountSessions } from "../services/account-logout";
 import { safeWriteAuditEvent } from "../services/audit";
-import { hashPasswordServer, invalidateUserCache } from "../services/auth";
+import { hashPasswordServer } from "../services/auth";
 import { cipherToResponse } from "../services/ciphers/presentation";
 import * as attachmentsDb from "../services/db/attachments";
-import { revisionQuery } from "../services/db/batch";
+import {
+  conditionalDeviceTrustTokenDeletionQuery,
+  conditionalPendingAuthRequestDeletionQuery,
+  conditionalRefreshTokenDeletionQuery,
+  conditionalTwoFactorCredentialDeletionQuery,
+  conditionalUserRevisionQuery,
+  revisionQuery,
+} from "../services/db/batch";
 import { emergencyAccessEmail } from "../services/emergency-access-email";
-import { scheduleTransactionalEmail } from "../services/email";
+import {
+  approveDueEmergencyAccess,
+  EmergencyAccessStatus as Status,
+  notifyEmergencyAccessTimeouts,
+} from "../services/emergency-access-recovery";
+import {
+  resolveEmailSettings,
+  scheduleTransactionalEmail,
+} from "../services/email";
+import { loadRegistrationPolicy } from "../services/registration-policy";
+import type { EmergencyAccessInvitations } from "../types/db";
 import { buildDirectUploadUrl, getSafeJwtSecret } from "../utils/direct-upload";
 import { createAttachmentDownloadToken } from "../utils/jwt";
 import { errorResponse } from "../utils/response";
 import { now, toIso } from "../utils/time";
 
-const Status = {
-  Accepted: 1,
-  Confirmed: 2,
-  Initiated: 3,
-  Approved: 4,
-} as const;
+function pendingResponse(row: EmergencyAccessInvitations) {
+  return {
+    id: row.id,
+    granteeId: row.recipient_id,
+    email: row.email,
+    name: null,
+    type: row.type,
+    status: Status.Invited,
+    waitTimeDays: row.wait_time_days,
+    recoveryInitiatedDate: null,
+    avatarColor: null,
+    object: "emergencyAccessGranteeDetails",
+  };
+}
 
 type EmergencyRow = {
   id: string;
@@ -42,38 +69,16 @@ type EmergencyRow = {
   updated_at: number;
 };
 
-async function approveExpired(
-  db: Parameters<typeof revisionQuery>[0],
-  userId: string,
-) {
-  const timestamp = now();
-  const due = await db
-    .selectFrom("emergency_access")
-    .select(["id", "grantor_id", "grantee_id"])
-    .where("status", "=", Status.Initiated)
-    .where((eb) =>
-      eb.or([eb("grantor_id", "=", userId), eb("grantee_id", "=", userId)]),
-    )
-    .where(
-      sql<boolean>`recovery_initiated_at + wait_time_days * 86400 <= ${timestamp}`,
-    )
-    .execute();
-  for (const row of due) {
-    const changed = await db
-      .updateTable("emergency_access")
-      .set({ status: Status.Approved, updated_at: timestamp })
-      .where("id", "=", row.id)
-      .where("status", "=", Status.Initiated)
-      .executeTakeFirst();
-    if (changed.numUpdatedRows === 1n) {
-      await Promise.all(
-        [
-          revisionQuery(db, row.grantor_id, timestamp),
-          revisionQuery(db, row.grantee_id, timestamp),
-        ].map((query) => db.executeQuery(query)),
-      );
-    }
-  }
+async function approveExpired(c: Context<HonoEnv>, accessId?: string) {
+  const approved = await approveDueEmergencyAccess(
+    c.get("db"),
+    c.get("dbDialect"),
+    { userId: c.get("user").id, accessId },
+  );
+  if (approved.length)
+    c.executionCtx.waitUntil(
+      notifyEmergencyAccessTimeouts(c.env, approved, c.req.url),
+    );
 }
 
 function baseResponse(row: EmergencyRow) {
@@ -101,7 +106,13 @@ export const listTrustedEmergencyContacts = factory.createHandlers(
   async (c) => {
     const user = c.get("user");
     const db = c.get("db");
-    await approveExpired(db, user.id);
+    await approveExpired(c);
+    const pending = await db
+      .selectFrom("emergency_access_invitations")
+      .selectAll()
+      .where("grantor_id", "=", user.id)
+      .orderBy("created_at", "asc")
+      .execute();
     const rows = await db
       .selectFrom("emergency_access as access")
       .innerJoin("users as grantee", "grantee.id", "access.grantee_id")
@@ -118,19 +129,23 @@ export const listTrustedEmergencyContacts = factory.createHandlers(
         "access.key_encrypted",
         "grantee.email",
         "grantee.name",
+        "grantee.avatar_color",
       ])
       .where("access.grantor_id", "=", user.id)
       .orderBy("access.created_at", "asc")
       .execute();
     return c.json({
-      data: rows.map((row) => ({
-        ...baseResponse(row),
-        granteeId: row.grantee_id,
-        email: row.email,
-        name: row.name,
-        avatarColor: null,
-        object: "emergencyAccessGranteeDetails",
-      })),
+      data: [
+        ...pending.map(pendingResponse),
+        ...rows.map((row) => ({
+          ...baseResponse(row),
+          granteeId: row.grantee_id,
+          email: row.email,
+          name: row.name,
+          avatarColor: row.avatar_color,
+          object: "emergencyAccessGranteeDetails",
+        })),
+      ],
       object: "list",
       continuationToken: null,
     });
@@ -140,7 +155,7 @@ export const listTrustedEmergencyContacts = factory.createHandlers(
 export const listGrantedEmergencyAccess = factory.createHandlers(async (c) => {
   const user = c.get("user");
   const db = c.get("db");
-  await approveExpired(db, user.id);
+  await approveExpired(c);
   const rows = await db
     .selectFrom("emergency_access as access")
     .innerJoin("users as grantor", "grantor.id", "access.grantor_id")
@@ -157,6 +172,7 @@ export const listGrantedEmergencyAccess = factory.createHandlers(async (c) => {
       "access.key_encrypted",
       "grantor.email",
       "grantor.name",
+      "grantor.avatar_color",
     ])
     .where("access.grantee_id", "=", user.id)
     .orderBy("access.created_at", "asc")
@@ -167,7 +183,7 @@ export const listGrantedEmergencyAccess = factory.createHandlers(async (c) => {
       grantorId: row.grantor_id,
       email: row.email,
       name: row.name,
-      avatarColor: null,
+      avatarColor: row.avatar_color,
       object: "emergencyAccessGrantorDetails",
     })),
     object: "list",
@@ -193,17 +209,29 @@ export const getEmergencyAccess = factory.createHandlers(async (c) => {
       "access.key_encrypted",
       "grantee.email",
       "grantee.name",
+      "grantee.avatar_color",
     ])
     .where("access.id", "=", String(c.req.param("id") ?? ""))
     .where("access.grantor_id", "=", c.get("user").id)
     .executeTakeFirst();
-  if (!row) return errorResponse("Emergency access not found.", 404);
+  if (!row) {
+    const pending = await c
+      .get("db")
+      .selectFrom("emergency_access_invitations")
+      .selectAll()
+      .where("id", "=", c.req.param("id") ?? "")
+      .where("grantor_id", "=", c.get("user").id)
+      .executeTakeFirst();
+    return pending
+      ? c.json(pendingResponse(pending))
+      : errorResponse("Emergency access not found.", 404);
+  }
   return c.json({
     ...baseResponse(row),
     granteeId: row.grantee_id,
     email: row.email,
     name: row.name,
-    avatarColor: null,
+    avatarColor: row.avatar_color,
     object: "emergencyAccessGranteeDetails",
   });
 });
@@ -224,13 +252,37 @@ export const inviteEmergencyContact = factory.createHandlers(
       .select(["id", "email", "name"])
       .where("email", "=", body.email)
       .where("status", "=", "active")
+      .where("deletion_requested_at", "is", null)
       .executeTakeFirst();
+    if ((await resolveEmailSettings(db, c.env)).activeProvider) {
+      if (!grantee) {
+        const policy = await loadRegistrationPolicy(db, c.env);
+        if (!policy.signupsAllowed && !policy.invitationsAllowed)
+          return errorResponse(
+            "Registration is disabled for new emergency contacts.",
+            403,
+          );
+      }
+      return createEmergencyInvitation(
+        c,
+        { ...body, type: emergencyAccessType(body.type) },
+        grantee?.id ?? null,
+      );
+    }
     if (!grantee)
       return errorResponse(
         "Emergency contact must already have an account on this server.",
         404,
       );
     const timestamp = now();
+    const pending = await db
+      .selectFrom("emergency_access_invitations")
+      .select("id")
+      .where("grantor_id", "=", grantor.id)
+      .where("email", "=", grantee.email)
+      .executeTakeFirst();
+    if (pending)
+      return errorResponse("This user is already an emergency contact.", 409);
     try {
       await c.get("dbDialect").batch([
         db.insertInto("emergency_access").values({
@@ -264,7 +316,7 @@ export const inviteEmergencyContact = factory.createHandlers(
         type: emergencyAccessType(body.type),
       },
     });
-    scheduleTransactionalEmail(c.executionCtx, db, c.env, (settings) =>
+    scheduleTransactionalEmail(c.executionCtx, c.env, (settings) =>
       emergencyAccessEmail({
         event: "invited",
         to: grantee.email,
@@ -292,7 +344,7 @@ export const confirmEmergencyContact = factory.createHandlers(
         .set({
           status: Status.Confirmed,
           key_encrypted: body.key,
-          updated_at: timestamp,
+          updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
         })
         .where("id", "=", id)
         .where("grantor_id", "=", user.id)
@@ -313,7 +365,7 @@ export const confirmEmergencyContact = factory.createHandlers(
       .where("id", "=", row.grantee_id)
       .executeTakeFirst();
     if (grantee)
-      scheduleTransactionalEmail(c.executionCtx, db, c.env, (settings) =>
+      scheduleTransactionalEmail(c.executionCtx, c.env, (settings) =>
         emergencyAccessEmail({
           event: "confirmed",
           to: grantee.email,
@@ -344,7 +396,7 @@ export const updateEmergencyContact = factory.createHandlers(
         type: emergencyAccessType(body.type),
         wait_time_days: body.waitTimeDays,
         key_encrypted: body.keyEncrypted ?? current.key_encrypted,
-        updated_at: now(),
+        updated_at: sql<number>`MAX(updated_at + 1, ${now()})`,
       })
       .where("id", "=", current.id)
       .where("updated_at", "=", current.updated_at)
@@ -372,7 +424,8 @@ export const initiateEmergencyAccess = factory.createHandlers(async (c) => {
       .set({
         status: Status.Initiated,
         recovery_initiated_at: timestamp,
-        updated_at: timestamp,
+        recovery_reminded_at: null,
+        updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
       })
       .where("id", "=", String(c.req.param("id") ?? ""))
       .where("grantee_id", "=", user.id)
@@ -400,7 +453,7 @@ export const initiateEmergencyAccess = factory.createHandlers(async (c) => {
     .where("id", "=", row.grantor_id)
     .executeTakeFirst();
   if (grantor)
-    scheduleTransactionalEmail(c.executionCtx, db, c.env, (settings) =>
+    scheduleTransactionalEmail(c.executionCtx, c.env, (settings) =>
       emergencyAccessEmail({
         event: "requested",
         to: grantor.email,
@@ -417,27 +470,44 @@ async function decide(c: Context<HonoEnv>, approved: boolean) {
   const user = c.get("user");
   const db = c.get("db");
   const timestamp = now();
+  const id = String(c.req.param("id") ?? "");
   const next = approved ? Status.Approved : Status.Confirmed;
-  const changed = await db
-    .updateTable("emergency_access")
-    .set({
-      status: next,
-      recovery_initiated_at: approved ? sql`recovery_initiated_at` : null,
-      updated_at: timestamp,
-    })
-    .where("id", "=", String(c.req.param("id") ?? ""))
+  const eligible = db
+    .selectFrom("emergency_access")
+    .where("id", "=", id)
     .where("grantor_id", "=", user.id)
-    .where("status", "=", Status.Initiated)
-    .executeTakeFirst();
-  if (changed.numUpdatedRows !== 1n)
-    return errorResponse("There is no pending emergency access request.", 409);
-  const row = await getAccess(db, String(c.req.param("id") ?? ""));
-  if (!row) return errorResponse("Emergency access not found.", 404);
-  await Promise.all(
-    [row.grantor_id, row.grantee_id].map((id) =>
-      db.executeQuery(revisionQuery(db, id, timestamp)),
-    ),
-  );
+    .where(
+      "status",
+      "in",
+      approved ? [Status.Initiated] : [Status.Initiated, Status.Approved],
+    );
+  const [, changed] = await c.get("dbDialect").batch([
+    sql`
+      WITH affected AS ${eligible.select(["grantor_id", "grantee_id"])}
+      INSERT INTO user_revisions (user_id, revision_date)
+      SELECT grantor_id, ${timestamp} FROM affected
+      UNION
+      SELECT grantee_id, ${timestamp} FROM affected WHERE true
+      ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
+        user_revisions.revision_date + 1, excluded.revision_date
+      )
+    `.compile(db),
+    db
+      .updateTable("emergency_access")
+      .set({
+        status: next,
+        recovery_initiated_at: approved ? sql`recovery_initiated_at` : null,
+        updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
+      })
+      .where("id", "in", eligible.select("id"))
+      .returningAll(),
+  ]);
+  const row = changed.rows[0];
+  if (!row)
+    return errorResponse(
+      "There is no emergency access request to change.",
+      409,
+    );
   await safeWriteAuditEvent(db, {
     actorUserId: user.id,
     action: approved ? "emergency_access.approve" : "emergency_access.reject",
@@ -451,7 +521,7 @@ async function decide(c: Context<HonoEnv>, approved: boolean) {
     .where("id", "=", row.grantee_id)
     .executeTakeFirst();
   if (grantee)
-    scheduleTransactionalEmail(c.executionCtx, db, c.env, (settings) =>
+    scheduleTransactionalEmail(c.executionCtx, c.env, (settings) =>
       emergencyAccessEmail({
         event: approved ? "approved" : "rejected",
         to: grantee.email,
@@ -474,6 +544,12 @@ export const rejectEmergencyAccess = factory.createHandlers((c) =>
 export const deleteEmergencyAccess = factory.createHandlers(async (c) => {
   const user = c.get("user");
   const db = c.get("db");
+  const canceled = await db
+    .deleteFrom("emergency_access_invitations")
+    .where("id", "=", c.req.param("id") ?? "")
+    .where("grantor_id", "=", user.id)
+    .executeTakeFirst();
+  if (canceled.numDeletedRows === 1n) return c.body(null, 200);
   const row = await getAccess(db, String(c.req.param("id") ?? ""));
   if (!row || (row.grantor_id !== user.id && row.grantee_id !== user.id))
     return errorResponse("Emergency access not found.", 404);
@@ -494,8 +570,9 @@ export const deleteEmergencyAccess = factory.createHandlers(async (c) => {
 });
 
 async function approvedAccess(c: Context<HonoEnv>, type: 0 | 1) {
-  await approveExpired(c.get("db"), c.get("user").id);
-  const row = await getAccess(c.get("db"), String(c.req.param("id") ?? ""));
+  const id = String(c.req.param("id") ?? "");
+  await approveExpired(c, id);
+  const row = await getAccess(c.get("db"), id);
   return row &&
     row.grantee_id === c.get("user").id &&
     row.status === Status.Approved &&
@@ -509,27 +586,27 @@ export const viewEmergencyAccess = factory.createHandlers(async (c) => {
   if (!access)
     return errorResponse("Emergency access is not approved for viewing.", 403);
   const db = c.get("db");
-  const ciphers = await db
-    .selectFrom("ciphers")
-    .selectAll()
-    .where("user_id", "=", access.grantor_id)
-    .where("org_id", "is", null)
-    .execute();
-  const attachments = ciphers.length
-    ? await db
-        .selectFrom("attachments")
-        .selectAll()
-        .where(
-          "cipher_id",
-          "in",
-          ciphers.map((cipher) => cipher.id),
-        )
-        .execute()
-    : [];
+  const timestamp = now();
+  const [ciphers, attachments] = await Promise.all([
+    db
+      .selectFrom("ciphers")
+      .selectAll()
+      .where("user_id", "=", access.grantor_id)
+      .where("org_id", "is", null)
+      .where((eb) =>
+        eb.or([
+          eb("purge_after", "is", null),
+          eb("purge_after", ">", timestamp),
+        ]),
+      )
+      .execute(),
+    attachmentsDb.listByUserId(db, access.grantor_id),
+  ]);
   const grouped = Map.groupBy(
-    attachments,
+    attachments.filter((attachment) => attachment.storage_key),
     (attachment) => attachment.cipher_id,
   );
+  c.header("Cache-Control", "private, no-store");
   return c.json({
     ciphers: ciphers.map((cipher) =>
       cipherToResponse(cipher, grouped.get(cipher.id), [], {
@@ -552,6 +629,7 @@ export const getEmergencyAccessAttachment = factory.createHandlers(
       );
     const cipherId = String(c.req.param("cipherId") ?? "");
     const attachmentId = String(c.req.param("attachmentId") ?? "");
+    const timestamp = now();
     const cipher = await c
       .get("db")
       .selectFrom("ciphers")
@@ -559,6 +637,12 @@ export const getEmergencyAccessAttachment = factory.createHandlers(
       .where("id", "=", cipherId)
       .where("user_id", "=", access.grantor_id)
       .where("org_id", "is", null)
+      .where((eb) =>
+        eb.or([
+          eb("purge_after", "is", null),
+          eb("purge_after", ">", timestamp),
+        ]),
+      )
       .executeTakeFirst();
     if (!cipher) return errorResponse("Attachment not found.", 404);
     const attachment = await attachmentsDb.getById(c.get("db"), attachmentId);
@@ -571,12 +655,17 @@ export const getEmergencyAccessAttachment = factory.createHandlers(
     const secret = getSafeJwtSecret(c.env);
     if (!secret) return errorResponse("Server configuration error", 500);
     const token = await createAttachmentDownloadToken(
-      c.get("user").id,
+      c.get("payload"),
       cipher.id,
       attachment.id,
       attachment.storage_key,
       secret,
+      {
+        emergencyAccessId: access.id,
+        emergencyAccessRevision: access.updated_at,
+      },
     );
+    c.header("Cache-Control", "private, no-store");
     return c.json({
       object: "attachment",
       id: attachment.id,
@@ -652,18 +741,18 @@ export const takeoverEmergencyAccessPassword = factory.createHandlers(
       const authentication = body.authenticationData;
       const unlock = body.unlockData;
       const salt = grantor.master_password_salt ?? grantor.email;
-      const sameKdf =
-        JSON.stringify(authentication.kdf) === JSON.stringify(unlock.kdf) &&
-        authentication.kdf.kdfType === grantor.kdf_type &&
-        authentication.kdf.iterations === grantor.kdf_iterations &&
-        (authentication.kdf.memory ?? null) === grantor.kdf_memory &&
-        (authentication.kdf.parallelism ?? null) === grantor.kdf_parallelism;
+      const sameKdf = [authentication.kdf, unlock.kdf].every(
+        (kdf) =>
+          kdf.kdfType === grantor.kdf_type &&
+          kdf.iterations === grantor.kdf_iterations &&
+          (kdf.memory ?? null) === grantor.kdf_memory &&
+          (kdf.parallelism ?? null) === grantor.kdf_parallelism,
+      );
       if (
         authentication.salt !== salt ||
         unlock.salt !== salt ||
         !sameKdf ||
-        (unlock.containedKeyId != null &&
-          unlock.containedKeyId !== grantor.user_key_id)
+        (unlock.containedKeyId ?? null) !== grantor.user_key_id
       )
         return errorResponse(
           "Emergency takeover key parameters are invalid.",
@@ -672,12 +761,20 @@ export const takeoverEmergencyAccessPassword = factory.createHandlers(
       clientHash = authentication.masterPasswordAuthenticationHash;
       wrappedKey = unlock.masterKeyWrappedUserKey;
     } else {
+      if (grantor.user_key_id)
+        return errorResponse(
+          "Emergency takeover requires the current account key ID.",
+          400,
+        );
       clientHash = String(body.newMasterPasswordHash);
       wrappedKey = String(body.key);
     }
     const stamp = crypto.randomUUID();
     const timestamp = now();
     const hash = await hashPasswordServer(clientHash, grantor.email);
+    const takeoverCommitted = sql<boolean>`EXISTS (
+      SELECT 1 FROM users WHERE id = ${access.grantor_id} AND security_stamp = ${stamp}
+    )`;
     const [changed] = await c.get("dbDialect").batch([
       db
         .updateTable("users")
@@ -687,57 +784,54 @@ export const takeoverEmergencyAccessPassword = factory.createHandlers(
           security_stamp: stamp,
           totp_secret: null,
           totp_recovery_code: null,
+          two_factor_email: null,
+          verify_devices: 0,
           yubikey_config: '{"keys":[],"nfc":false}',
           updated_at: timestamp,
         })
         .where("id", "=", access.grantor_id)
-        .where("security_stamp", "=", grantor.security_stamp),
-      db
-        .deleteFrom("refresh_tokens")
-        .where("user_id", "=", access.grantor_id)
-        .where((eb) =>
-          eb.exists(
-            eb
-              .selectFrom("users")
+        .where("security_stamp", "=", grantor.security_stamp)
+        .where("status", "=", "active")
+        .where("deletion_requested_at", "is", null)
+        .where(({ exists, selectFrom }) =>
+          exists(
+            selectFrom("emergency_access")
               .select("id")
-              .where("id", "=", access.grantor_id)
-              .where("security_stamp", "=", stamp),
+              .where("id", "=", access.id)
+              .where("grantor_id", "=", access.grantor_id)
+              .where("grantee_id", "=", access.grantee_id)
+              .where("status", "=", Status.Approved)
+              .where("updated_at", "=", access.updated_at)
+              .where("type", "=", 1)
+              .where("key_encrypted", "is", access.key_encrypted),
           ),
         ),
+      conditionalRefreshTokenDeletionQuery(db, access.grantor_id, stamp),
+      conditionalDeviceTrustTokenDeletionQuery(db, access.grantor_id, stamp),
+      conditionalPendingAuthRequestDeletionQuery(db, access.grantor_id, stamp),
+      conditionalTwoFactorCredentialDeletionQuery(db, access.grantor_id, stamp),
       db
-        .deleteFrom("webauthn_credentials")
+        .deleteFrom("webauthn_challenges")
         .where("user_id", "=", access.grantor_id)
-        .where("purpose", "=", "twoFactor")
-        .where((eb) =>
-          eb.exists(
-            eb
-              .selectFrom("users")
-              .select("id")
-              .where("id", "=", access.grantor_id)
-              .where("security_stamp", "=", stamp),
-          ),
-        ),
+        .where("used_at", "is", null)
+        .where(takeoverCommitted),
+      db
+        .deleteFrom("login_email_codes")
+        .where("user_id", "=", access.grantor_id)
+        .where(takeoverCommitted),
       db
         .deleteFrom("org_members")
         .where("user_id", "=", access.grantor_id)
         .where("role", "!=", "owner")
-        .where((eb) =>
-          eb.exists(
-            eb
-              .selectFrom("users")
-              .select("id")
-              .where("id", "=", access.grantor_id)
-              .where("security_stamp", "=", stamp),
-          ),
-        ),
-      revisionQuery(db, access.grantor_id, timestamp),
+        .where(takeoverCommitted),
+      conditionalUserRevisionQuery(db, access.grantor_id, stamp, timestamp),
     ]);
     if (changed.numAffectedRows !== 1n)
       return errorResponse(
         "The account changed during takeover. Retry with fresh data.",
         409,
       );
-    invalidateUserCache(access.grantor_id);
+    notifyRevokedAccountSessions(c, access.grantor_id, grantor.security_stamp);
     await safeWriteAuditEvent(db, {
       actorUserId: c.get("user").id,
       action: "emergency_access.takeover",
@@ -746,7 +840,7 @@ export const takeoverEmergencyAccessPassword = factory.createHandlers(
       targetType: "user",
       targetId: access.grantor_id,
     });
-    scheduleTransactionalEmail(c.executionCtx, db, c.env, (settings) =>
+    scheduleTransactionalEmail(c.executionCtx, c.env, (settings) =>
       emergencyAccessEmail({
         event: "takeover",
         to: grantor.email,

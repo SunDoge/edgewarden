@@ -17,10 +17,13 @@ import {
   conditionalCipherRevisionQuery,
   getCipherCollectionIds,
   getCipherPermissions,
+  organizationCipherCollectionWriteGuard,
   resolveOrganizationCipherCollectionsForUpdate,
   validateOrganizationCollections,
 } from "../../services/ciphers/access";
+import { readCipherAudience } from "../../services/ciphers/notifications";
 import { textColumnInJson } from "../../services/db/json-array";
+import { logPushRelayFailure } from "../../services/push-relay";
 import { errorResponse } from "../../utils/response";
 import { now } from "../../utils/time";
 import { loadCipherResponse } from "./response";
@@ -47,6 +50,14 @@ async function updateCollections(
       access.error,
       access.error.includes("not found") ? 404 : 403,
     );
+  const previousRecipients = await readCipherAudience(db, cipher.id, {
+    organizationId: cipher.org_id,
+  })
+    .then(({ recipients }) => [...recipients.keys()])
+    .catch((error) => {
+      logPushRelayFailure("organization.cipher.audience.failed", error);
+      return null;
+    });
 
   const timestamp = Math.max(now(), cipher.updated_at + 1);
   const mutationToken = crypto.randomUUID();
@@ -62,6 +73,15 @@ async function updateCollections(
       .updateTable("ciphers")
       .set({ updated_at: timestamp, mutation_token: mutationToken })
       .where("id", "=", cipher.id)
+      .where(c.get("organizationCipherAdminGuard") ?? sql<boolean>`true`)
+      .where(
+        organizationCipherCollectionWriteGuard(
+          db,
+          c.get("user"),
+          cipher.org_id,
+          [{ id: cipher.id, current, collectionIds: access.collectionIds }],
+        ),
+      )
       .where(sql<boolean>`mutation_token IS ${cipher.mutation_token}`),
     db
       .deleteFrom("cipher_collections")
@@ -85,8 +105,16 @@ async function updateCollections(
   ]);
   if (updated.numAffectedRows !== 1n)
     return errorResponse("Cipher changed during collection update", 409);
-  const response = await loadCipherResponse(c, cipher.id);
+  c.set("previousCipherRecipients", previousRecipients);
+  const response = await loadCipherResponse(
+    c,
+    cipher.id,
+    undefined,
+    "cipherMiniDetails",
+  );
   if (!response) {
+    if (c.get("organizationCipherAdminGuard"))
+      return errorResponse("Not found", 404);
     // The committed update removed the member's last visible collection link.
     // Follow the official v2 contract and report success with the
     // "unavailable" marker instead of a conflict the client would retry
@@ -115,7 +143,7 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
     const db = c.get("db");
     const access = await validateOrganizationCollections(
       db,
-      c.get("user").id,
+      c.get("user"),
       body.organizationId,
       body.collectionIds,
     );
@@ -137,6 +165,7 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
 
     const updates: Array<{
       cipher: (typeof ciphers)[number];
+      current: string[];
       collectionIds: string[];
     }> = [];
     for (const cipher of ciphers) {
@@ -163,7 +192,7 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
           resolved.error,
           resolved.error.includes("not found") ? 404 : 403,
         );
-      updates.push({ cipher, collectionIds: resolved.collectionIds });
+      updates.push({ cipher, current, collectionIds: resolved.collectionIds });
     }
 
     const firstCipher = ciphers.at(0);
@@ -175,7 +204,20 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
     const [claimed] = await c.get("dbDialect").batch([
       bulkCipherMutationClaimQuery(db, ciphers, mutationToken, {
         organizationId: body.organizationId,
-      }),
+      })
+        .where(access.writeGuard)
+        .where(
+          organizationCipherCollectionWriteGuard(
+            db,
+            c.get("user"),
+            body.organizationId,
+            updates.map(({ cipher, current, collectionIds }) => ({
+              id: cipher.id,
+              current,
+              collectionIds,
+            })),
+          ),
+        ),
       ...updates.flatMap(({ cipher, collectionIds }) => {
         const committed = db
           .selectFrom("ciphers")
@@ -217,6 +259,7 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
     ]);
     if (claimed.numAffectedRows !== BigInt(ciphers.length))
       return errorResponse("Ciphers changed during collection update", 409);
+    c.set("organizationVaultMutation", body.organizationId);
     return new Response(null, { status: 200 });
   },
 );

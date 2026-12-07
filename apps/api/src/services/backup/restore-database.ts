@@ -16,6 +16,7 @@ export type BackupTableName =
   | "organizations"
   | "org_members"
   | "emergency_access"
+  | "emergency_access_invitations"
   | "collections"
   | "collection_members"
   | "folders"
@@ -36,6 +37,7 @@ const BACKUP_TABLES: BackupTableName[] = [
   "organizations",
   "org_members",
   "emergency_access",
+  "emergency_access_invitations",
   "collections",
   "collection_members",
   "folders",
@@ -193,6 +195,7 @@ function buildResetImportTargetStatements(
     "DELETE FROM collection_members",
     "DELETE FROM collections",
     "DELETE FROM emergency_access",
+    "DELETE FROM emergency_access_invitations",
     "DELETE FROM org_members",
     "DELETE FROM organizations",
     "DELETE FROM webauthn_credentials",

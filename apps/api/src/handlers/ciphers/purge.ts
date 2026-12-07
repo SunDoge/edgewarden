@@ -1,77 +1,69 @@
 import { vValidator } from "@hono/valibot-validator";
 import { sql } from "kysely";
 import { factory } from "../../http/factory";
-import {
-  CipherPurgeQuerySchema,
-  CipherPurgeSchema,
-} from "../../schemas/ciphers";
+import { redactedValidationHook } from "../../middleware/validation";
+import { AccountActionVerificationSchema } from "../../schemas/accounts";
+import { CipherPurgeQuerySchema } from "../../schemas/ciphers";
+import { verifyAccountActionSecret } from "../../services/account-action-verification";
 import {
   auditEventInsertQuery,
   auditRequestMetadata,
 } from "../../services/audit";
-import { verifyPassword } from "../../services/auth";
 import {
-  organizationRevisionQuery,
-  revisionQuery,
-} from "../../services/db/batch";
+  conditionalCipherRevisionQuery,
+  organizationCipherMembership,
+} from "../../services/ciphers/access";
 import { errorResponse } from "../../utils/response";
 import { now } from "../../utils/time";
 
 export const purgeCiphers = factory.createHandlers(
   vValidator("query", CipherPurgeQuerySchema),
-  vValidator("json", CipherPurgeSchema),
-  async (c, next) => {
-    const user = c.get("user");
-    if (
-      !(await verifyPassword(
-        c.req.valid("json").secret,
-        user.master_password_hash,
-        user.email,
-      ))
-    )
-      return errorResponse("User verification failed", 400);
-    const { organizationId } = c.req.valid("query");
-    if (organizationId) {
-      const member = await c
-        .get("db")
-        .selectFrom("org_members")
-        .select(["role", "access_all"])
-        .where("org_id", "=", organizationId)
-        .where("user_id", "=", user.id)
-        .where("status", "=", "confirmed")
-        .executeTakeFirst();
-      if (
-        !member ||
-        (!member.access_all &&
-          !["manager", "admin", "owner"].includes(member.role))
-      )
-        return errorResponse("Organization not found", 404);
-    }
-    await next();
-  },
+  vValidator("json", AccountActionVerificationSchema, redactedValidationHook),
   async (c) => {
     const user = c.get("user");
     const { organizationId } = c.req.valid("query");
     const db = c.get("db");
+    const authorization = organizationId
+      ? organizationCipherMembership(db, user, organizationId, true).select(
+          "member.id",
+        )
+      : db
+          .selectFrom("users")
+          .select("id")
+          .where("id", "=", user.id)
+          .where("security_stamp", "=", user.security_stamp)
+          .where("status", "=", "active")
+          .where("deletion_requested_at", "is", null);
+    if (organizationId && !(await authorization.executeTakeFirst()))
+      return errorResponse("Organization not found", 404);
+    if (!(await verifyAccountActionSecret(c, c.req.valid("json"))))
+      return errorResponse("User verification failed", 400);
 
     const timestamp = now();
     const mutationToken = crypto.randomUUID();
-    // Sync hides tombstoned items immediately. Scheduled maintenance performs
-    // physical row and attachment deletion through the existing purge flow.
-    const purgeBaseQuery = db.updateTable("ciphers").set({
-      deleted_at: timestamp,
-      purge_after: timestamp,
-      updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
-      mutation_token: mutationToken,
-    });
+    // Tombstones immediately hide purged ciphers and attachments from clients.
+    const committed = sql<string>`(SELECT id FROM ciphers WHERE mutation_token = ${mutationToken} LIMIT 1)`;
+    const purgeBaseQuery = db
+      .updateTable("ciphers")
+      .set({
+        deleted_at: timestamp,
+        purge_after: timestamp,
+        updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
+        mutation_token: mutationToken,
+      })
+      .where((eb) =>
+        eb.or([
+          eb("purge_after", "is", null),
+          eb("purge_after", ">", timestamp),
+        ]),
+      );
     const purgeQuery = organizationId
       ? purgeBaseQuery.where("org_id", "=", organizationId)
       : purgeBaseQuery.where("user_id", "=", user.id);
-    await c.get("dbDialect").batch([
-      purgeQuery,
-      organizationId
-        ? organizationRevisionQuery(db, organizationId, timestamp)
-        : revisionQuery(db, user.id, timestamp),
+    const [authorized] = await c.get("dbDialect").batch([
+      authorization,
+      purgeQuery.where(({ exists }) => exists(authorization)),
+      conditionalCipherRevisionQuery(db, committed, mutationToken, timestamp),
       auditEventInsertQuery(
         db,
         {
@@ -83,7 +75,12 @@ export const purgeCiphers = factory.createHandlers(
           level: "warning",
           targetType: organizationId ? "organization" : "user",
           targetId: organizationId ?? user.id,
-          metadata: auditRequestMetadata(c.req.raw),
+          metadata: {
+            ...auditRequestMetadata(c.req.raw),
+            authorization: c.req.valid("json").masterPasswordHash
+              ? "password"
+              : "email-otp",
+          },
         },
         sql<boolean>`EXISTS (
           SELECT 1 FROM ciphers WHERE mutation_token = ${mutationToken}
@@ -91,6 +88,9 @@ export const purgeCiphers = factory.createHandlers(
         timestamp,
       ),
     ]);
+    if (!authorized.rows.length)
+      return errorResponse("Account or organization access changed.", 409);
+    if (organizationId) c.set("organizationVaultMutation", organizationId);
     return new Response(null, { status: 200 });
   },
 );

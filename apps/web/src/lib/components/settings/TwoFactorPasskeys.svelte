@@ -15,19 +15,23 @@
     getTwoFactorPasskeyChallengeApi,
     getTwoFactorPasskeysApi,
   } from "#lib/services/api-two-factor.ts";
-  import { deriveMasterKey, deriveMasterPasswordHash } from "#lib/services/crypto.ts";
+  import {
+    deriveMasterKey,
+    deriveMasterPasswordHash,
+    type MasterPasswordKdf,
+  } from "#lib/services/crypto.ts";
   import { createTwoFactorPasskeyCredential } from "#lib/services/passkeys.ts";
   import type { TwoFactorPasskey } from "#lib/services/two-factor-types.ts";
 
   let {
     email,
-    kdfIterations,
+    kdf,
     onMessage,
     onError,
     onSessionRevoked,
   }: {
     email: string;
-    kdfIterations: number;
+    kdf: MasterPasswordKdf;
     onMessage: (message: string) => void;
     onError: (error: unknown) => void;
     onSessionRevoked: (reason: string) => void | Promise<void>;
@@ -42,7 +46,7 @@
   let userVerificationToken = $state("");
 
   async function passwordHash(): Promise<string> {
-    const key = await deriveMasterKey(password, email, kdfIterations);
+    const key = await deriveMasterKey(password, email, kdf);
     return deriveMasterPasswordHash(key, password);
   }
 

@@ -41,6 +41,7 @@ export function fromAccessId(accessId: string): string | null {
 }
 
 type StoredSend = Selectable<Sends>;
+export const SEND_PASSWORD_PRESENT = "true";
 const StoredSendDataSchema = v.record(v.string(), v.unknown());
 const SendEmailsStorageSchema = v.array(v.string());
 
@@ -73,10 +74,12 @@ export function parseStoredSendData(
 export function serializeSendEmails(
   emails: string[] | null | undefined,
 ): string | null {
-  return emails?.length ? JSON.stringify(emails) : null;
+  return emails?.length
+    ? JSON.stringify([...new Set(emails.map((email) => email.toLowerCase()))])
+    : null;
 }
 
-function parseSendEmails(emails: string | null): string[] | null {
+export function parseSendEmails(emails: string | null): string[] | null {
   if (!emails) return null;
   return safeParseJsonWithSchema(emails, SendEmailsStorageSchema);
 }
@@ -99,6 +102,16 @@ function formatIso(timestamp: number | null | undefined): string | null {
   return timestamp ? new Date(timestamp * 1000).toISOString() : null;
 }
 
+function fileToResponse(data: Record<string, unknown>) {
+  const size = parseInteger(data.size);
+  return {
+    id: typeof data.id === "string" ? data.id : null,
+    fileName: typeof data.fileName === "string" ? data.fileName : null,
+    size: size === null ? null : String(size),
+    sizeName: typeof data.sizeName === "string" ? data.sizeName : null,
+  };
+}
+
 export function sendToResponse(send: StoredSend) {
   const data = parseStoredSendData(send);
   return {
@@ -108,11 +121,11 @@ export function sendToResponse(send: StoredSend) {
     name: send.name,
     notes: send.notes,
     text: send.type === 0 ? data : null,
-    file: send.type === 1 ? data : null,
+    file: send.type === 1 ? fileToResponse(data) : null,
     key: send.key,
     maxAccessCount: send.max_access_count,
     accessCount: send.access_count,
-    password: send.password_hash ? "true" : null,
+    password: send.password_hash ? SEND_PASSWORD_PRESENT : null,
     emails: parseSendEmails(send.emails)?.join(",") ?? null,
     authType: send.auth_type,
     disabled: send.disabled === 1,
@@ -143,7 +156,7 @@ export function sendToAccessResponse(
     type: Number(send.type) || 0,
     name: send.name,
     text: send.type === 0 ? data : null,
-    file: send.type === 1 ? data : null,
+    file: send.type === 1 ? fileToResponse(data) : null,
     expirationDate: formatIso(send.expiration_date),
     deletionDate: formatIso(send.deletion_date),
     creatorIdentifier,

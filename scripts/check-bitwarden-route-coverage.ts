@@ -252,7 +252,7 @@ const removedLegacyRoutes = new Map([
 const requiredCurrentClientCompatibility = new Map([
   [
     "POST /identity/accounts/prelogin",
-    "Bitwarden iOS 2026.9 still uses it; upstream says the route has no EOL",
+    "Bitwarden iOS 2026.11 uses it when SDK password prelogin is disabled; upstream says the route has no EOL",
   ],
 ]);
 

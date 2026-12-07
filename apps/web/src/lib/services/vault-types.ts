@@ -63,10 +63,12 @@ export type VaultCipher = Omit<
   | "fields"
   | "identity"
   | "login"
+  | "name"
   | "passwordHistory"
   | "type"
 > & {
   type: CipherType;
+  name: string;
   attachments: VaultAttachment[] | null;
   card: VaultCardData | null;
   fields: VaultCustomField[] | null;

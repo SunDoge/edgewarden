@@ -97,6 +97,26 @@ export async function hashCredential(value: string): Promise<string> {
     .join("");
 }
 
+export async function keyedCredentialHash(
+  secret: string,
+  fields: string[],
+): Promise<string> {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const digest = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(JSON.stringify(fields)),
+  );
+  return bytesBase64(new Uint8Array(digest));
+}
+
 export function constantTimeCredentialEqual(a: string, b: string): boolean {
   const left = new TextEncoder().encode(a);
   const right = new TextEncoder().encode(b);

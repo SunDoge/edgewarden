@@ -1,4 +1,4 @@
-import { parseJsonWithSchema } from "@edgewarden/shared";
+import { isSealedCipherData, parseJsonWithSchema } from "@edgewarden/shared";
 import type { Selectable } from "kysely";
 import * as v from "valibot";
 import type { Attachments, Ciphers } from "../../types/db";
@@ -46,6 +46,7 @@ const SERVER_MANAGED_CIPHER_FIELDS = new Set([
   "organizationUseTotp",
   "lastKnownRevisionDate",
   "encryptedFor",
+  "encryptedByKeyId",
 ]);
 const CipherDataStorageSchema = v.record(v.string(), v.unknown());
 const CipherFieldsStorageSchema = v.array(v.unknown());
@@ -135,6 +136,7 @@ function presentSecureNote(value: unknown): Record<string, unknown> {
 }
 
 export function buildCipherData(body: CipherBody): string {
+  if (isSealedCipherData(body.data)) return JSON.stringify({ data: body.data });
   const data: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(body)) {
     if (!SERVER_MANAGED_CIPHER_FIELDS.has(key) && value !== undefined) {
@@ -182,25 +184,32 @@ export function cipherToResponse(
   attachments: Selectable<Attachments>[] = [],
   collectionIds: string[] = [],
   permissions: CipherPermissions = { edit: true, viewPassword: true },
-  object: "cipher" | "cipherDetails" = "cipherDetails",
+  object:
+    | "cipher"
+    | "cipherDetails"
+    | "cipherMini"
+    | "cipherMiniDetails" = "cipherDetails",
 ) {
   const data = parseJsonWithSchema(cipher.data, CipherDataStorageSchema);
+  const sealed = isSealedCipherData(data.data) ? data.data : null;
   return {
     ...data,
     id: cipher.id,
     organizationId: cipher.org_id ?? null,
     folderId: cipher.folder_id ?? null,
     type: cipher.type,
-    name: cipher.name,
+    name: sealed ? null : cipher.name,
     notes: cipher.notes ?? null,
     fields: presentFields(
       cipher.fields
         ? parseJsonWithSchema(cipher.fields, CipherFieldsStorageSchema)
         : (data.fields ?? null),
     ),
-    data: null,
-    login: cipher.type === 1 ? presentLoginData(data.login ?? {}) : null,
-    secureNote: cipher.type === 2 ? presentSecureNote(data.secureNote) : null,
+    data: sealed,
+    login:
+      !sealed && cipher.type === 1 ? presentLoginData(data.login ?? {}) : null,
+    secureNote:
+      !sealed && cipher.type === 2 ? presentSecureNote(data.secureNote) : null,
     card: cipher.type === 3 ? (data.card ?? null) : null,
     identity: cipher.type === 4 ? (data.identity ?? null) : null,
     sshKey: cipher.type === 5 ? (data.sshKey ?? null) : null,
@@ -212,6 +221,9 @@ export function cipherToResponse(
     key: cipher.key ?? null,
     attachments: attachments.map((attachment) => ({
       id: attachment.id,
+      // Android requires a URL to display an attachment and requests a fresh
+      // download URL from this authenticated metadata endpoint when selected.
+      url: `/api/ciphers/${cipher.id}/attachment/${attachment.id}`,
       fileName: attachment.file_name,
       // Bitwarden's AttachmentResponseModel serializes byte size as a string.
       // Native clients deserialize this field strictly during delayed uploads.

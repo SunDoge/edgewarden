@@ -2,40 +2,55 @@ import * as v from "valibot";
 
 const optionalSecretFields = {
   masterPasswordHash: v.optional(v.string()),
+  MasterPasswordHash: v.optional(v.string()),
   master_password_hash: v.optional(v.string()),
   secret: v.optional(v.string()),
   password: v.optional(v.string()),
+  otp: v.optional(v.pipe(v.string(), v.regex(/^\d{6}$/))),
+  OTP: v.optional(v.pipe(v.string(), v.regex(/^\d{6}$/))),
 };
 
+const rawPasskeySecret = v.object(optionalSecretFields);
+type RawPasskeySecret = v.InferOutput<typeof rawPasskeySecret>;
+
+function normalizePasskeySecret(body: RawPasskeySecret) {
+  return {
+    masterPasswordHash: (
+      body.masterPasswordHash ??
+      body.MasterPasswordHash ??
+      body.master_password_hash ??
+      body.secret ??
+      body.password
+    )?.trim(),
+    otp: body.otp ?? body.OTP,
+  };
+}
+
+const requiredPasskeySecret =
+  "A master password hash or verification code is required.";
+
 export const PasskeySecretSchema = v.pipe(
-  v.looseObject(optionalSecretFields),
+  rawPasskeySecret,
+  v.transform(normalizePasskeySecret),
   v.check(
-    (body) =>
-      Boolean(
-        body.masterPasswordHash ??
-          body.master_password_hash ??
-          body.secret ??
-          body.password,
-      ),
-    "Master password verification is required",
+    (body) => Boolean(body.masterPasswordHash || body.otp),
+    requiredPasskeySecret,
   ),
 );
 
 export const PasskeyAssertionOptionsSchema = v.pipe(
-  v.looseObject({
+  v.object({
     ...optionalSecretFields,
     credentialId: v.optional(v.string()),
     id: v.optional(v.string()),
   }),
+  v.transform((body) => ({
+    ...normalizePasskeySecret(body),
+    credentialId: (body.credentialId ?? body.id)?.trim(),
+  })),
   v.check(
-    (body) =>
-      Boolean(
-        body.masterPasswordHash ??
-          body.master_password_hash ??
-          body.secret ??
-          body.password,
-      ),
-    "Master password verification is required",
+    (body) => Boolean(body.masterPasswordHash || body.otp),
+    requiredPasskeySecret,
   ),
 );
 

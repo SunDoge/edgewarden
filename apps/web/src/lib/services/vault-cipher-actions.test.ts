@@ -1,16 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const api = vi.hoisted(() => ({
-  archiveOne: vi.fn(),
   archiveMany: vi.fn(),
   create: vi.fn(),
-  deleteOne: vi.fn(),
   deleteMany: vi.fn(),
   permanentOne: vi.fn(),
   permanentMany: vi.fn(),
-  restoreOne: vi.fn(),
   restoreMany: vi.fn(),
-  unarchiveOne: vi.fn(),
   unarchiveMany: vi.fn(),
   update: vi.fn(),
   updateCollections: vi.fn(),
@@ -18,6 +14,7 @@ const api = vi.hoisted(() => ({
 const cipher = vi.hoisted(() => ({
   buildPayload: vi.fn(),
   encrypt: vi.fn(),
+  seal: vi.fn(),
 }));
 const attachments = vi.hoisted(() => ({
   download: vi.fn(),
@@ -25,22 +22,21 @@ const attachments = vi.hoisted(() => ({
 }));
 
 vi.mock("./api-vault", () => ({
-  archiveCipherApi: api.archiveOne,
   archiveCiphersApi: api.archiveMany,
   createCipherApi: api.create,
-  deleteCipherApi: api.deleteOne,
   deleteCiphersApi: api.deleteMany,
   hardDeleteCipherApi: api.permanentOne,
   hardDeleteCiphersApi: api.permanentMany,
-  restoreCipherApi: api.restoreOne,
   restoreCiphersApi: api.restoreMany,
-  unarchiveCipherApi: api.unarchiveOne,
   unarchiveCiphersApi: api.unarchiveMany,
   updateCipherApi: api.update,
   updateCipherCollectionsApi: api.updateCollections,
 }));
 
-vi.mock("./cipher-crypto", () => ({ encryptCipher: cipher.encrypt }));
+vi.mock("./cipher-crypto", () => ({
+  encryptCipher: cipher.encrypt,
+  encryptSealedCipher: cipher.seal,
+}));
 vi.mock("./cipher-draft", () => ({ buildCipherPayload: cipher.buildPayload }));
 vi.mock("./vault-editor", () => ({
   vaultCipherToEditorForm: vi.fn(() => ({
@@ -76,17 +72,6 @@ import {
 describe("vault cipher actions", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("uses the batch API for personal ciphers and single APIs for organizations", async () => {
-    await applyVaultBulkAction("archive", [
-      { id: "personal-1", organizationId: null },
-      { id: "personal-2" },
-      { id: "organization-1", organizationId: "org-1" },
-    ]);
-
-    expect(api.archiveMany).toHaveBeenCalledWith(["personal-1", "personal-2"]);
-    expect(api.archiveOne).toHaveBeenCalledWith("organization-1");
-  });
-
   it("rejects a selection containing read-only organization ciphers", async () => {
     await expect(
       applyVaultBulkAction("delete", [
@@ -95,7 +80,16 @@ describe("vault cipher actions", () => {
     ).rejects.toThrow("The selection includes read-only organization items");
 
     expect(api.deleteMany).not.toHaveBeenCalled();
-    expect(api.deleteOne).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["archive", api.archiveMany],
+    ["unarchive", api.unarchiveMany],
+  ] as const)("allows %s on read-only shared items", async (action, request) => {
+    await applyVaultBulkAction(action, [
+      { id: "shared", organizationId: "org", readOnly: true },
+    ]);
+    expect(request).toHaveBeenCalledExactlyOnceWith(["shared"]);
   });
 
   it("returns the server acknowledgement for a saved cipher", async () => {
@@ -126,6 +120,54 @@ describe("vault cipher actions", () => {
       }),
     ).resolves.toBe(acknowledgement);
     expect(api.create).toHaveBeenCalledWith(encrypted);
+  });
+
+  it("keeps protected fields and collection links when editing with hidden-password permission", async () => {
+    const key = {
+      algorithm: "legacy" as const,
+      encKey: new Uint8Array(32),
+      macKey: new Uint8Array(32),
+    };
+    const item = {
+      id: "shared-item",
+      type: 1,
+      organizationId: "org-1",
+      collectionIds: ["original-collection"],
+      data: "sealed-item",
+      hidePasswords: true,
+      login: { password: "original secret", totp: "original authenticator" },
+      fields: [{ type: 1, name: "recovery", value: "original recovery code" }],
+    };
+    cipher.seal.mockResolvedValue({ key: "wrapped", data: "resealed" });
+    api.update.mockResolvedValue({ id: item.id });
+    await saveVaultCipher({
+      editor: {
+        type: 1,
+        name: "Renamed shared item",
+        notes: "New notes",
+        organizationId: "unrelated-org",
+        collectionIds: ["unrelated-collection"],
+        loginPassword: "edited password",
+      } as never,
+      selectedItem: item as never,
+      isCreating: false,
+      isEditing: true,
+      resolveOwnerKey: () => key,
+      resolveVaultOwnerKey: () => key,
+    });
+    expect(cipher.seal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Renamed shared item",
+        notes: "New notes",
+        organizationId: "org-1",
+        collectionIds: ["original-collection"],
+        login: item.login,
+        fields: item.fields,
+      }),
+      key,
+      { cipher: item, owner: key },
+    );
+    expect(api.updateCollections).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -223,19 +265,19 @@ describe("vault cipher actions", () => {
   });
 
   it.each([
-    ["delete", api.deleteMany, api.deleteOne],
-    ["restore", api.restoreMany, api.restoreOne],
-    ["permanent", api.permanentMany, api.permanentOne],
-    ["unarchive", api.unarchiveMany, api.unarchiveOne],
+    ["delete", api.deleteMany],
+    ["restore", api.restoreMany],
+    ["permanent", api.permanentMany],
+    ["archive", api.archiveMany],
+    ["unarchive", api.unarchiveMany],
   ] as const)(
-    "routes the %s action to matching APIs",
-    async (action, many, one) => {
+    "uses one batch request for %s across personal and shared items",
+    async (action, many) => {
       await applyVaultBulkAction(action, [
         { id: "personal" },
         { id: "organization", organizationId: "org-1" },
       ]);
-      expect(many).toHaveBeenCalledWith(["personal"]);
-      expect(one).toHaveBeenCalledWith("organization");
+      expect(many).toHaveBeenCalledExactlyOnceWith(["personal", "organization"]);
     },
   );
 });

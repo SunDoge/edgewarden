@@ -4,8 +4,13 @@ import type { HonoEnv } from "../env";
 type HonoContext = Context<HonoEnv>;
 
 export type IpRateLimitScope =
+  | "account-deletion"
   | "auth-request"
+  | "auth-request-realtime"
+  | "account-email"
+  | "account-sessions"
   | "identity"
+  | "password-hint"
   | "register"
   | "send"
   | "two-factor";
@@ -29,9 +34,11 @@ export async function checkIpRateLimit(
 export async function checkAccountRateLimit(
   c: HonoContext,
   email: string,
+  scope?: "account-deletion" | "account-sessions" | "password-hint",
 ): Promise<boolean> {
+  const account = email.toLowerCase();
   const { success } = await c.env.RL_ACCOUNT.limit({
-    key: email.toLowerCase(),
+    key: scope ? `${scope}:${account}` : account,
   });
   return success;
 }

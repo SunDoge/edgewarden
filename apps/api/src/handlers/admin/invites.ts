@@ -150,7 +150,7 @@ export const createAdminInvite = factory.createHandlers(
       c.env.DATA_ENCRYPTION_SECRET,
       invite,
     );
-    scheduleTransactionalEmail(c.executionCtx, db, c.env, () =>
+    scheduleTransactionalEmail(c.executionCtx, c.env, () =>
       invitationEmail({
         to: normalizedEmail,
         inviteLink: response.inviteLink,

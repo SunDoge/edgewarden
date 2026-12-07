@@ -8,7 +8,8 @@ export interface SendEditorDraft {
   expirationDate: string;
   deletionDays: number;
   password: string;
-  protectWithPassword: boolean;
+  accessMode: "link" | "password" | "email";
+  recipientEmails: string;
   hideEmail: boolean;
   disabled: boolean;
 }
@@ -24,7 +25,8 @@ export function createSendEditorDraft(): SendEditorDraft {
     expirationDate: "",
     deletionDays: 7,
     password: "",
-    protectWithPassword: false,
+    accessMode: "link",
+    recipientEmails: "",
     hideEmail: false,
     disabled: false,
   };
@@ -40,6 +42,8 @@ export function sendToEditorDraft(
         | "maxAccessCount"
         | "expirationDate"
         | "password"
+        | "authType"
+        | "emails"
         | "hideEmail"
         | "disabled"
       >
@@ -64,7 +68,9 @@ export function sendToEditorDraft(
       ),
     ),
     password: "",
-    protectWithPassword: Boolean(send.password),
+    accessMode:
+      send.authType === 0 ? "email" : send.password ? "password" : "link",
+    recipientEmails: send.emails ?? "",
     hideEmail: Boolean(send.hideEmail),
     disabled: Boolean(send.disabled),
   };

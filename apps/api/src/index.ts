@@ -1,3 +1,4 @@
+import { isAccountKeyWriteConflict } from "./services/db/d1-dialect";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -138,6 +139,14 @@ export type AppType = typeof app;
 app.notFound((c) => c.json({ message: "Not found", object: "error" }, 404));
 
 app.onError((error, c) => {
+  if (isAccountKeyWriteConflict(error))
+    return c.json(
+      {
+        message: "The account encryption key changed. Sign in again.",
+        object: "error",
+      },
+      409,
+    );
   console.error(
     JSON.stringify({
       event: "request.error",
@@ -229,11 +238,13 @@ export async function runScheduledTasks(
       maintenanceResult.attachmentDownloadTokens +
       maintenanceResult.attachmentUploads +
       maintenanceResult.authRequests +
-      maintenanceResult.loginAttempts
+      maintenanceResult.loginAttempts +
+      maintenanceResult.loginEmailCodes +
+      maintenanceResult.accountActionOtps
     : 0;
   return {
     status: "ok",
-    message: `备份检查完成：到期 ${backupResult?.due ?? 0} 个目的地，成功 ${backupResult?.succeeded ?? 0} 个；清理临时记录 ${cleaned} 条，关闭过期邀请 ${maintenanceResult?.expiredInvites ?? 0} 条，回收文件 ${maintenanceResult?.blobGc.deleted ?? 0} 个`,
+    message: `备份检查完成：到期 ${backupResult?.due ?? 0} 个目的地，成功 ${backupResult?.succeeded ?? 0} 个；清理临时记录 ${cleaned} 条，关闭过期邀请 ${maintenanceResult?.expiredInvites ?? 0} 条，批准到期紧急访问 ${maintenanceResult?.emergencyAccessApprovals ?? 0} 个，处理紧急访问提醒 ${maintenanceResult?.emergencyAccessReminders ?? 0} 条，回收文件 ${maintenanceResult?.blobGc.deleted ?? 0} 个`,
   };
 }
 

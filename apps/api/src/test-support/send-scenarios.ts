@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
-import { test } from "vitest";
+import { test, vi } from "vitest";
+import { D1Dialect } from "../services/db/d1-dialect";
+import type { WorkerBindings } from "../worker-bindings";
+import { expectJson } from "./api-harness";
 
 export interface SendScenarioContext {
+  readonly bindings: WorkerBindings;
   readonly database: D1Database;
   readonly accessToken: string;
   readonly memberAccessToken: string;
   readonly cipherId: string;
+  readonly email: string;
   sendId: string;
   sendAccessId: string;
   request: (path: string, init?: RequestInit) => Promise<Response>;
@@ -38,6 +43,115 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       method: "POST",
       headers: { authorization: `Bearer ${token}` },
     });
+  test("verifies Send recipient codes once and binds access to the recipient policy", async () => {
+    const bindings = context.bindings;
+    const { EMAIL, EMAIL_FROM, EMAIL_PROVIDER } = bindings;
+    const delivered: EmailMessageBuilder[] = [];
+    bindings.EMAIL = {
+      async send(message) {
+        if ("to" in message && "subject" in message) delivered.push(message);
+        return { messageId: "test-send-code" };
+      },
+    };
+    bindings.EMAIL_FROM = "vault@example.com";
+    bindings.EMAIL_PROVIDER = "cloudflare";
+
+    try {
+      const headers = {
+        authorization: `Bearer ${context.accessToken}`,
+        "content-type": "application/json",
+      };
+      const created = await request("/api/sends", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          type: 0,
+          name: "recipient-test-send",
+          key: "encrypted-key",
+          text: { text: "encrypted-text" },
+          deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+        }),
+      });
+      assert.equal(created.status, 200);
+      const send = await created.json<{ id: string; accessId: string }>();
+      const update = (email: string) =>
+        request(`/api/sends/${send.id}`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ authType: 0, emails: email }),
+        });
+      const beforeRestriction = await issueSendAccessToken(send.accessId);
+      assert.equal((await update("Reader@Example.com")).status, 200);
+      assert.equal((await accessSend(beforeRestriction)).status, 404);
+
+      const exchange = (args: Record<string, string> = {}) =>
+        request("/identity/connect/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "send_access",
+            client_id: "send",
+            send_id: send.accessId,
+            ...args,
+          }),
+        });
+      const expectChallenge = async (response: Response, type: string) => {
+        assert.equal(response.status, 400);
+        assert.equal(
+          (await response.json<{ send_access_error_type: string }>())
+            .send_access_error_type,
+          type,
+        );
+      };
+      await expectChallenge(await exchange(), "email_required");
+      await expectChallenge(
+        await exchange({ email: "other@example.com" }),
+        "email_and_otp_required",
+      );
+      assert.equal(delivered.length, 0);
+      const email = "READER@EXAMPLE.COM";
+      const requests = await Promise.all([
+        exchange({ email }),
+        exchange({ email }),
+      ]);
+      for (const response of requests)
+        await expectChallenge(response, "email_and_otp_required");
+      assert.equal(delivered.length, 1);
+      assert.equal(delivered[0]?.to, "reader@example.com");
+      const otp = delivered[0]?.text?.match(/\b\d{6}\b/)?.[0];
+      assert.ok(otp);
+
+      await expectChallenge(
+        await exchange({ email: "other@example.com", otp }),
+        "email_and_otp_required",
+      );
+      const wrongCode = otp === "000000" ? "000001" : "000000";
+      await expectChallenge(
+        await exchange({ email, otp: wrongCode }),
+        "email_and_otp_required",
+      );
+      const results = await Promise.all([
+        exchange({ email, otp }),
+        exchange({ email, otp }),
+      ]);
+      assert.deepEqual(results.map(({ status }) => status).sort(), [200, 400]);
+      const accepted = results.find((response) => response.ok);
+      assert.ok(accepted);
+      const { access_token } = await accepted.json<{ access_token: string }>();
+      const claims = JSON.parse(
+        Buffer.from(access_token.split(".")[1], "base64url").toString(),
+      );
+      assert.equal(claims.send_id, send.id);
+      assert.equal(claims.send_email, email.toLowerCase());
+      assert.equal(claims.type, "Send");
+      assert.equal((await accessSend(access_token)).status, 200);
+      assert.equal((await update("other@example.com")).status, 200);
+      assert.equal((await accessSend(access_token)).status, 404);
+    } finally {
+      Object.assign(bindings, { EMAIL, EMAIL_FROM, EMAIL_PROVIDER });
+    }
+  });
+
   test("validates and creates a text Send with an atomic revision update", async () => {
     const auth = { authorization: `Bearer ${context.accessToken}` };
     const invalid = await request("/api/sends", {
@@ -110,7 +224,7 @@ export function registerSendScenarios(context: SendScenarioContext): void {
     assert.equal(body.text.text, "encrypted-send-text");
   });
 
-  test("issues official send_access tokens for password-protected Sends", async () => {
+  test("preserves Send passwords on metadata edits and accepts explicit replacements", async () => {
     const clientPasswordHash = "client-derived-send-password-hash";
     const created = await request("/api/sends", {
       method: "POST",
@@ -129,7 +243,21 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       }),
     });
     assert.equal(created.status, 200, await created.clone().text());
-    const send = await created.json<{ id: string; accessId: string }>();
+    const send = await created.json<{
+      id: string;
+      accessId: string;
+      password: string;
+    }>();
+    assert.ok(send.password);
+    const edit = (body: Record<string, unknown>) =>
+      request(`/api/sends/${send.id}`, {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${context.accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
     const tokenRequest = (passwordHash?: string) =>
       request("/identity/connect/token", {
         method: "POST",
@@ -151,6 +279,30 @@ export function registerSendScenarios(context: SendScenarioContext): void {
     );
     assert.equal((await tokenRequest("wrong")).status, 400);
 
+    const readCredential = () =>
+      context.database
+        .prepare("SELECT password_hash, password_salt FROM sends WHERE id = ?")
+        .bind(send.id)
+        .first();
+    const originalCredential = await readCredential();
+    for (const authFields of [
+      { authType: 1 },
+      { authType: 1, password: null },
+      { authType: 1, password: send.password },
+      { password: send.password },
+    ]) {
+      const edited = await edit({
+        name: "edited-password-send",
+        ...authFields,
+      });
+      assert.equal(edited.status, 200, await edited.clone().text());
+      assert.equal(
+        (await edited.json<{ name: string }>()).name,
+        "edited-password-send",
+      );
+      assert.deepEqual(await readCredential(), originalCredential);
+    }
+
     const granted = await tokenRequest(clientPasswordHash);
     assert.equal(granted.status, 200, await granted.clone().text());
     const accessToken = (
@@ -165,13 +317,20 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       (await accessed.json<{ text: { text: string } }>()).text.text,
       "password-protected-text",
     );
+    const replacement = "replacement-client-derived-send-password-hash";
+    assert.equal(
+      (await edit({ authType: 1, password: replacement })).status,
+      200,
+    );
+    assert.equal((await tokenRequest(clientPasswordHash)).status, 400);
+    assert.equal((await tokenRequest(replacement)).status, 200);
     await context.database
       .prepare("DELETE FROM sends WHERE id = ?")
       .bind(send.id)
       .run();
   });
 
-  test("enforces a Send access limit under concurrency", async () => {
+  test("counts concurrent Send access once and notifies only the owner", async () => {
     const created = await request("/api/sends", {
       method: "POST",
       headers: {
@@ -190,23 +349,61 @@ export function registerSendScenarios(context: SendScenarioContext): void {
     assert.equal(created.status, 200, await created.clone().text());
     const send = await created.json<{ id: string; accessId: string }>();
     const accessToken = await issueSendAccessToken(send.accessId);
+    const owner = await context.database
+      .prepare("SELECT user_id FROM sends WHERE id = ?")
+      .bind(send.id)
+      .first<string>("user_id");
+    const readRevision = () =>
+      context.database
+        .prepare("SELECT revision_date FROM user_revisions WHERE user_id = ?")
+        .bind(owner)
+        .first<number>("revision_date");
+    const before = await readRevision();
+    assert.ok(before);
+    const previousRealtime = context.bindings.REALTIME;
+    const broadcasts: unknown[] = [];
+    context.bindings.REALTIME = {
+      getByName: (userId: string) => ({
+        fetch: async (_input: string, init?: RequestInit) => {
+          broadcasts.push({ userId, message: JSON.parse(String(init?.body)) });
+          return new Response(null, { status: 204 });
+        },
+      }),
+    } as unknown as CloudflareBindings["REALTIME"];
     const access = () => accessSend(accessToken);
-    const responses = await Promise.all([access(), access()]);
+    const responses = await Promise.all([access(), access()]).finally(() => {
+      context.bindings.REALTIME = previousRealtime;
+    });
     assert.deepEqual(
       responses.map((response) => response.status).sort(),
       [200, 404],
     );
-    assert.equal(
-      await context.database
-        .prepare("SELECT access_count FROM sends WHERE id = ?")
-        .bind(send.id)
-        .first<{ access_count: number }>()
-        .then((row) => row?.access_count),
-      1,
-    );
+    const row = await context.database
+      .prepare("SELECT access_count, updated_at FROM sends WHERE id = ?")
+      .bind(send.id)
+      .first<{ access_count: number; updated_at: number }>();
+    assert.equal(row?.access_count, 1);
+    const after = await readRevision();
+    assert.ok(after && after > before);
+    assert.deepEqual(broadcasts, [
+      {
+        userId: owner,
+        message: {
+          type: "vault-resource",
+          resource: "send",
+          action: "upsert",
+          operation: "update",
+          id: send.id,
+          resourceRevisionDate: new Date(row.updated_at * 1000).toISOString(),
+          accountRevision: after * 1000,
+          revisionDate: after,
+          userId: owner,
+        },
+      },
+    ]);
   });
 
-  test("binds file Send download links to the published file version", async () => {
+  test("publishes a file Send once and keeps its download available", async () => {
     const auth = {
       authorization: `Bearer ${context.accessToken}`,
       "content-type": "application/json",
@@ -232,10 +429,11 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       sendResponse: {
         id: string;
         accessId: string;
-        file: { id: string };
+        file: { id: string; size: string };
       };
     }>();
     assert.equal(metadata.fileUploadType, 0);
+    assert.equal(metadata.sendResponse.file.size, String(firstBytes.byteLength));
     const uploadUrl = new URL(metadata.url);
     assert.equal(uploadUrl.search, "");
     const upload = (bytes: Uint8Array) => {
@@ -272,9 +470,16 @@ export function registerSendScenarios(context: SendScenarioContext): void {
     assert.equal(legacyUpload.status, 404);
     const directUpload = await upload(firstBytes);
     assert.equal(directUpload.status, 201, await directUpload.clone().text());
+    assert.equal((await request(uploadUrl.pathname, { headers: auth })).status, 404);
 
     const sendAccessToken = await issueSendAccessToken(
       metadata.sendResponse.accessId,
+    );
+    const accessed = await accessSend(sendAccessToken);
+    assert.equal(accessed.status, 200);
+    assert.equal(
+      (await accessed.json<{ file: { size: string } }>()).file.size,
+      String(firstBytes.byteLength),
     );
     const issueDownload = async () => {
       const response = await request(
@@ -296,33 +501,149 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       firstBytes,
     );
 
-    assert.equal((await upload(secondBytes)).status, 201);
-    assert.equal((await download(firstDownloadUrl)).status, 404);
-
-    const secondDownloadUrl = await issueDownload();
+    assert.equal((await upload(secondBytes)).status, 400);
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const retried = await download(secondDownloadUrl);
+      const retried = await download(firstDownloadUrl);
       assert.equal(retried.status, 200);
       assert.deepEqual(
         new Uint8Array(await retried.arrayBuffer()),
-        secondBytes,
+        firstBytes,
       );
     }
+    const owned = await request(`/api/sends/${metadata.sendResponse.id}`, {
+      headers: auth,
+    });
+    assert.equal(owned.status, 200);
+    assert.equal((await owned.json<{ accessCount: number }>()).accessCount, 1);
 
-    const disabled = await request(`/api/sends/${metadata.sendResponse.id}`, {
+    const restricted = await request(`/api/sends/${metadata.sendResponse.id}`, {
       method: "PUT",
       headers: auth,
-      body: JSON.stringify({ disabled: true }),
+      body: JSON.stringify({ authType: 1, password: "new-download-password" }),
     });
-    assert.equal(disabled.status, 200, await disabled.clone().text());
-    assert.equal((await download(secondDownloadUrl)).status, 404);
+    assert.equal(restricted.status, 200, await restricted.clone().text());
+    assert.equal((await download(firstDownloadUrl)).status, 404);
     await context.database
       .prepare("DELETE FROM sends WHERE id = ?")
       .bind(metadata.sendResponse.id)
       .run();
   });
 
+  test("keeps a file Send pending if the uploading device is revoked before publication", async () => {
+    const owner = {
+      authorization: `Bearer ${context.accessToken}`,
+      "content-type": "application/json",
+    };
+    const identifier = crypto.randomUUID();
+    const { access_token } = await expectJson<{ access_token: string }>(
+      await request("/identity/connect/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "password",
+          username: context.email,
+          password: MASTER_PASSWORD_HASH,
+          deviceIdentifier: identifier,
+          deviceName: "File Send upload device",
+          deviceType: "14",
+        }),
+      }),
+    );
+    const { id: deviceId } = await expectJson<{ id: string }>(
+      await request(`/api/devices/identifier/${identifier}`, {
+        headers: owner,
+      }),
+    );
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    const { url, sendResponse } = await expectJson<{
+      url: string;
+      sendResponse: { id: string };
+    }>(
+      await request("/api/sends/file/v2", {
+        method: "POST",
+        headers: owner,
+        body: JSON.stringify({
+          type: 1,
+          name: "revoked-file-send",
+          key: "encrypted-send-key",
+          fileLength: bytes.byteLength,
+          file: { fileName: "encrypted-file-name" },
+          deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+        }),
+      }),
+    );
+    const uploadPath = new URL(url).pathname;
+    const upload = (authorization: string) => {
+      const body = new FormData();
+      body.set("data", new File([bytes], "encrypted-file-name"));
+      return request(uploadPath, {
+        method: "POST",
+        headers: { authorization },
+        body,
+      });
+    };
+    const getSend = () =>
+      context.database
+        .prepare("SELECT storage_key, data FROM sends WHERE id = ?")
+        .bind(sendResponse.id)
+        .first();
+    const before = await getSend();
+    assert.ok(before);
+
+    const executeBatch = D1Dialect.prototype.batch;
+    let revoked = false;
+    const spy = vi
+      .spyOn(D1Dialect.prototype, "batch")
+      .mockImplementation(async function (this: D1Dialect, queries) {
+        const first = queries[0];
+        const statement = first && ("sql" in first ? first : first.compile());
+        if (
+          !revoked &&
+          statement?.sql.trimStart().startsWith("UPDATE sends SET storage_key")
+        ) {
+          revoked = true;
+          const response = await request(
+            `/api/devices/${deviceId}/deactivate`,
+            { method: "POST", headers: owner },
+          );
+          assert.equal(response.status, 200);
+        }
+        return executeBatch.call(this, queries);
+      });
+    try {
+      const response = await upload(`Bearer ${access_token}`);
+      assert.ok(revoked);
+      assert.equal(response.status, 401, await response.clone().text());
+    } finally {
+      spy.mockRestore();
+    }
+    assert.deepEqual(await getSend(), before);
+    assert.equal((await upload(`Bearer ${access_token}`)).status, 401);
+    const retried = await upload(owner.authorization);
+    assert.equal(retried.status, 201, await retried.clone().text());
+    assert.equal((await request(uploadPath, { headers: owner })).status, 404);
+    assert.equal(
+      (
+        await request(`/api/sends/${sendResponse.id}`, {
+          method: "DELETE",
+          headers: owner,
+        })
+      ).status,
+      200,
+    );
+  });
+
   test("updates text Send data without replacing it with an incompatible shape", async () => {
+    const missingPassword = await request(`/api/sends/${context.sendId}`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${context.accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ authType: 1 }),
+    });
+    assert.equal(missingPassword.status, 400);
+
     const updated = await request(`/api/sends/${context.sendId}`, {
       method: "PUT",
       headers: {
@@ -366,7 +687,7 @@ export function registerSendScenarios(context: SendScenarioContext): void {
           text: { text: "encrypted-text", hidden: false },
           password: "send-password",
           emails: ["reader@example.com"],
-          authType: 0,
+          authType: 1,
           deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
         }),
       });
@@ -570,7 +891,7 @@ export function registerSendScenarios(context: SendScenarioContext): void {
     );
   });
 
-  test("bulk deletes only Sends owned by the authenticated user", async () => {
+  test("bulk deletes only owned Sends and requests one vault refresh", async () => {
     const createSend = async (token: string, name: string) => {
       const response = await request("/api/sends", {
         method: "POST",
@@ -597,21 +918,51 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       context.memberAccessToken,
       "encrypted-other-send",
     );
-    const deleted = await request("/api/edgewarden/sends/delete", {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${context.accessToken}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ ids: [ownedId, otherUserId] }),
-    });
-    assert.equal(deleted.status, 200, await deleted.clone().text());
+    const originalRealtime = context.bindings.REALTIME;
+    const broadcasts: { userId: string; message: unknown }[] = [];
+    context.bindings.REALTIME = {
+      getByName: (userId: string) => ({
+        fetch: async (_input: string, init?: RequestInit) => {
+          broadcasts.push({ userId, message: JSON.parse(String(init?.body)) });
+          return new Response(null, { status: 204 });
+        },
+      }),
+    } as unknown as CloudflareBindings["REALTIME"];
+    try {
+      const bulkDelete = () =>
+        request("/api/edgewarden/sends/delete", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${context.accessToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ ids: [ownedId, otherUserId] }),
+        });
+      assert.equal((await bulkDelete()).status, 200);
+      assert.equal((await bulkDelete()).status, 200);
+    } finally {
+      context.bindings.REALTIME = originalRealtime;
+    }
     const ownedTombstone = await context.database
-      .prepare("SELECT deletion_date FROM sends WHERE id = ?")
+      .prepare("SELECT user_id, deletion_date FROM sends WHERE id = ?")
       .bind(ownedId)
-      .first<{ deletion_date: number }>();
+      .first<{ user_id: string; deletion_date: number }>();
     assert.ok(ownedTombstone);
     assert.ok(ownedTombstone.deletion_date <= Math.floor(Date.now() / 1000));
+    const revision = await context.database
+      .prepare("SELECT revision_date FROM user_revisions WHERE user_id = ?")
+      .bind(ownedTombstone.user_id)
+      .first<number>("revision_date");
+    assert.deepEqual(broadcasts, [
+      {
+        userId: ownedTombstone.user_id,
+        message: {
+          type: "vault-revision",
+          revisionDate: revision,
+          userId: ownedTombstone.user_id,
+        },
+      },
+    ]);
     const hidden = await request(`/api/sends/${ownedId}`, {
       headers: { authorization: `Bearer ${context.accessToken}` },
     });

@@ -3,12 +3,13 @@ import { toast } from "svelte-sonner";
 import { deleteAttachmentApi } from "./api-vault";
 import {
   downloadVaultAttachment,
+  saveVaultAttachment,
   uploadVaultAttachment,
 } from "./vault-attachments";
 import type { VaultAttachment, VaultCipher } from "./vault-types";
 import {
   applyVaultResourceUpdate,
-  getOrganizationKey,
+  getVaultOwnerKey,
   syncVaultData,
   vault,
 } from "#lib/stores/vault.svelte.ts";
@@ -45,18 +46,20 @@ export function createVaultAttachmentManager(options: {
       const cipher = options.selected();
       input.value = "";
       if (!file || !cipher || cipher.deletedDate || cipher.readOnly) return;
-      const ownerKey = cipher.organizationId
-        ? getOrganizationKey(cipher.organizationId)
-        : vault.symEncKey && vault.symMacKey
-          ? { encKey: vault.symEncKey, macKey: vault.symMacKey }
-          : null;
+      const ownerKey = getVaultOwnerKey(cipher.organizationId);
       if (!ownerKey) {
         toast.error(m.ui_keys_are_not_ready_unlock_your_vault_again());
         return;
       }
       busy = "upload";
       try {
-        await uploadVaultAttachment(cipher, file, ownerKey);
+        await uploadVaultAttachment(
+          cipher,
+          file,
+          ownerKey.algorithm === "legacy"
+            ? { encKey: ownerKey.encKey, macKey: ownerKey.macKey }
+            : ownerKey,
+        );
         await refresh(cipher.id);
       } catch (caught) {
         toast.error(
@@ -73,17 +76,7 @@ export function createVaultAttachmentManager(options: {
       if (!cipher) return;
       busy = attachment.id;
       try {
-        const downloaded = await downloadVaultAttachment(cipher.id, attachment);
-        const bytes = downloaded.bytes.buffer.slice(
-          downloaded.bytes.byteOffset,
-          downloaded.bytes.byteOffset + downloaded.bytes.byteLength,
-        ) as ArrayBuffer;
-        const url = URL.createObjectURL(new Blob([bytes]));
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = downloaded.fileName;
-        anchor.click();
-        setTimeout(() => URL.revokeObjectURL(url), 0);
+        saveVaultAttachment(await downloadVaultAttachment(cipher.id, attachment));
       } catch (caught) {
         toast.error(
           m.ui_unable_to_download_attachment_value({

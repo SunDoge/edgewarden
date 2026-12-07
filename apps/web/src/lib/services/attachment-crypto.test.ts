@@ -5,7 +5,7 @@ import {
   prepareAttachment,
   safeAttachmentFileName,
 } from "./attachment-crypto";
-import { encryptBw } from "./crypto";
+import { decryptStr, encryptBw } from "./crypto";
 
 describe("attachment client-side encryption", () => {
   it("encrypts metadata and bytes before upload and round-trips locally", async () => {
@@ -20,6 +20,13 @@ describe("attachment client-side encryption", () => {
       userMac,
     );
     expect(JSON.stringify(prepared.metadata)).not.toMatch(/payroll|top secret/);
+    expect(
+      await decryptStr(
+        prepared.metadata.fileName,
+        itemRaw.slice(0, 32),
+        itemRaw.slice(32),
+      ),
+    ).toBe("payroll.txt");
     expect(new TextDecoder().decode(prepared.encryptedData)).not.toContain(
       "top secret",
     );

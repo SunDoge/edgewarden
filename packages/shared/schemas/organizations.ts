@@ -51,8 +51,47 @@ export const OrganizationInviteeQuerySchema = v.object({
   email: v.pipe(v.string(), v.email()),
 });
 
-export const CreateCollectionSchema = v.object({ name: encrypted });
-export const UpdateCollectionSchema = v.object({ name: encrypted });
+const collectionSettings = {
+  externalId: v.optional(v.nullable(v.pipe(v.string(), v.maxLength(300)))),
+  groups: v.nullish(v.pipe(v.array(v.unknown()), v.maxLength(0))),
+  users: v.nullish(
+    v.pipe(
+      v.array(
+        v.object({
+          id: v.pipe(v.string(), v.uuid()),
+          readOnly: v.optional(v.boolean(), false),
+          hidePasswords: v.optional(v.boolean(), false),
+          manage: v.optional(v.boolean(), false),
+        }),
+      ),
+      v.check(
+        (users) => new Set(users.map(({ id }) => id)).size === users.length,
+      ),
+    ),
+  ),
+};
+
+export const CreateCollectionSchema = v.object({
+  name: encrypted,
+  ...collectionSettings,
+});
+export const UpdateCollectionSchema = v.object({
+  name: v.optional(encrypted),
+  ...collectionSettings,
+});
+const collectionIds = v.pipe(
+  v.array(v.pipe(v.string(), v.uuid())),
+  v.minLength(1),
+  v.transform((ids) => [...new Set(ids)]),
+);
+
+export const BulkCollectionAccessSchema = v.object({
+  collectionIds,
+  groups: collectionSettings.groups,
+  users: collectionSettings.users,
+});
+
+export const BulkDeleteCollectionsSchema = v.object({ ids: collectionIds });
 
 export type CreateOrganizationInput = v.InferOutput<
   typeof CreateOrganizationSchema

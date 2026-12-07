@@ -50,6 +50,21 @@ export function conditionalDeviceTrustTokenDeletionQuery(
 	`.compile(db);
 }
 
+export function conditionalPendingAuthRequestDeletionQuery(
+  db: Kysely<DB>,
+  userId: string,
+  securityStamp: string,
+) {
+  return db
+    .deleteFrom("auth_requests")
+    .where("user_id", "=", userId)
+    .where("authentication_date", "is", null)
+    .where((eb) => eb.or([eb("approved", "is", null), eb("approved", "=", 1)]))
+    .where(sql<boolean>`EXISTS (
+      SELECT 1 FROM users WHERE id = ${userId} AND security_stamp = ${securityStamp}
+    )`);
+}
+
 export function conditionalAllDevicesDeletionQuery(
   db: Kysely<DB>,
   userId: string,

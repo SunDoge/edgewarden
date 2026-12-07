@@ -15,6 +15,10 @@ type UpdateProfilePayload = InferRequestType<
 type ChangePasswordPayload = InferRequestType<
   typeof rpc.api.accounts.password.$post
 >["json"];
+type ChangeKdfPayload = InferRequestType<
+  typeof rpc.api.accounts.kdf.$post
+>["json"];
+export type AccountKdfSettings = ChangeKdfPayload["unlockData"]["kdf"];
 
 // ── Account and security APIs ──────────────────────────────────────────────
 
@@ -22,6 +26,57 @@ export async function fetchProfileApi(): Promise<AccountProfile> {
   return (await rpcJson(
     await rpc.api.accounts.profile.$get(),
   )) as AccountProfile;
+}
+
+export async function requestAccountEmailVerification(): Promise<void> {
+  rpcVoid(await rpc.api.accounts["verify-email"].$post());
+}
+
+export async function requestAccountDeletionLink(email: string): Promise<void> {
+  rpcVoid(await rpc.api.accounts["delete-recover"].$post({ json: { email } }));
+}
+
+export async function confirmAccountDeletionLink(
+  userId: string,
+  token: string,
+): Promise<void> {
+  rpcVoid(
+    await rpc.api.accounts["delete-recover-token"].$post({
+      json: { userId, token },
+    }),
+  );
+}
+
+export async function confirmAccountEmailVerification(
+  userId: string,
+  token: string,
+): Promise<void> {
+  rpcVoid(
+    await rpc.api.accounts["verify-email-token"].$post({
+      json: { userId, token },
+    }),
+  );
+}
+
+export async function requestAccountEmailChange(
+  newEmail: string,
+  masterPasswordHash: string,
+): Promise<void> {
+  rpcVoid(
+    await rpc.api.accounts["email-token"].$post({
+      json: { newEmail, masterPasswordHash },
+    }),
+  );
+}
+
+type ChangeEmailPayload = InferRequestType<
+  typeof rpc.api.accounts.email.$post
+>["json"];
+
+export async function changeAccountEmail(
+  payload: ChangeEmailPayload,
+): Promise<void> {
+  rpcVoid(await rpc.api.accounts.email.$post({ json: payload }));
 }
 
 export async function updateProfileApi(
@@ -39,21 +94,93 @@ export async function changePasswordApi(
 }
 
 export async function changeMasterPasswordApi(args: {
-  email: string;
+  profile: AccountProfile;
   currentPassword: string;
   newPassword: string;
-  iterations: number;
-  profileKey: string;
   masterPasswordHint?: string | null;
 }): Promise<void> {
-  const wrapped = await rewrapUserKeyForMasterPassword(args);
-
-  await changePasswordApi({
-    masterPasswordHash: wrapped.currentMasterPasswordHash,
-    newMasterPasswordHash: wrapped.newMasterPasswordHash,
-    key: wrapped.protectedUserKey,
-    masterPasswordHint: args.masterPasswordHint,
+  const { profile, currentPassword, newPassword, masterPasswordHint } = args;
+  const salt = profile.masterPasswordSalt ?? profile.email;
+  const wrapped = await rewrapUserKeyForMasterPassword({
+    email: salt,
+    kdf: profile,
+    profileKey: profile.key,
+    currentPassword,
+    newPassword,
   });
+  const base = {
+    masterPasswordHash: wrapped.currentMasterPasswordHash,
+    masterPasswordHint,
+  };
+  if (wrapped.containedKeyId === null) {
+    await changePasswordApi({
+      ...base,
+      newMasterPasswordHash: wrapped.newMasterPasswordHash,
+      key: wrapped.protectedUserKey,
+    });
+    return;
+  }
+  const kdfType = profile.kdf;
+  if (kdfType !== 0 && kdfType !== 1) throw new Error("Invalid account KDF");
+  const kdf: NonNullable<ChangePasswordPayload["unlockData"]>["kdf"] = {
+    kdfType,
+    iterations: profile.kdfIterations,
+    memory: profile.kdfMemory,
+    parallelism: profile.kdfParallelism,
+  };
+  await changePasswordApi({
+    ...base,
+    authenticationData: {
+      kdf,
+      salt,
+      masterPasswordAuthenticationHash: wrapped.newMasterPasswordHash,
+    },
+    unlockData: {
+      kdf,
+      salt,
+      masterKeyWrappedUserKey: wrapped.protectedUserKey,
+      containedKeyId: wrapped.containedKeyId,
+    },
+  });
+}
+
+export async function changeKdfApi(
+  profile: AccountProfile,
+  password: string,
+  kdf: AccountKdfSettings,
+): Promise<void> {
+  const salt = profile.masterPasswordSalt ?? profile.email;
+  const wrapped = await rewrapUserKeyForMasterPassword({
+    email: salt,
+    currentPassword: password,
+    newPassword: password,
+    kdf: profile,
+    nextKdf: {
+      kdf: kdf.kdfType,
+      kdfIterations: kdf.iterations,
+      kdfMemory: kdf.memory,
+      kdfParallelism: kdf.parallelism,
+    },
+    profileKey: profile.key,
+  });
+  rpcVoid(
+    await rpc.api.accounts.kdf.$post({
+      json: {
+        masterPasswordHash: wrapped.currentMasterPasswordHash,
+        authenticationData: {
+          kdf,
+          salt,
+          masterPasswordAuthenticationHash: wrapped.newMasterPasswordHash,
+        },
+        unlockData: {
+          kdf,
+          salt,
+          masterKeyWrappedUserKey: wrapped.protectedUserKey,
+          containedKeyId: wrapped.containedKeyId,
+        },
+      },
+    }),
+  );
 }
 
 export async function fetchApiKeyApi(
@@ -107,6 +234,16 @@ export async function deleteAllDevicesApi(
 ): Promise<void> {
   rpcVoid(
     await rpc.api.edgewarden.devices.$delete({ json: { masterPasswordHash } }),
+  );
+}
+
+export async function deauthorizeSessionsApi(
+  masterPasswordHash: string,
+): Promise<void> {
+  rpcVoid(
+    await rpc.api.accounts["security-stamp"].$post({
+      json: { masterPasswordHash },
+    }),
   );
 }
 

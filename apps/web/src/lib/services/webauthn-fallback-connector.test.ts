@@ -64,6 +64,10 @@ describe("WebAuthn fallback connector", () => {
       "Identity challenge wrapper",
       (options: unknown) => ({ Email: null, Challenge: { options } }),
     ],
+    [
+      "encoded client connector envelope",
+      (options: unknown) => ({ data: JSON.stringify(options) }),
+    ],
   ])(
     "accepts %s and returns the Bitwarden extension message",
     async (_name, wrap) => {
@@ -112,7 +116,7 @@ describe("WebAuthn fallback connector", () => {
         { command: string; data: string; remember: boolean },
         string,
       ];
-      expect(targetOrigin).toBe("*");
+      expect(targetOrigin).toBe(window.location.origin);
       expect(result.command).toBe("webAuthnResult");
       expect(result.remember).toBe(true);
       expect(JSON.parse(result.data)).toEqual({
@@ -145,7 +149,7 @@ describe("WebAuthn fallback connector", () => {
 
     await vi.waitFor(() =>
       expect(document.getElementById("message")?.textContent).toContain(
-        "Invalid WebAuthn challenge data",
+        "Invalid sign-in request",
       ),
     );
     expect(get).not.toHaveBeenCalled();

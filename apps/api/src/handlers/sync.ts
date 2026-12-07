@@ -362,13 +362,15 @@ async function buildSyncPayload(
     id: user.id,
     name: user.name,
     email: user.email,
-    emailVerified: true,
+    emailVerified: user.email_verified === 1,
+    masterPasswordSalt: user.master_password_salt ?? user.email,
     premium: true,
     premiumFromOrganization: false,
     masterPasswordHint: user.master_password_hint,
     culture: "en-US",
     twoFactorEnabled:
       !!user.totp_secret ||
+      !!user.two_factor_email ||
       hasTwoFactorPasskey ||
       userYubicoPublicIds(user as any).length > 0,
     key: user.key,
@@ -378,7 +380,7 @@ async function buildSyncPayload(
     securityStamp: user.security_stamp,
     forcePasswordReset: false,
     usesKeyConnector: false,
-    avatarColor: null,
+    avatarColor: user.avatar_color,
     creationDate: toIso(user.created_at),
     verifyDevices: user.verify_devices === 1,
     kdf: user.kdf_type,
@@ -412,6 +414,7 @@ async function buildSyncPayload(
         equivalentDomains,
         customEquivalentDomains,
         excludedGlobalEquivalentDomains,
+        { omitExcludedGlobals: true },
       );
 
   telemetry.currentStage = "presentation";
@@ -425,7 +428,7 @@ async function buildSyncPayload(
         id: collection.id,
         organizationId: collection.org_id,
         name: collection.name,
-        externalId: null,
+        externalId: collection.external_id,
         type: 0,
         defaultUserCollectionEmail: null,
         readOnly: Boolean(access?.read_only),
@@ -453,10 +456,12 @@ async function buildSyncPayload(
         {
           edit:
             hasUnrestrictedAccess ||
-            restrictedAccess.some((access) => access?.read_only !== 1),
+            restrictedAccess.some((access) => access && access.read_only !== 1),
           viewPassword:
             hasUnrestrictedAccess ||
-            restrictedAccess.some((access) => access?.hide_passwords !== 1),
+            restrictedAccess.some(
+              (access) => access && access.hide_passwords !== 1,
+            ),
         },
         "cipher",
       );

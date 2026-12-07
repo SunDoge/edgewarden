@@ -8,6 +8,8 @@ export type JwtPurpose =
   | "attachment-download"
   | "send-file-download"
   | "send-access"
+  | "account-registration"
+  | "account-deletion"
   | "account-passkey"
   | "two-factor-authenticator"
   | "two-factor-provider";
@@ -31,7 +33,7 @@ const JwtPayloadSchema = v.object({
   sub: v.pipe(v.string(), v.minLength(1)),
   email: v.string(),
   name: v.nullable(v.string()),
-  email_verified: v.literal(true),
+  email_verified: v.boolean(),
   amr: v.tuple([v.literal("Application")]),
   sstamp: v.pipe(v.string(), v.minLength(1)),
   did: v.optional(v.string()),
@@ -45,12 +47,38 @@ const JwtPayloadSchema = v.object({
 const RealtimeTicketClaimsSchema = v.object({
   sub: v.pipe(v.string(), v.minLength(1)),
   sstamp: v.pipe(v.string(), v.minLength(1)),
+  did: v.optional(v.pipe(v.string(), v.minLength(1))),
+  dstamp: v.optional(v.pipe(v.string(), v.minLength(1))),
   typ: v.literal("realtime"),
   exp: v.number(),
 });
 
+const RegistrationClaimsSchema = v.object({
+  email: v.string(),
+  name: v.nullable(v.string()),
+  typ: v.literal("account_registration"),
+  exp: v.number(),
+});
+
+const AccountDeletionClaimsSchema = v.object({
+  sub: v.pipe(v.string(), v.uuid()),
+  email: v.string(),
+  sstamp: v.pipe(v.string(), v.minLength(1)),
+  typ: v.literal("account_deletion"),
+  exp: v.number(),
+});
+
+const AttachmentDeviceSchema = v.optional(
+  v.object({
+    identifier: v.pipe(v.string(), v.minLength(1)),
+    stamp: v.pipe(v.string(), v.minLength(1)),
+  }),
+);
+
 const AttachmentUploadClaimsSchema = v.object({
   userId: v.pipe(v.string(), v.minLength(1)),
+  securityStamp: v.optional(v.pipe(v.string(), v.minLength(1))),
+  device: AttachmentDeviceSchema,
   cipherId: v.pipe(v.string(), v.minLength(1)),
   attachmentId: v.pipe(v.string(), v.minLength(1)),
   fileName: v.pipe(v.string(), v.minLength(1)),
@@ -62,9 +90,14 @@ const AttachmentUploadClaimsSchema = v.object({
 
 const AttachmentDownloadClaimsSchema = v.object({
   userId: v.pipe(v.string(), v.minLength(1)),
+  securityStamp: v.pipe(v.string(), v.minLength(1)),
+  device: AttachmentDeviceSchema,
   cipherId: v.pipe(v.string(), v.minLength(1)),
   attachmentId: v.pipe(v.string(), v.minLength(1)),
   storageKey: v.pipe(v.string(), v.minLength(1)),
+  emergencyAccessId: v.optional(v.pipe(v.string(), v.minLength(1))),
+  emergencyAccessRevision: v.optional(v.pipe(v.number(), v.integer())),
+  organizationAdmin: v.optional(v.literal(true)),
   typ: v.literal("attachment_download"),
   exp: v.number(),
 });
@@ -73,6 +106,7 @@ const SendFileDownloadClaimsSchema = v.object({
   sendId: v.pipe(v.string(), v.minLength(1)),
   fileId: v.pipe(v.string(), v.minLength(1)),
   storageKey: v.pipe(v.string(), v.minLength(1)),
+  policy: v.optional(v.string()),
   jti: v.pipe(v.string(), v.minLength(1)),
   exp: v.number(),
 });
@@ -80,6 +114,10 @@ const SendFileDownloadClaimsSchema = v.object({
 const SendAccessTokenClaimsSchema = v.object({
   sub: v.pipe(v.string(), v.minLength(1)),
   typ: v.literal("send_access"),
+  policy: v.optional(v.string()),
+  send_id: v.optional(v.string()),
+  send_email: v.optional(v.string()),
+  type: v.optional(v.literal("Send")),
   iat: v.number(),
   exp: v.number(),
 });
@@ -137,7 +175,7 @@ export async function createJWT(
   payload: Omit<
     JWTPayload,
     "typ" | "aud" | "iat" | "exp" | "iss" | "premium" | "email_verified" | "amr"
-  >,
+  > & { email_verified?: boolean },
   secret: string,
   expiresIn: number = LIMITS.auth.accessTokenTtlSeconds,
 ): Promise<string> {
@@ -147,7 +185,7 @@ export async function createJWT(
     ...payload,
     typ: "access",
     aud: "edgewarden-api",
-    email_verified: true,
+    email_verified: payload.email_verified ?? true,
     amr: ["Application"],
     iat,
     exp: iat + expiresIn,
@@ -162,6 +200,57 @@ export async function verifyJWT(
   secret: string,
 ): Promise<JWTPayload | null> {
   return verifyJwtClaims(token, secret, JwtPayloadSchema);
+}
+
+export async function createRegistrationToken(
+  email: string,
+  name: string | null,
+  secret: string,
+) {
+  return sign(
+    {
+      email,
+      name,
+      typ: "account_registration",
+      exp: Math.floor(Date.now() / 1000) + 900,
+    },
+    await deriveJwtPurposeSecret(secret, "account-registration"),
+  );
+}
+
+export async function verifyRegistrationToken(token: string, secret: string) {
+  return verifyJwtClaims(
+    token,
+    await deriveJwtPurposeSecret(secret, "account-registration"),
+    RegistrationClaimsSchema,
+  );
+}
+
+export async function createAccountDeletionToken(
+  user: { id: string; email: string; security_stamp: string },
+  secret: string,
+) {
+  return sign(
+    {
+      sub: user.id,
+      email: user.email,
+      sstamp: user.security_stamp,
+      typ: "account_deletion",
+      exp: Math.floor(Date.now() / 1000) + 30 * 60,
+    },
+    await deriveJwtPurposeSecret(secret, "account-deletion"),
+  );
+}
+
+export async function verifyAccountDeletionToken(
+  token: string,
+  secret: string,
+) {
+  return verifyJwtClaims(
+    token,
+    await deriveJwtPurposeSecret(secret, "account-deletion"),
+    AccountDeletionClaimsSchema,
+  );
 }
 
 export async function createTwoFactorAuthenticatorToken(
@@ -244,10 +333,14 @@ export async function createRealtimeTicket(
   userId: string,
   securityStamp: string,
   secret: string,
+  device?: Pick<JWTPayload, "did" | "dstamp">,
 ): Promise<string> {
   const claims: RealtimeTicketClaims = {
     sub: userId,
     sstamp: securityStamp,
+    ...(device?.did && device.dstamp
+      ? { did: device.did, dstamp: device.dstamp }
+      : {}),
     typ: "realtime",
     exp: Math.floor(Date.now() / 1000) + 60,
   };
@@ -265,15 +358,25 @@ export async function verifyRealtimeTicket(
   );
 }
 
+export function attachmentSessionDevice(
+  session: Pick<JWTPayload, "did" | "dstamp">,
+) {
+  return session.did && session.dstamp
+    ? { identifier: session.did, stamp: session.dstamp }
+    : undefined;
+}
+
 export async function createAttachmentUploadToken(
-  userId: string,
+  session: Pick<JWTPayload, "sub" | "sstamp" | "did" | "dstamp">,
   cipherId: string,
   attachmentId: string,
   metadata: { fileName: string; key: string; fileSize: number },
   secret: string,
 ): Promise<string> {
   const payload: AttachmentUploadClaims = {
-    userId,
+    userId: session.sub,
+    securityStamp: session.sstamp,
+    device: attachmentSessionDevice(session),
     cipherId,
     attachmentId,
     ...metadata,
@@ -299,17 +402,23 @@ export async function verifyAttachmentUploadToken(
 }
 
 export async function createAttachmentDownloadToken(
-  userId: string,
+  session: Pick<JWTPayload, "sub" | "sstamp" | "did" | "dstamp">,
   cipherId: string,
   attachmentId: string,
   storageKey: string,
   secret: string,
+  access?:
+    | { emergencyAccessId: string; emergencyAccessRevision: number }
+    | { organizationAdmin: true },
 ): Promise<string> {
   const payload: AttachmentDownloadClaims = {
-    userId,
+    userId: session.sub,
+    securityStamp: session.sstamp,
+    device: attachmentSessionDevice(session),
     cipherId,
     attachmentId,
     storageKey,
+    ...access,
     typ: "attachment_download",
     exp:
       Math.floor(Date.now() / 1000) + LIMITS.auth.fileDownloadTokenTtlSeconds,
@@ -336,12 +445,14 @@ export async function createSendFileDownloadToken(
   fileId: string,
   storageKey: string,
   secret: string,
+  policy?: string,
 ): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
   const payload: SendFileDownloadClaims = {
     sendId,
     fileId,
     storageKey,
+    policy,
     jti: createRefreshToken(),
     exp: now + LIMITS.auth.fileDownloadTokenTtlSeconds,
   };
@@ -365,11 +476,17 @@ export async function verifySendFileDownloadToken(
 export async function createSendAccessToken(
   sendId: string,
   secret: string,
+  policy?: string,
+  email?: string,
 ): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
   const payload: SendAccessTokenClaims = {
     sub: sendId,
     typ: "send_access",
+    policy,
+    send_id: sendId,
+    send_email: email,
+    type: "Send",
     iat: now,
     exp: now + LIMITS.auth.sendAccessTokenTtlSeconds,
   };

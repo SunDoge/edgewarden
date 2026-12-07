@@ -1,12 +1,11 @@
 <script lang="ts">
   import * as m from "#lib/paraglide/messages.js";
 
-  import { onMount } from "svelte";
   import { match } from "ts-pattern";
   import { goto } from "$app/navigation";
-  import { fetchSendsApi, deleteSendApi, deleteSendsApi } from "#lib/services/api-sends.ts";
-  import { vault } from "#lib/stores/vault.svelte.ts";
-  import { decryptOwnedSend, type DecryptedSend } from "#lib/services/send-crypto.ts";
+  import { deleteSendApi, deleteSendsApi } from "#lib/services/api-sends.ts";
+  import { getVaultOwnerKey, reconcileVaultData, vault } from "#lib/stores/vault.svelte.ts";
+  import type { DecryptedSend } from "#lib/services/send-crypto.ts";
   import { saveOwnedSend } from "#lib/services/send-actions.ts";
   import { createSendEditorDraft, sendToEditorDraft } from "#lib/services/send-editor.ts";
   import { buildSendShareUrl } from "#lib/services/send-link.ts";
@@ -41,51 +40,39 @@
   } from "@lucide/svelte";
 
   // State
-  let sends = $state<DecryptedSend[]>([]);
-  let loading = $state(true);
+  const sends = $derived(vault.sends);
+  let loading = $state(false);
+  const busy = $derived(
+    loading || vault.isSyncing || (vault.syncedAt === null && vault.status === "idle"),
+  );
   let searchQuery = $state("");
   let typeFilter = $state<"all" | "text" | "file">("all");
   let selectedIds = $state<Record<string, boolean>>({});
-  let selectedSend = $state<DecryptedSend | null>(null);
+  let selectedSendId = $state<string | null>(null);
+  const selectedSend = $derived(sends.find(({ id }) => id === selectedSendId) ?? null);
   let mobileDetailOpen = $state(false);
 
   // Form editor state
   let isCreating = $state(false);
   let isEditing = $state(false);
   let editor = $state(createSendEditorDraft());
+  const showMobileDetail = $derived(
+    mobileDetailOpen && (selectedSend !== null || isCreating || isEditing),
+  );
 
   let copiedId = $state<string | null>(null);
   let errorMsg = $state("");
   let deleteTarget = $state<{ kind: "single"; id: string } | { kind: "bulk" } | null>(null);
 
-  onMount(async () => {
-    await loadSends();
-  });
-
-  async function loadSends() {
+  async function refreshSends() {
     loading = true;
-    const cached = vault.sends;
-    if (cached.length) sends = [...cached];
-    if (vault.isOffline) {
-      loading = false;
-      return;
-    }
+    errorMsg = "";
     try {
-      const res = await fetchSendsApi();
-      const decryptedList = [];
-      for (const send of res.data) {
-        try {
-          decryptedList.push(await decryptOwnedSend(send, vault.symEncKey!, vault.symMacKey!));
-        } catch (e) {
-          console.error("Failed to decrypt send:", send.id, e);
-        }
-      }
-      sends = decryptedList;
+      await reconcileVaultData();
     } catch (error) {
-      if (!cached.length)
-        errorMsg = m.ui_unable_to_load_sends_value({
-          value0: error instanceof Error ? error.message : String(error),
-        });
+      errorMsg = m.ui_unable_to_load_sends_value({
+        value0: error instanceof Error ? error.message : String(error),
+      });
     } finally {
       loading = false;
     }
@@ -106,9 +93,10 @@
       return true;
     }),
   );
-  let selectedIdList = $derived(Object.keys(selectedIds).filter((id) => selectedIds[id]));
+  let selectedIdList = $derived(sends.filter(({ id }) => selectedIds[id]).map(({ id }) => id));
 
   function startCreate() {
+    selectedSendId = null;
     isEditing = false;
     isCreating = true;
     mobileDetailOpen = true;
@@ -116,7 +104,7 @@
   }
 
   function startEdit(send: DecryptedSend) {
-    selectedSend = send;
+    selectedSendId = send.id;
     isEditing = true;
     isCreating = false;
     mobileDetailOpen = true;
@@ -130,7 +118,7 @@
   }
 
   function selectSend(send: DecryptedSend) {
-    selectedSend = send;
+    selectedSendId = send.id;
     isCreating = false;
     isEditing = false;
     mobileDetailOpen = true;
@@ -139,18 +127,19 @@
   async function handleSaveSend() {
     loading = true;
     try {
+      const key = getVaultOwnerKey();
       await saveOwnedSend({
         form: editor,
         selectedSend,
         isCreating,
         isEditing,
-        vaultKeys: { encKey: vault.symEncKey!, macKey: vault.symMacKey! },
+        vaultKeys: key?.algorithm === "legacy" ? { encKey: key.encKey, macKey: key.macKey } : key,
       });
 
       isCreating = false;
       isEditing = false;
-      selectedSend = null;
-      await loadSends();
+      selectedSendId = null;
+      await refreshSends();
     } catch (error) {
       errorMsg = m.ui_unable_to_save_value({
         value0: error instanceof Error ? error.message : String(error),
@@ -164,8 +153,8 @@
     loading = true;
     try {
       await deleteSendApi(sendId);
-      selectedSend = null;
-      await loadSends();
+      selectedSendId = null;
+      await refreshSends();
     } catch (error) {
       errorMsg = m.ui_unable_to_delete_value({
         value0: error instanceof Error ? error.message : String(error),
@@ -181,8 +170,8 @@
     try {
       await deleteSendsApi(selectedIdList);
       selectedIds = {};
-      selectedSend = null;
-      await loadSends();
+      selectedSendId = null;
+      await refreshSends();
     } catch (error) {
       errorMsg = m.ui_unable_to_delete_selected_items_value({
         value0: error instanceof Error ? error.message : String(error),
@@ -238,28 +227,28 @@
     <Button
       variant="ghost"
       size="sm"
-      onclick={loadSends}
-      disabled={loading}
+      onclick={refreshSends}
+      disabled={busy}
       aria-label={m.ui_refresh_sends()}
     >
-      {#if loading}<Spinner />{:else}<RefreshCw data-icon />{/if}
+      {#if busy}<Spinner />{:else}<RefreshCw data-icon />{/if}
     </Button>
   {/snippet}
+
+  {#if errorMsg || vault.error}
+    <Alert.Root variant="destructive">
+      <Alert.Title>{m.ui_action_failed()}</Alert.Title>
+      <Alert.Description>{errorMsg || vault.error}</Alert.Description>
+    </Alert.Root>
+  {/if}
 
   <div class="relative flex flex-1 overflow-hidden">
     <!-- Left Panel: Sends List -->
     <section
-      class="{mobileDetailOpen
+      class="{showMobileDetail
         ? 'hidden md:flex'
         : 'flex'} min-w-0 flex-1 flex-col overflow-hidden border-r border-border bg-background"
     >
-      {#if errorMsg}<div class="p-3">
-          <Alert.Root variant="destructive"
-            ><Alert.Title>{m.ui_action_failed()}</Alert.Title><Alert.Description
-              >{errorMsg}</Alert.Description
-            ></Alert.Root
-          >
-        </div>{/if}
       <div class="flex shrink-0 items-center gap-2 border-b border-border p-3 sm:gap-3 sm:p-4">
         <div class="relative flex-1">
           <Search class="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -299,7 +288,7 @@
       </div>
 
       <div class="flex-1 divide-y overflow-y-auto">
-        {#if loading && sends.length === 0}
+        {#if busy && sends.length === 0}
           <Empty.Root
             ><Empty.Header
               ><Empty.Media><Spinner class="size-8" /></Empty.Media><Empty.Title
@@ -323,7 +312,7 @@
             ></Empty.Root
           >
         {:else}
-          {#each filteredSends as send}
+          {#each filteredSends as send (send.id)}
             <div
               role="button"
               tabindex="0"
@@ -399,7 +388,7 @@
 
     <!-- Right Panel: Send Details / Form Editor -->
     <section
-      class="{mobileDetailOpen
+      class="{showMobileDetail
         ? 'flex'
         : 'hidden'} absolute inset-0 z-10 w-full flex-col overflow-y-auto border-l bg-background p-4 md:static md:flex md:w-96 md:shrink-0 md:p-6"
     >

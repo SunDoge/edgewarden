@@ -1,5 +1,14 @@
 import { Hono } from "hono";
 import type { HonoEnv } from "../env";
+import {
+  confirmAccountDeletion,
+  sendAccountDeletionLink,
+} from "../handlers/account-deletion";
+import { verifyEmailToken } from "../handlers/account-email";
+import {
+  resendNewDeviceEmail,
+  sendEmailTwoFactorLogin,
+} from "../handlers/login-email";
 import { downloadAttachment, uploadAttachment } from "../handlers/attachments";
 import {
   createAuthRequest,
@@ -25,7 +34,16 @@ import {
   publicPasswordHint,
   registerAccount,
 } from "../handlers/public";
-import { connectRealtime, negotiateRealtime } from "../handlers/realtime";
+import {
+  connectAnonymousRealtime,
+  connectRealtime,
+  negotiateRealtime,
+} from "../handlers/realtime";
+import {
+  finishOfficialRegistration,
+  startOfficialRegistration,
+  verifyOfficialRegistration,
+} from "../handlers/registration";
 import {
   accessSendFileWithToken,
   accessSendWithToken,
@@ -44,6 +62,7 @@ export const publicRouter = new Hono<HonoEnv>()
   })
   .post("/notifications/hub/negotiate", ...negotiateRealtime)
   .get("/notifications/hub", ...connectRealtime)
+  .get("/notifications/anonymous-hub", ...connectAnonymousRealtime)
   .get("/api/notifications/hub", ...connectRealtime)
   .post("/identity/accounts/prelogin", ...prelogin)
   .post("/identity/accounts/prelogin/password", ...prelogin)
@@ -58,8 +77,18 @@ export const publicRouter = new Hono<HonoEnv>()
     ...revokeToken,
   )
   .post("/identity/accounts/recover-2fa", ...recoverTwoFactor)
+  .post(
+    "/identity/accounts/register/send-verification-email",
+    ...startOfficialRegistration,
+  )
+  .post(
+    "/identity/accounts/register/verification-email-clicked",
+    ...verifyOfficialRegistration,
+  )
+  .post("/identity/accounts/register/finish", ...finishOfficialRegistration)
   .get("/api/devices/knowndevice", ...getKnownDevice)
   .post("/api/auth-requests", ...createAuthRequest)
+  .post("/api/auth-requests/", ...createAuthRequest)
   .get("/api/auth-requests/:id/response", ...getAuthRequestResponse)
   .get("/fill-assist/manifest.json", ...getFillAssistManifest)
   .get("/fill-assist/:filename", ...getFillAssistFile)
@@ -76,6 +105,11 @@ export const publicRouter = new Hono<HonoEnv>()
   // Current Bitwarden registration instead uses identity email verification.
   .post("/api/edgewarden/accounts/register", ...registerAccount)
   .post("/api/accounts/password-hint", ...publicPasswordHint)
+  .post("/api/accounts/delete-recover", ...sendAccountDeletionLink)
+  .post("/api/accounts/delete-recover-token", ...confirmAccountDeletion)
+  .post("/api/accounts/verify-email-token", ...verifyEmailToken)
+  .post("/api/accounts/resend-new-device-otp", ...resendNewDeviceEmail)
+  .post("/api/two-factor/send-email-login", ...sendEmailTwoFactorLogin)
   .get("/config", ...getConfig)
   .get("/api/config", ...getConfig)
   .get("/api/health", ...getHealth)

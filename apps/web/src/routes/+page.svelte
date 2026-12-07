@@ -31,6 +31,11 @@
         await goto(isLoggedIn() ? "/vault" : "/login", { replace: true });
     }
     function updateEntry() {
+      if (window.location.hash === "#/recover-2fa") {
+        controller?.abort();
+        void goto("/recover-2fa", { replaceState: true });
+        return;
+      }
       sendLink = parseSendShareFragment(window.location.hash);
       if (sendLink) {
         controller?.abort();

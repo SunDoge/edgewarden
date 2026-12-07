@@ -11,10 +11,11 @@ import {
   decryptPasswordProtectedExport,
   isPasswordProtectedExport,
 } from "./bitwarden-encrypted-export";
-import { encryptCipher } from "./cipher-crypto";
+import { encryptCipher, encryptSealedCipher } from "./cipher-crypto";
 import { encryptStr } from "./crypto";
 import { cipherContentFingerprint } from "./vault-deduplication";
 import { parseBitwardenCsv } from "./vault-transfer-csv";
+import type { VaultSymmetricKey } from "./vault-v2-crypto";
 
 export { buildBitwardenCsv } from "./vault-transfer-csv";
 
@@ -35,6 +36,7 @@ export interface TransferItem extends Record<string, unknown> {
   notes?: string | null;
   favorite?: boolean;
   reprompt?: number;
+  archivedDate?: string | null;
   fields?: Array<Record<string, unknown>> | null;
   login?: TransferLogin | null;
   sshKey?: Record<string, unknown> | null;
@@ -202,6 +204,8 @@ export function buildPlainExportDocument(
     items: ciphers
       .filter((cipher) => !cipher.deletedDate)
       .map((cipher) => {
+        if (typeof cipher.name !== "string")
+          throw new Error(m.ui_transfer_item_not_decrypted());
         const item: TransferItem = {
           id: cipher.id,
           folderId: cipher.folderId,
@@ -210,6 +214,7 @@ export function buildPlainExportDocument(
           notes: cipher.notes,
           favorite: cipher.favorite,
           reprompt: cipher.reprompt,
+          archivedDate: cipher.archivedDate ?? null,
           fields: Array.isArray(cipher.fields)
             ? cipher.fields.filter(isRecord)
             : null,
@@ -326,10 +331,15 @@ export function buildBitwardenJson(document: TransferDocument): string {
 
 export async function encryptTransferDocument(
   document: TransferDocument,
-  encKey: Uint8Array,
-  macKey: Uint8Array,
+  ownerKey: VaultSymmetricKey,
   onProgress?: (progress: TransferEncryptionProgress) => void,
+  folderKey: VaultSymmetricKey = ownerKey,
 ): Promise<EncryptedImportPayload> {
+  const encryptFolder =
+    folderKey.algorithm === "legacy"
+      ? (name: string) => encryptStr(name, folderKey.encKey, folderKey.macKey)
+      : async (name: string) =>
+          (await import("./vault-v2-crypto")).encryptV2VaultText(name, folderKey);
   const total = document.folders.length + document.items.length;
   let processed = 0;
   const folderIndexMap = new Map<string, number>();
@@ -348,7 +358,7 @@ export async function encryptTransferDocument(
     if (folder.id != null) folderIndexMap.set(String(folder.id), outputIndex);
     folders.push({
       ...(folder.existingId ? { id: folder.existingId } : {}),
-      name: await encryptStr(folder.name || "Folder", encKey, macKey),
+      name: await encryptFolder(folder.name || "Folder"),
     });
     onProgress?.({ processed: ++processed, total, kind: "folder" });
   }
@@ -361,6 +371,7 @@ export async function encryptTransferDocument(
       folderId,
       key: _key,
       deletedDate: _deletedDate,
+      archivedDate,
       ...payload
     } = item;
     const normalized = {
@@ -375,7 +386,18 @@ export async function encryptTransferDocument(
         ? payload.fields.filter(isRecord)
         : undefined,
     };
-    ciphers.push(await encryptCipher(normalized, encKey, macKey));
+    const cipher =
+      ownerKey.algorithm === "legacy"
+        ? await encryptCipher(normalized, ownerKey.encKey, ownerKey.macKey)
+        : await encryptSealedCipher(normalized, ownerKey);
+    const archivedAt =
+      typeof archivedDate === "string" ? Date.parse(archivedDate) : NaN;
+    ciphers.push({
+      ...cipher,
+      ...(Number.isFinite(archivedAt)
+        ? { archivedDate: new Date(archivedAt).toISOString() }
+        : {}),
+    });
     onProgress?.({ processed: ++processed, total, kind: "item" });
     if (folderId != null) {
       const folderIndex = folderIndexMap.get(String(folderId));

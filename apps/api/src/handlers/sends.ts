@@ -1,3 +1,4 @@
+import { matchesAccountCiphertextFormat } from "../utils/user-decryption";
 import { vValidator } from "@hono/valibot-validator";
 import { sql } from "kysely";
 import { factory } from "../http/factory";
@@ -16,9 +17,12 @@ import { setSendPassword } from "../services/sends/password";
 import {
   parseDateSeconds,
   parseInteger,
+  parseSendEmails,
+  SEND_PASSWORD_PRESENT,
   sendToResponse,
   serializeSendEmails,
 } from "../services/sends/presentation";
+import { sendEmailVerificationEnabled } from "../services/sends/recipient-codes";
 import { errorResponse } from "../utils/response";
 import { now } from "../utils/time";
 
@@ -59,6 +63,8 @@ export const createTextSend = factory.createHandlers(
     if (!name || !key) {
       return errorResponse("Name and Key are required", 400);
     }
+    if (!matchesAccountCiphertextFormat(user, key))
+      return errorResponse("Invalid Send key encryption format", 422);
 
     const deletionDate = parseDateSeconds(
       body.deletionDate ?? body.DeletionDate,
@@ -81,6 +87,8 @@ export const createTextSend = factory.createHandlers(
     const notes = body.notes ?? body.Notes ?? null;
     const password = body.password ?? body.Password ?? null;
     const authType = parseInteger(body.authType ?? body.AuthType) ?? 2;
+    if (authType === 0 && !(await sendEmailVerificationEnabled(db, c.env)))
+      return errorResponse("Send email verification is unavailable.", 400);
 
     const ts = now();
     const send: any = {
@@ -174,6 +182,11 @@ export const updateSend = factory.createHandlers(
     const body = c.req.valid("json");
     const name = body.name ?? body.Name;
     const key = body.key ?? body.Key;
+    if (
+      key !== undefined &&
+      !matchesAccountCiphertextFormat(user, String(key).trim())
+    )
+      return errorResponse("Invalid Send key encryption format", 422);
     const deletionDate = parseDateSeconds(
       body.deletionDate ?? body.DeletionDate,
     );
@@ -200,6 +213,19 @@ export const updateSend = factory.createHandlers(
         : undefined;
     const password = body.password ?? body.Password;
     const authType = parseInteger(body.authType ?? body.AuthType);
+    const newPassword =
+      password && password !== SEND_PASSWORD_PRESENT ? password : null;
+    const wantsPassword =
+      authType === 1 ||
+      (authType === null && password === SEND_PASSWORD_PRESENT);
+    // An edit can echo the response's password-presence marker. It never
+    // represents a password to hash or permission to enable password auth.
+    if (
+      wantsPassword &&
+      !newPassword &&
+      (send.auth_type !== 1 || !send.password_hash)
+    )
+      return errorResponse("Password authentication requires a password", 400);
     const textData = body.text ?? body.Text;
 
     const updateData: any = {};
@@ -212,10 +238,22 @@ export const updateSend = factory.createHandlers(
     if (disabled !== undefined) updateData.disabled = disabled;
     if (hideEmail !== undefined) updateData.hide_email = hideEmail;
     if (notes !== undefined) updateData.notes = notes;
-    if (authType !== null && authType !== undefined)
-      updateData.auth_type = authType;
     if (body.emails !== undefined || body.Emails !== undefined) {
       updateData.emails = serializeSendEmails(body.emails ?? body.Emails);
+    }
+    if ((authType ?? send.auth_type) === 0) {
+      const emails =
+        updateData.emails === undefined ? send.emails : updateData.emails;
+      if (!parseSendEmails(emails)?.length || password)
+        return errorResponse(
+          "Email verification requires recipients and cannot use a password.",
+          400,
+        );
+      if (
+        send.auth_type !== 0 &&
+        !(await sendEmailVerificationEnabled(db, c.env))
+      )
+        return errorResponse("Send email verification is unavailable.", 400);
     }
     if (textData !== undefined) {
       if (send.type !== 0)
@@ -223,9 +261,10 @@ export const updateSend = factory.createHandlers(
       updateData.data = JSON.stringify(textData);
     }
 
-    if (password !== undefined) {
-      const sendCopy = { ...send };
-      await setSendPassword(sendCopy, password);
+    const removesPassword = authType === 0 || authType === 2;
+    if (newPassword || removesPassword) {
+      const sendCopy = { ...send, auth_type: authType ?? send.auth_type };
+      await setSendPassword(sendCopy, removesPassword ? null : newPassword);
       updateData.password_hash = sendCopy.password_hash;
       updateData.password_salt = sendCopy.password_salt;
       updateData.password_iterations = sendCopy.password_iterations;

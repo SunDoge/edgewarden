@@ -4,13 +4,17 @@ import {
   canManageOrganizationMembers,
 } from "@edgewarden/shared";
 import type { HonoEnv } from "../env";
+import { sql } from "kysely";
+import {
+  organizationCipherMembership,
+  writableOrganizationCipherMembership,
+} from "../services/ciphers/access";
 import * as authRequestsDb from "../services/db/auth-requests";
 import * as ciphersDb from "../services/db/ciphers";
 import * as devicesDb from "../services/db/devices";
 import * as foldersDb from "../services/db/folders";
 import * as sendsDb from "../services/db/sends";
 import * as webauthnDb from "../services/db/webauthn";
-import { textColumnInJson } from "../services/db/json-array";
 import { parseStoredSendFileMetadata } from "../services/sends/file-metadata";
 import { errorResponse } from "../utils/response";
 
@@ -79,13 +83,13 @@ export const requireCipher = createMiddleware<HonoEnv>(async (c, next) => {
   }
   if (cipher.user_id !== c.get("user").id) {
     if (!cipher.org_id) return errorResponse("Not found", 404);
-    const member = await c
-      .get("db")
-      .selectFrom("org_members")
-      .selectAll()
-      .where("org_id", "=", cipher.org_id)
-      .where("user_id", "=", c.get("user").id)
-      .where("status", "=", "confirmed")
+    const member = await organizationCipherMembership(
+      c.get("db"),
+      c.get("user"),
+      cipher.org_id,
+      false,
+    )
+      .selectAll("member")
       .executeTakeFirst();
     if (!member) return errorResponse("Not found", 404);
     if (!member.access_all) {
@@ -120,29 +124,32 @@ export const requireCipherWrite = createMiddleware<HonoEnv>(async (c, next) => {
     await next();
     return;
   }
-  const links = await c
-    .get("db")
-    .selectFrom("cipher_collections")
-    .select("collection_id")
-    .where("cipher_id", "=", cipher.id)
-    .execute();
-  if (!links.length) return errorResponse("Forbidden", 403);
-  const writable = await c
-    .get("db")
-    .selectFrom("collection_members")
-    .select("collection_id")
-    .where("org_member_id", "=", member.id)
-    .where(
-      textColumnInJson(
-        "collection_id",
-        links.map((link) => link.collection_id),
-      ),
-    )
-    .where("read_only", "=", 0)
-    .execute();
-  if (!writable.length) return errorResponse("Forbidden", 403);
+  const writable = await writableOrganizationCipherMembership(
+    c.get("db"),
+    c.get("user"),
+    member.org_id,
+    cipher.id,
+  ).executeTakeFirst();
+  if (!writable) return errorResponse("Forbidden", 403);
   await next();
 });
+
+export const requireOrganizationCipherAdmin = createMiddleware<HonoEnv>(
+  async (c, next) => {
+    const cipher = c.get("cipher");
+    if (!cipher.org_id) return errorResponse("Not found", 404);
+    const membership = organizationCipherMembership(
+      c.get("db"),
+      c.get("user"),
+      cipher.org_id,
+      true,
+    ).select("member.id");
+    if (!(await membership.executeTakeFirst()))
+      return errorResponse("Not found", 404);
+    c.set("organizationCipherAdminGuard", sql<boolean>`EXISTS ${membership}`);
+    await next();
+  },
+);
 
 export const requireSend = createMiddleware<HonoEnv>(async (c, next) => {
   const id = c.req.param("id");

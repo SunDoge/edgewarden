@@ -1,6 +1,13 @@
-import { type Kysely, type Selectable, type Insertable, sql } from "kysely";
+import {
+  type Insertable,
+  type Kysely,
+  type NotNull,
+  type Selectable,
+  sql,
+} from "kysely";
 import type { DB, Sends } from "../../types/db";
 import { now } from "../../utils/time";
+import type { D1Dialect } from "./d1-dialect";
 
 export async function getSendsByUserId(
   db: Kysely<DB>,
@@ -69,15 +76,16 @@ export async function deleteSend(
 
 export async function consumeAccess(
   db: Kysely<DB>,
+  dialect: D1Dialect,
   id: string,
   timestamp = now(),
-): Promise<boolean> {
-  const result = await db
-    .updateTable("sends")
-    .set((eb) => ({
-      access_count: eb("access_count", "+", 1),
-      updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
-    }))
+  expected?: Pick<
+    Selectable<Sends>,
+    "auth_type" | "emails" | "password_hash" | "storage_key"
+  >,
+) {
+  let eligible = db
+    .selectFrom("sends")
     .where("id", "=", id)
     .where("disabled", "=", 0)
     .where("deletion_date", ">", timestamp)
@@ -93,7 +101,41 @@ export async function consumeAccess(
         eb("access_count", "<", eb.ref("max_access_count")),
       ]),
     )
-    .where("purge_token", "is", null)
-    .executeTakeFirst();
-  return result.numUpdatedRows === 1n;
+    .where("purge_token", "is", null);
+  if (expected)
+    eligible = eligible
+      .where("auth_type", "=", expected.auth_type)
+      .where("emails", "is", expected.emails)
+      .where("password_hash", "is", expected.password_hash)
+      .where("storage_key", "is", expected.storage_key);
+  // Both writes use the same eligibility snapshot within the D1 transaction.
+  const [revision, accessed] = await dialect.batch([
+    db
+      .insertInto("user_revisions")
+      .columns(["user_id", "revision_date"])
+      .expression(
+        eligible
+          .where("user_id", "is not", null)
+          .select(["user_id", sql<number>`${timestamp}`.as("revision_date")])
+          .$narrowType<{ user_id: NotNull }>(),
+      )
+      .onConflict((oc) =>
+        oc.column("user_id").doUpdateSet({
+          revision_date: sql<number>`MAX(user_revisions.revision_date + 1, excluded.revision_date)`,
+        }),
+      )
+      .returning("revision_date"),
+    db
+      .updateTable("sends")
+      .set((eb) => ({
+        access_count: eb("access_count", "+", 1),
+        updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
+      }))
+      .where("id", "in", eligible.select("id"))
+      .returning(["id", "user_id", "updated_at"]),
+  ]);
+  const send = accessed.rows[0];
+  return send
+    ? { ...send, accountRevision: revision.rows[0]?.revision_date ?? null }
+    : null;
 }

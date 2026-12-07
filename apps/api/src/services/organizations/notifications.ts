@@ -1,8 +1,11 @@
 import type { Context } from "hono";
 import type { HonoEnv } from "../../env";
+import { createDatabase } from "../../middleware/db";
+import { textColumnInJson } from "../db/json-array";
 import {
   logPushRelayFailure,
   publishPushOrganizationKeys,
+  publishUserVaultPushes,
 } from "../push-relay";
 import { publishVaultChange } from "../realtime";
 
@@ -24,4 +27,46 @@ export function notifyOrganizationMemberChange(
       ),
     ]),
   );
+}
+
+export async function notifyOrganizationVaultChange(
+  env: CloudflareBindings,
+  actorId: string,
+  organizations: string | string[],
+  revisionDate: number,
+  deviceIdentifier: string | null,
+) {
+  const audience = new Set([actorId]);
+  const { db } = await createDatabase(env.DB);
+  try {
+    const members = await db
+      .selectFrom("org_members as member")
+      .innerJoin("users as user", "user.id", "member.user_id")
+      .select("user.id")
+      .distinct()
+      .where(
+        typeof organizations === "string"
+          ? (eb) => eb("member.org_id", "=", organizations)
+          : textColumnInJson("member.org_id", organizations),
+      )
+      .where("member.status", "=", "confirmed")
+      .where("user.status", "=", "active")
+      .where("user.deletion_requested_at", "is", null)
+      .execute();
+    for (const { id } of members) audience.add(id);
+  } finally {
+    await db.destroy();
+  }
+  await Promise.all([
+    publishVaultChange(env, audience, revisionDate),
+    // Official clients ignore payloads addressed to a different user ID.
+    publishUserVaultPushes(
+      env,
+      Array.from(audience, (userId) => ({
+        userId,
+        deviceIdentifier,
+        revisionDate,
+      })),
+    ).catch((error) => logPushRelayFailure("organization.push.failed", error)),
+  ]);
 }

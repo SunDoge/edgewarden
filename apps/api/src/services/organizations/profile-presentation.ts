@@ -19,6 +19,25 @@ export function organizationRoleType(role: string): number {
         : 2;
 }
 
+export function organizationPermissions(role: string, accessAll: boolean) {
+  const manageCollections = role === "manager" && accessAll;
+  return {
+    accessEventLogs: false,
+    accessImportExport: false,
+    accessReports: false,
+    createNewCollections: manageCollections,
+    editAnyCollection: manageCollections,
+    deleteAnyCollection: manageCollections,
+    manageGroups: false,
+    managePolicies: false,
+    manageSso: false,
+    manageUsers: false,
+    manageResetPassword: false,
+    manageScim: false,
+    manageAccessRules: false,
+  };
+}
+
 export function profileOrganizationToResponse(
   row: ProfileOrganizationRow,
   userId: string,
@@ -93,21 +112,7 @@ export function profileOrganizationToResponse(
     familySponsorshipValidUntil: null,
     familySponsorshipToDelete: null,
     isAdminInitiated: false,
-    permissions: {
-      accessEventLogs: false,
-      accessImportExport: false,
-      accessReports: false,
-      createNewCollections: customManager && Boolean(row.access_all),
-      editAnyCollection: customManager && Boolean(row.access_all),
-      deleteAnyCollection: customManager && Boolean(row.access_all),
-      manageGroups: false,
-      managePolicies: false,
-      manageSso: false,
-      manageUsers: false,
-      manageResetPassword: false,
-      manageScim: false,
-      manageAccessRules: false,
-    },
+    permissions: organizationPermissions(row.role, Boolean(row.access_all)),
     object: "profileOrganization",
   };
 }

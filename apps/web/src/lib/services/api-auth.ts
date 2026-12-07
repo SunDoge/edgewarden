@@ -2,7 +2,6 @@ import * as m from "#lib/paraglide/messages.js";
 import {
   KdfType,
   type PreloginResponse,
-  type RegisterPayload,
   type TokenResponse,
 } from "@edgewarden/shared";
 import {
@@ -11,13 +10,11 @@ import {
   WEB_DEVICE_TYPE,
 } from "./client-device";
 import {
-  base64ToBytes,
-  bytesToBase64,
   deriveMasterKey,
   deriveMasterPasswordHash,
-  encryptBw,
-  hkdfExpand,
+  type MasterPasswordKdf,
 } from "./crypto";
+import type { VaultSymmetricKey } from "./vault-v2-crypto";
 import {
   assertAccountPasskey,
   unlockVaultKeyWithAccountPasskeyPrf,
@@ -54,6 +51,22 @@ export function isLoggedIn(): boolean {
   return !!getAccessToken();
 }
 
+export type LoginSecondFactor = {
+  token: string;
+  provider?: string;
+  remember?: boolean;
+};
+
+export function loginSecondFactorForm(secondFactor?: LoginSecondFactor) {
+  return secondFactor
+    ? {
+        twoFactorToken: secondFactor.token.trim(),
+        twoFactorProvider: secondFactor.provider ?? "0",
+        ...(secondFactor.remember ? { twoFactorRemember: "1" } : {}),
+      }
+    : {};
+}
+
 export async function logout(): Promise<void> {
   if (typeof window === "undefined") return;
   setMemoryAccessToken(null);
@@ -75,16 +88,16 @@ export async function prelogin(email: string): Promise<PreloginResponse> {
   return rpcJson(response) as Promise<PreloginResponse>;
 }
 
+export async function requestPasswordHint(email: string): Promise<void> {
+  rpcVoid(await rpc.api.accounts["password-hint"].$post({ json: { email } }));
+}
+
 export async function deriveAccountPasswordHash(
   email: string,
   password: string,
 ): Promise<string> {
   const settings = await prelogin(email);
-  const masterKey = await deriveMasterKey(
-    password,
-    email,
-    settings.kdfIterations,
-  );
+  const masterKey = await deriveMasterKey(password, settings.salt, settings);
   return deriveMasterPasswordHash(masterKey, password);
 }
 
@@ -105,6 +118,55 @@ export async function recoverTwoFactorApi(
   );
 }
 
+export async function requestLoginEmailCode(
+  email: string,
+  verification: { password: string } | { id: string; accessCode: string },
+) {
+  rpcVoid(
+    await rpc.api["two-factor"]["send-email-login"].$post({
+      json: {
+        email,
+        ...("password" in verification
+          ? {
+              secret: await deriveAccountPasswordHash(
+                email,
+                verification.password,
+              ),
+            }
+          : {
+              authRequestId: verification.id,
+              authRequestAccessCode: verification.accessCode,
+            }),
+      },
+    }),
+  );
+}
+
+export async function requestNewDeviceEmailCode(
+  email: string,
+  password: string,
+) {
+  rpcVoid(
+    await rpc.api.accounts["resend-new-device-otp"].$post({
+      json: {
+        email,
+        secret: await deriveAccountPasswordHash(email, password),
+        deviceIdentifier: getOrCreateDeviceIdentifier(),
+      },
+    }),
+  );
+}
+
+export function newDeviceVerificationStatus(error: unknown) {
+  const payload = error instanceof ApiError ? asRecord(error.payload) : null;
+  if (payload?.error !== "device_error") return null;
+  if (payload.error_description === "New device verification required")
+    return "required";
+  return payload.error_description === "Invalid New Device OTP"
+    ? "invalid"
+    : null;
+}
+
 /**
  * 2. Login: Key derivation + token request.
  * Returns the derived master key so the caller can store it in memory.
@@ -112,15 +174,16 @@ export async function recoverTwoFactorApi(
 export async function login(
   email: string,
   password: string,
-  twoFactor?: { token: string; provider?: string },
+  twoFactor?: LoginSecondFactor,
   captchaResponse?: string,
+  newDeviceOtp?: string,
 ): Promise<{ masterKey: ArrayBuffer }> {
   const kdfSettings = await prelogin(email);
 
   const masterKey = await deriveMasterKey(
     password,
-    email,
-    kdfSettings.kdfIterations,
+    kdfSettings.salt,
+    kdfSettings,
   );
   const masterPasswordHash = await deriveMasterPasswordHash(
     masterKey,
@@ -137,12 +200,8 @@ export async function login(
       deviceName: browserDeviceName(),
       deviceType: String(WEB_DEVICE_TYPE),
       ...(captchaResponse ? { captchaResponse } : {}),
-      ...(twoFactor
-        ? {
-            twoFactorToken: twoFactor.token.trim(),
-            twoFactorProvider: twoFactor.provider ?? "0",
-          }
-        : {}),
+      ...(newDeviceOtp ? { NewDeviceOtp: newDeviceOtp.trim() } : {}),
+      ...loginSecondFactorForm(twoFactor),
     },
   });
   const tokenResponse = (await rpcJson(response)) as TokenResponse;
@@ -250,11 +309,9 @@ export function twoFactorProvidersFromError(error: unknown): string[] {
 
 export async function loginWithPasskeyApi(): Promise<{
   accessToken: string;
-  symEncKey?: Uint8Array;
-  symMacKey?: Uint8Array;
-  masterPasswordUnlock?: {
+  vaultKey?: VaultSymmetricKey;
+  masterPasswordUnlock?: MasterPasswordKdf & {
     email: string;
-    iterations: number;
     profileKey: string;
   };
 }> {
@@ -277,18 +334,15 @@ export async function loginWithPasskeyApi(): Promise<{
     token.UserDecryptionOptions ?? token.userDecryptionOptions ?? {};
   const prfOption =
     decryption.WebAuthnPrfOption ?? decryption.webAuthnPrfOption;
-  let keys: { symEncKey: string; symMacKey: string } | undefined;
-  if (assertion.prfKey && prfOption)
-    keys = await unlockVaultKeyWithAccountPasskeyPrf(
-      assertion.prfKey,
-      prfOption,
-    );
+  const vaultKey =
+    assertion.prfKey && prfOption
+      ? await unlockVaultKeyWithAccountPasskeyPrf(assertion.prfKey, prfOption)
+      : undefined;
   setMemoryAccessToken(token.access_token);
-  if (keys) {
+  if (vaultKey) {
     return {
       accessToken: token.access_token,
-      symEncKey: base64ToBytes(keys.symEncKey),
-      symMacKey: base64ToBytes(keys.symMacKey),
+      vaultKey,
     };
   }
   const unlock =
@@ -300,12 +354,16 @@ export async function loginWithPasskeyApi(): Promise<{
     accessToken: token.access_token,
     masterPasswordUnlock: {
       email: String(unlock.Salt ?? unlock.salt ?? ""),
-      iterations: Number(
+      kdf: Number(unlockKdf.KdfType ?? unlockKdf.kdfType ?? 0),
+      kdfIterations: Number(
         unlockKdf.Iterations ??
           unlockKdf.iterations ??
           token.KdfIterations ??
           600_000,
       ),
+      kdfMemory: Number(unlockKdf.Memory ?? unlockKdf.memory ?? 0) || null,
+      kdfParallelism:
+        Number(unlockKdf.Parallelism ?? unlockKdf.parallelism ?? 0) || null,
       profileKey: String(
         unlock.MasterKeyWrappedUserKey ??
           unlock.masterKeyWrappedUserKey ??
@@ -330,56 +388,38 @@ export async function register(
   adminPassword?: string,
   captchaResponse?: string,
 ): Promise<void> {
-  const masterKey = await deriveMasterKey(password, email, iterations);
-  const masterPasswordHash = await deriveMasterPasswordHash(
-    masterKey,
+  const { createV2RegistrationKeys } = await import(
+    "./v2-account-registration"
+  );
+  const normalizedEmail = email.toLowerCase().trim();
+  const masterKey = await deriveMasterKey(
     password,
+    normalizedEmail,
+    iterations,
   );
+  let masterPasswordHash: string;
+  let keys: Awaited<ReturnType<typeof createV2RegistrationKeys>>;
+  try {
+    masterPasswordHash = await deriveMasterPasswordHash(masterKey, password);
+    keys = await createV2RegistrationKeys(masterKey);
+  } finally {
+    new Uint8Array(masterKey).fill(0);
+  }
 
-  const encKey = await hkdfExpand(new Uint8Array(masterKey), "enc", 32);
-  const macKey = await hkdfExpand(new Uint8Array(masterKey), "mac", 32);
-  const sym = crypto.getRandomValues(new Uint8Array(64));
-  const protectedKey = await encryptBw(sym, encKey, macKey);
-
-  const keyPair = await crypto.subtle.generateKey(
-    {
-      name: "RSA-OAEP",
-      modulusLength: 2048,
-      publicExponent: new Uint8Array([1, 0, 1]),
-      hash: "SHA-1",
-    },
-    true,
-    ["encrypt", "decrypt"],
+  rpcVoid(
+    await rpc.api.edgewarden.accounts.register.$post({
+      json: {
+        email: normalizedEmail,
+        masterPasswordHash,
+        masterPasswordHint: hint || undefined,
+        ...keys,
+        kdf: KdfType.Pbkdf2,
+        kdfIterations: iterations,
+        name: name || undefined,
+        inviteCode: inviteCode?.trim() || undefined,
+        adminPassword: adminPassword || undefined,
+        captchaResponse: captchaResponse || undefined,
+      },
+    }),
   );
-
-  const publicKey = new Uint8Array(
-    await crypto.subtle.exportKey("spki", keyPair.publicKey),
-  );
-  const privateKey = new Uint8Array(
-    await crypto.subtle.exportKey("pkcs8", keyPair.privateKey),
-  );
-  const encryptedPrivateKey = await encryptBw(
-    privateKey,
-    sym.slice(0, 32),
-    sym.slice(32, 64),
-  );
-
-  const payload: RegisterPayload = {
-    email: email.toLowerCase().trim(),
-    masterPasswordHash,
-    masterPasswordHint: hint || undefined,
-    key: protectedKey,
-    kdf: KdfType.Pbkdf2,
-    kdfIterations: iterations,
-    name: name || undefined,
-    inviteCode: inviteCode?.trim() || undefined,
-    adminPassword: adminPassword || undefined,
-    captchaResponse: captchaResponse || undefined,
-    keys: {
-      publicKey: bytesToBase64(publicKey),
-      encryptedPrivateKey,
-    },
-  };
-
-  rpcVoid(await rpc.api.edgewarden.accounts.register.$post({ json: payload }));
 }

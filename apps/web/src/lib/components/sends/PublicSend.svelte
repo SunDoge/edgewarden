@@ -5,6 +5,7 @@
   import {
     accessSendPublicApi,
     requestSendFileDownloadApi,
+    SendEmailChallenge,
     SendPasswordChallenge,
   } from "#lib/services/api-sends.ts";
   import { decryptBwFileData } from "#lib/services/crypto.ts";
@@ -47,6 +48,9 @@
   let loading = $state(true);
   let error = $state("");
   let passwordRequired = $state(false);
+  let emailStage = $state<"email" | "code" | null>(null);
+  let recipientEmail = $state("");
+  let recipientCode = $state("");
   let accessPassword = $state("");
   let showPassword = $state(false);
 
@@ -79,11 +83,14 @@
     await loadPublicSend();
   });
 
-  async function loadPublicSend() {
+  async function loadPublicSend(emailCredentials?: { email: string; otp?: string }) {
+    if (loading && emailCredentials) return;
     loading = true;
     error = "";
     try {
-      const payload: { passwordHash?: string } = {};
+      const payload: { passwordHash?: string; email?: string; otp?: string } = {
+        ...emailCredentials,
+      };
       if (accessPassword && sendKeys)
         payload.passwordHash = await deriveSendPasswordHash(accessPassword, sendKeys.raw);
 
@@ -93,6 +100,8 @@
       const decrypted = await decryptPublicSend(session.send, sendKeys);
       sendData = decrypted;
       passwordRequired = false;
+      emailStage = null;
+      recipientCode = "";
 
       // Decrypt payload fields
       if (decrypted.type === 0) decryptedText = decrypted.text ?? "";
@@ -106,6 +115,11 @@
         if (accessPassword) {
           error = m.ui_incorrect_password_please_try_again();
         }
+      } else if (caught instanceof SendEmailChallenge) {
+        passwordRequired = false;
+        emailStage = caught.requiresCode ? "code" : "email";
+        if (emailCredentials?.otp)
+          error = m.ui_send_invalid_verification_code();
       } else {
         passwordRequired = false;
         error =
@@ -191,7 +205,7 @@
       <Card.Description>{m.ui_end_to_end_encrypted_temporary_sharing()}</Card.Description>
     </Card.Header>
     <Card.Content class="flex flex-col gap-6">
-      {#if loading}
+      {#if loading && !emailStage}
         <Empty.Root
           ><Empty.Media variant="icon"><Spinner /></Empty.Media><Empty.Header
             ><Empty.Title>{m.ui_preparing_to_decrypt()}</Empty.Title><Empty.Description
@@ -199,12 +213,58 @@
             ></Empty.Header
           ></Empty.Root
         >
-      {:else if error && !passwordRequired}
+      {:else if error && !passwordRequired && !emailStage}
         <Alert.Root variant="destructive"
           ><ShieldAlert /><Alert.Title>{m.ui_unable_to_open_send()}</Alert.Title><Alert.Description
             >{error}</Alert.Description
           ></Alert.Root
         >
+      {:else if emailStage}
+        <form
+          onsubmit={(event) => {
+            event.preventDefault();
+            loadPublicSend({
+              email: recipientEmail,
+              ...(emailStage === "code" ? { otp: recipientCode } : {}),
+            });
+          }}
+        >
+          <Field.Group>
+            <Field.Field>
+              <Field.Label for="recipient-email">{m.login_email()}</Field.Label>
+              <Input id="recipient-email" type="email" autocomplete="email" bind:value={recipientEmail} required disabled={loading || emailStage === "code"} />
+            </Field.Field>
+            {#if emailStage === "code"}
+              <Field.Field>
+                <Field.Label for="recipient-code">{m.ui_send_verification_code()}</Field.Label>
+                <Input id="recipient-code" inputmode="numeric" pattern="[0-9]{6}" maxlength={6} autocomplete="one-time-code" bind:value={recipientCode} required disabled={loading} aria-invalid={!!error} />
+                <Field.Description>{m.ui_send_check_email_for_code()}</Field.Description>
+              </Field.Field>
+            {/if}
+            {#if error}
+              <Alert.Root variant="destructive">
+                <Alert.Description>{error}</Alert.Description>
+              </Alert.Root>
+            {/if}
+            <Button type="submit" class="w-full" disabled={loading}>
+              {#if loading}<Spinner data-icon="inline-start" />{/if}
+              {emailStage === "code" ? m.ui_send_verify_code() : m.ui_send_email_code()}
+            </Button>
+            {#if emailStage === "code"}
+              <div class="flex flex-wrap justify-between gap-2">
+                <Button variant="ghost" size="sm" type="button" disabled={loading} onclick={() => {
+                  emailStage = "email";
+                  error = "";
+                  recipientCode = "";
+                }}>{m.ui_send_change_recipient_email()}</Button>
+                <Button variant="ghost" size="sm" type="button" disabled={loading} onclick={() => {
+                  recipientCode = "";
+                  loadPublicSend({ email: recipientEmail });
+                }}>{m.ui_send_resend_code()}</Button>
+              </div>
+            {/if}
+          </Field.Group>
+        </form>
       {:else if passwordRequired}
         <form
           onsubmit={(e) => {

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { base64ToBytes, bytesToBase64, toBufferSource } from "./crypto";
+import vector from "./vault-v2-crypto.fixture.json";
+import { unlockPasswordWrappedVaultKey } from "./vault-v2-crypto";
 import {
   decryptApprovedVaultKey,
   encryptVaultKeyForAuthRequest,
@@ -24,11 +26,11 @@ describe("auth request cryptography", () => {
     );
     const enc = crypto.getRandomValues(new Uint8Array(32));
     const mac = crypto.getRandomValues(new Uint8Array(32));
-    const wrapped = await encryptVaultKeyForAuthRequest(
-      bytesToBase64(spki),
-      enc,
-      mac,
-    );
+    const wrapped = await encryptVaultKeyForAuthRequest(bytesToBase64(spki), {
+      algorithm: "legacy",
+      encKey: enc,
+      macKey: mac,
+    });
     expect(wrapped.startsWith("4.")).toBe(true);
     const decrypted = new Uint8Array(
       await crypto.subtle.decrypt(
@@ -41,8 +43,11 @@ describe("auth request cryptography", () => {
     expect(decrypted.slice(32)).toEqual(mac);
 
     const unwrapped = await decryptApprovedVaultKey(wrapped, pair.privateKey);
-    expect(unwrapped.encKey).toEqual(enc);
-    expect(unwrapped.macKey).toEqual(mac);
+    expect(unwrapped).toEqual({
+      algorithm: "legacy",
+      encKey: enc,
+      macKey: mac,
+    });
   });
 
   it("rejects malformed approval key envelopes", async () => {
@@ -99,12 +104,37 @@ describe("auth request cryptography", () => {
 
   it("rejects malformed or incorrectly sized key material", async () => {
     await expect(
-      encryptVaultKeyForAuthRequest(
-        "bad",
-        new Uint8Array(31),
-        new Uint8Array(32),
-      ),
+      encryptVaultKeyForAuthRequest("bad", {
+        algorithm: "legacy",
+        encKey: new Uint8Array(31),
+        macKey: new Uint8Array(32),
+      }),
     ).rejects.toThrow("Invalid vault key");
+  });
+
+  it("round-trips the official V2 user key in the existing device-approval envelope", async () => {
+    const pair = await crypto.subtle.generateKey(
+      {
+        name: "RSA-OAEP",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-1",
+      },
+      true,
+      ["encrypt", "decrypt"],
+    );
+    const key = await unlockPasswordWrappedVaultKey(
+      vector.wrappedV2Key,
+      Uint8Array.from(vector.masterKeyBytes).buffer,
+    );
+    expect(key.algorithm).not.toBe("legacy");
+    const publicKey = bytesToBase64(
+      new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey)),
+    );
+    const wrapped = await encryptVaultKeyForAuthRequest(publicKey, key);
+    await expect(
+      decryptApprovedVaultKey(wrapped, pair.privateKey),
+    ).resolves.toEqual(key);
   });
 });
 

@@ -33,6 +33,10 @@ const DEFAULT_RP_NAME = "Edgewarden";
 const EXTENSION_ORIGIN_PATTERN =
   /^(chrome-extension|moz-extension|safari-web-extension):\/\//;
 const AuthenticatorTransportsSchema = v.array(v.string());
+const PasskeyManagementAuthorizationSchema = v.object({
+  securityStamp: v.pipe(v.string(), v.minLength(1)),
+  accountKeyRotationId: v.nullable(v.string()),
+});
 
 const AccountPasskeyTokenPayloadSchema = v.object({
   typ: v.literal(ACCOUNT_PASSKEY_TOKEN_TYPE),
@@ -41,6 +45,8 @@ const AccountPasskeyTokenPayloadSchema = v.object({
   userId: v.nullable(v.string()),
   rpId: v.pipe(v.string(), v.minLength(1)),
   purpose: v.picklist(["login", "twoFactor"]),
+  management: v.optional(PasskeyManagementAuthorizationSchema),
+  credentialId: v.optional(v.pipe(v.string(), v.minLength(1))),
   iat: v.number(),
   exp: v.number(),
 });
@@ -48,6 +54,26 @@ const AccountPasskeyTokenPayloadSchema = v.object({
 export type AccountPasskeyTokenPayload = v.InferOutput<
   typeof AccountPasskeyTokenPayloadSchema
 >;
+
+export function passkeyManagementAuthorization(user: {
+  security_stamp: string;
+  account_key_rotation_id: string | null;
+}) {
+  return {
+    securityStamp: user.security_stamp,
+    accountKeyRotationId: user.account_key_rotation_id,
+  };
+}
+
+export function matchesPasskeyManagementAuthorization(
+  payload: AccountPasskeyTokenPayload,
+  user: Parameters<typeof passkeyManagementAuthorization>[0],
+) {
+  return (
+    payload.management?.securityStamp === user.security_stamp &&
+    payload.management.accountKeyRotationId === user.account_key_rotation_id
+  );
+}
 
 export function accountPasskeyTokenTtlSeconds(
   scope: AccountPasskeyChallengeScope,
@@ -65,6 +91,8 @@ export async function createAccountPasskeyToken(
     userId?: string | null;
     rpId: string;
     purpose: "login" | "twoFactor";
+    management?: AccountPasskeyTokenPayload["management"];
+    credentialId?: string;
     ttlSeconds?: number;
   },
 ): Promise<string> {
@@ -78,6 +106,8 @@ export async function createAccountPasskeyToken(
     userId: input.userId ?? null,
     rpId: input.rpId,
     purpose: input.purpose,
+    management: input.management,
+    credentialId: input.credentialId,
     iat: now,
     exp,
   };
@@ -225,19 +255,13 @@ export function accountPasskeyCredentialToResponse(
 ): Record<string, unknown> {
   const prfStatus = accountPasskeyPrfStatus(credential);
   return {
-    Id: credential.id,
     id: credential.id,
-    Name: credential.name,
     name: credential.name,
-    PrfStatus: prfStatus,
     prfStatus,
-    EncryptedPublicKey: credential.encrypted_public_key,
     encryptedPublicKey: credential.encrypted_public_key,
-    EncryptedUserKey: credential.encrypted_user_key,
     encryptedUserKey: credential.encrypted_user_key,
-    CreationDate: new Date(credential.created_at * 1000).toISOString(),
+    creationDate: new Date(credential.created_at * 1000).toISOString(),
     revisionDate: new Date(credential.updated_at * 1000).toISOString(),
-    Object: "webauthnCredential",
     object: "webauthnCredential",
   };
 }
@@ -392,5 +416,9 @@ export function isSerializedEncString(value: unknown): value is string {
   if (type === 3 || type === 4) return bodyParts.length === 1 && !!bodyParts[0];
   if (type === 5 || type === 6)
     return bodyParts.length === 2 && bodyParts.every(Boolean);
+  if (type === 7)
+    return (
+      bodyParts.length === 1 && /^[A-Za-z0-9+/]+={0,2}$/.test(bodyParts[0])
+    );
   return false;
 }

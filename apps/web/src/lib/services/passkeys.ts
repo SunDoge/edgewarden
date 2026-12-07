@@ -1,14 +1,18 @@
 import * as m from "#lib/paraglide/messages.js";
 import {
-  base64ToBytes,
-  bytesToBase64,
   bytesToBase64Url,
   base64UrlToBytes,
   decryptBw,
   encryptBw,
   hkdfExpand,
   toBufferSource,
-} from "./crypto";
+} from "./crypto.ts";
+import {
+  decodeAccountUserKey,
+  decryptAccountKeyEnvelope,
+  wrapAccountUserKey,
+} from "./account-key-rsa.ts";
+import type { VaultSymmetricKey } from "./vault-v2-crypto";
 
 const LOGIN_WITH_PRF_SALT = "passwordless-login";
 
@@ -399,17 +403,9 @@ async function prfOutputToKey(prfOutput: ArrayBuffer): Promise<Uint8Array> {
   return out;
 }
 
-function parseRsaEncryptedUserKey(value: string): Uint8Array {
-  const text = String(value || "").trim();
-  const [type, payload] = text.split(".");
-  if (type !== "4" || !payload)
-    throw new Error(m.ui_unsupported_encrypted_user_key_format());
-  return base64ToBytes(payload);
-}
-
 export async function buildAccountPasskeyPrfKeySet(
   pending: PendingAccountPasskeyCredential,
-  userKey: { symEncKey: string; symMacKey: string },
+  userKey: VaultSymmetricKey,
 ): Promise<AccountPasskeyPrfKeySet> {
   const rawId = new Uint8Array(pending.deviceResponse.rawId);
   const credentialId = bytesToBase64Url(rawId);
@@ -442,12 +438,8 @@ export async function buildAccountPasskeyPrfKeySet(
 
 export async function buildAccountPasskeyPrfKeySetFromPrfKey(
   prfKey: Uint8Array,
-  userKey: { symEncKey: string; symMacKey: string },
+  userKey: VaultSymmetricKey,
 ): Promise<AccountPasskeyPrfKeySet> {
-  const userKeyBytes = new Uint8Array(64);
-  userKeyBytes.set(base64ToBytes(userKey.symEncKey), 0);
-  userKeyBytes.set(base64ToBytes(userKey.symMacKey), 32);
-
   const pair = await crypto.subtle.generateKey(
     {
       name: "RSA-OAEP",
@@ -464,27 +456,25 @@ export async function buildAccountPasskeyPrfKeySetFromPrfKey(
   const privateKey = new Uint8Array(
     await crypto.subtle.exportKey("pkcs8", pair.privateKey),
   );
-  const encryptedUserKeyBytes = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { name: "RSA-OAEP" },
-      pair.publicKey,
-      toBufferSource(userKeyBytes),
-    ),
-  );
-
-  return {
-    encryptedUserKey: `4.${bytesToBase64(encryptedUserKeyBytes)}`,
-    encryptedPublicKey: await encryptBw(
-      publicKey,
-      userKeyBytes.slice(0, 32),
-      userKeyBytes.slice(32, 64),
-    ),
-    encryptedPrivateKey: await encryptBw(
-      privateKey,
-      prfKey.slice(0, 32),
-      prfKey.slice(32, 64),
-    ),
-  };
+  try {
+    return {
+      encryptedUserKey: await wrapAccountUserKey(pair.publicKey, userKey),
+      encryptedPublicKey:
+        userKey.algorithm === "legacy"
+          ? await encryptBw(publicKey, userKey.encKey, userKey.macKey)
+          : await (await import("./vault-v2-crypto.ts")).encryptV2PublicKey(
+              publicKey,
+              userKey,
+            ),
+      encryptedPrivateKey: await encryptBw(
+        privateKey,
+        prfKey.slice(0, 32),
+        prfKey.slice(32, 64),
+      ),
+    };
+  } finally {
+    privateKey.fill(0);
+  }
 }
 
 export async function unlockVaultKeyWithAccountPasskeyPrf(
@@ -495,7 +485,7 @@ export async function unlockVaultKeyWithAccountPasskeyPrf(
     EncryptedUserKey?: string;
     encryptedUserKey?: string;
   },
-): Promise<{ symEncKey: string; symMacKey: string }> {
+): Promise<VaultSymmetricKey> {
   const encryptedPrivateKey =
     option.EncryptedPrivateKey || option.encryptedPrivateKey || "";
   const encryptedUserKey =
@@ -508,24 +498,21 @@ export async function unlockVaultKeyWithAccountPasskeyPrf(
     prfKey.slice(0, 32),
     prfKey.slice(32, 64),
   );
-  const privateKey = await crypto.subtle.importKey(
-    "pkcs8",
-    toBufferSource(privateKeyBytes),
-    { name: "RSA-OAEP", hash: "SHA-1" },
-    false,
-    ["decrypt"],
-  );
-  const userKeyBytes = new Uint8Array(
-    await crypto.subtle.decrypt(
-      { name: "RSA-OAEP" },
-      privateKey,
-      toBufferSource(parseRsaEncryptedUserKey(encryptedUserKey)),
-    ),
-  );
-  if (userKeyBytes.length < 64)
-    throw new Error(m.ui_unable_to_decrypt_vault_key());
-  return {
-    symEncKey: bytesToBase64(userKeyBytes.slice(0, 32)),
-    symMacKey: bytesToBase64(userKeyBytes.slice(32, 64)),
-  };
+  try {
+    const privateKey = await crypto.subtle.importKey(
+      "pkcs8",
+      toBufferSource(privateKeyBytes),
+      { name: "RSA-OAEP", hash: "SHA-1" },
+      false,
+      ["decrypt"],
+    );
+    const raw = await decryptAccountKeyEnvelope(privateKey, encryptedUserKey);
+    try {
+      return await decodeAccountUserKey(raw);
+    } finally {
+      raw.fill(0);
+    }
+  } finally {
+    privateKeyBytes.fill(0);
+  }
 }

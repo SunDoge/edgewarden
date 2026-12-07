@@ -1,11 +1,27 @@
 import { CipherType } from "@edgewarden/shared";
 import { strToU8, zipSync } from "fflate";
 import { describe, expect, it, vi } from "vitest";
-import { downloadVaultAttachment } from "./vault-attachments";
+import { decryptAttachmentFile } from "./attachment-crypto";
+import { decryptSealedCipher } from "./cipher-crypto";
+import {
+  downloadVaultAttachment,
+  uploadVaultAttachment,
+} from "./vault-attachments";
+import { encryptTransferDocument } from "./vault-transfer";
 import { exportVaultZip, readVaultZip } from "./vault-transfer-zip";
 import type { VaultAttachment, VaultCipher } from "./vault-types";
+import { makeV2AccountKey } from "./vault-v2-crypto";
 
-vi.mock("./vault-attachments", () => ({ downloadVaultAttachment: vi.fn() }));
+const api = vi.hoisted(() => ({
+  createAttachmentApi: vi.fn(),
+  uploadAttachmentApi: vi.fn(),
+}));
+
+vi.mock("./api-vault", () => api);
+vi.mock("./vault-attachments", async (original) => ({
+  ...(await original<typeof import("./vault-attachments")>()),
+  downloadVaultAttachment: vi.fn(),
+}));
 
 function cipher(overrides: Partial<VaultCipher>): VaultCipher {
   return {
@@ -69,6 +85,43 @@ describe("vault ZIP transfer", () => {
     const [file] = result.attachments.get(result.document.items[1]) ?? [];
     expect(file.name).toBe("recovery.txt");
     expect(await file.text()).toBe("test attachment");
+  });
+
+  it("uploads and reads an imported ZIP attachment using the V2 item key", async () => {
+    const key = makeV2AccountKey();
+    const { document, attachments } = await readVaultZip(
+      officialZip(["Router/setup"]),
+    );
+    const payload = await encryptTransferDocument(document, key);
+    const [file] = attachments.get(document.items[0])!;
+    const imported = cipher({
+      id: "imported-item",
+      key: payload.ciphers[0].key ?? null,
+      data: payload.ciphers[0].data ?? null,
+    });
+    api.createAttachmentApi.mockResolvedValueOnce({
+      attachmentId: "attachment-id",
+      url: "/upload",
+    });
+    await uploadVaultAttachment(imported, file, key);
+    const [id, metadata] = api.createAttachmentApi.mock.calls[0];
+    expect(id).toBe(imported.id);
+    expect(metadata.fileName).not.toContain(file.name);
+    const [url, bytes] = api.uploadAttachmentApi.mock.calls[0];
+    expect(url).toBe("/upload");
+
+    const opened = await decryptSealedCipher(
+      cipher({
+        ...imported,
+        attachments: [{ ...attachment("attachment-id"), ...metadata }],
+      }),
+      key,
+    );
+    const [openedFile] = opened.attachments!;
+    expect(openedFile.fileName).toBe("recovery.txt");
+    expect(await decryptAttachmentFile(bytes, openedFile._keys)).toEqual(
+      strToU8("test attachment"),
+    );
   });
 
   it("rejects a name collision in an official archive without an attachment map", async () => {

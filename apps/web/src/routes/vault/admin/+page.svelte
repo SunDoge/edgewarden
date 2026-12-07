@@ -25,6 +25,7 @@
   import { Switch } from "#lib/components/ui/switch/index.js";
   import * as Table from "#lib/components/ui/table/index.js";
   import * as Tabs from "#lib/components/ui/tabs/index.js";
+  import CloudflareConfiguration from "#lib/components/settings/CloudflareConfiguration.svelte";
   import { searchAdminUsers } from "#lib/services/admin-search.ts";
   import {
     createAdminInviteApi,
@@ -33,10 +34,12 @@
     getAdminPushRelayStatusApi,
     getAdminEmailSettingsApi,
     getAdminRegistrationPolicyApi,
+    getAdminV2AutoUpgradeApi,
     listAdminInvitesApi,
     listAdminUsersApi,
     setAdminUserStatusApi,
     updateAdminRegistrationPolicyApi,
+    updateAdminV2AutoUpgradeApi,
     updateAdminEmailSettingsApi,
     updateAdminPushRelaySettingsApi,
     testAdminEmailSettingsApi,
@@ -47,6 +50,19 @@
   import VaultPageShell from "#lib/components/vault/VaultPageShell.svelte";
   import type { AdminInvite, AdminUser } from "#lib/services/admin-types.ts";
   import type { AdminEmailSettings, AdminPushRelayStatus } from "#lib/services/api-admin.ts";
+
+  const emailOverrideKeys: Record<string, string> = {
+    from: "EMAIL_FROM",
+    provider: "EMAIL_PROVIDER",
+    replyTo: "EMAIL_REPLY_TO",
+    privacyMode: "EMAIL_PRIVACY_MODE",
+    resendApiKey: "RESEND_API_KEY",
+  };
+  const pushOverrideKeys: Record<string, string> = {
+    region: "PUSH_REGION",
+    installationId: "PUSH_INSTALLATION_ID",
+    installationKey: "PUSH_INSTALLATION_KEY",
+  };
 
   let users = $state<AdminUser[]>([]);
   let invites = $state<AdminInvite[]>([]);
@@ -63,6 +79,7 @@
   let error = $state<string | null>(null);
   let signupsAllowed = $state(false);
   let invitationsAllowed = $state(true);
+  let v2Upgrade = $state<{ enabled: boolean } | null>(null);
   let pushRelay = $state<AdminPushRelayStatus | null>(null);
   let pushInstallationId = $state("");
   let pushInstallationKey = $state("");
@@ -79,12 +96,13 @@
     busy = "refresh";
     error = null;
     try {
-      const [nextUsers, nextInvites, policy, nextPushRelay, nextEmailSettings] = await Promise.all([
+      const [nextUsers, nextInvites, policy, nextPushRelay, nextEmailSettings, nextV2Upgrade] = await Promise.all([
         listAdminUsersApi().then((r) => r.data),
         listAdminInvitesApi().then((r) => r.data),
         getAdminRegistrationPolicyApi(),
         getAdminPushRelayStatusApi(),
         getAdminEmailSettingsApi(),
+        getAdminV2AutoUpgradeApi(),
       ]);
       users = nextUsers;
       invites = nextInvites;
@@ -92,6 +110,7 @@
       invitationsAllowed = policy.invitationsAllowed;
       pushRelay = nextPushRelay;
       emailSettings = nextEmailSettings;
+      v2Upgrade = nextV2Upgrade;
     } catch (reason) {
       error = reason instanceof Error ? reason.message : String(reason);
     } finally {
@@ -155,6 +174,12 @@
     );
   }
 
+  function saveV2AutoUpgrade() {
+    if (!v2Upgrade) return;
+    const { enabled } = v2Upgrade;
+    requestConfirmation("v2-upgrade", (hash) => updateAdminV2AutoUpgradeApi(hash, enabled));
+  }
+
   function saveEmailSettings() {
     if (!emailSettings) return;
     requestConfirmation("email-settings", async (hash) => {
@@ -164,6 +189,7 @@
         from: emailSettings!.from,
         replyTo: emailSettings!.replyTo,
         privacyMode: emailSettings!.privacyMode,
+        newDeviceVerification: emailSettings!.newDeviceVerification,
         resendApiKey: resendApiKey || undefined,
         clearResendApiKey,
       });
@@ -216,22 +242,29 @@
   title={m.nav_users()}
   description={m.ui_sensitive_administrative_actions_require_your_master_password_again()}
 >
-  {#snippet actions()}<Button variant="outline" onclick={refresh} disabled={busy !== null}
-      ><RefreshCw data-icon="inline-start" />{m.ui_refresh()}</Button
-    >{/snippet}
-  {#if error}<Alert.Root variant="destructive"
-      ><ShieldAlert /><Alert.Title>{m.ui_administrative_action_failed()}</Alert.Title
-      ><Alert.Description>{error}</Alert.Description></Alert.Root
-    >{/if}
+  {#snippet actions()}<Button variant="outline" onclick={refresh} disabled={busy !== null}>
+      <RefreshCw data-icon="inline-start" />{m.ui_refresh()}
+    </Button>{/snippet}
+  {#if error}<Alert.Root variant="destructive">
+      <ShieldAlert /><Alert.Title>
+        {m.ui_administrative_action_failed()}
+      </Alert.Title><Alert.Description>{error}</Alert.Description>
+    </Alert.Root>{/if}
 
   <Tabs.Root value="users" class="flex flex-col gap-4">
-    <Tabs.List class="grid h-auto w-full grid-cols-2 sm:grid-cols-4"
-      ><Tabs.Trigger value="users">{m.ui_users()}</Tabs.Trigger><Tabs.Trigger value="registration"
-        >{m.ui_registration_and_invitations()}</Tabs.Trigger
-      ><Tabs.Trigger value="email">{m.ui_email_2()}</Tabs.Trigger><Tabs.Trigger value="operations"
-        >{m.ui_service_status()}</Tabs.Trigger
-      ></Tabs.List
-    >
+    <Tabs.List class="grid h-auto w-full grid-cols-2 sm:grid-cols-3 lg:grid-cols-5">
+      <Tabs.Trigger value="users">{m.ui_users()}</Tabs.Trigger><Tabs.Trigger value="registration">
+        {m.ui_registration_and_invitations()}
+      </Tabs.Trigger><Tabs.Trigger value="email">{m.ui_email_2()}</Tabs.Trigger><Tabs.Trigger
+        value="operations"
+      >
+        {m.ui_service_status()}
+      </Tabs.Trigger>
+      <Tabs.Trigger value="cloudflare">Cloudflare</Tabs.Trigger>
+    </Tabs.List>
+    <Tabs.Content value="cloudflare" class="mt-0">
+      <CloudflareConfiguration />
+    </Tabs.Content>
     <Tabs.Content value="registration" class="mt-0 flex flex-col gap-6">
       <section class="rounded-lg border bg-card p-4">
         <div class="flex flex-col gap-4">
@@ -241,33 +274,39 @@
               {m.ui_changes_are_saved_immediately_and_override_deployment_defaults()}
             </p>
           </div>
-          <Field.Group
-            ><Field.Field orientation="horizontal"
-              ><Field.Content
-                ><Field.Label for="public-signups">{m.ui_allow_public_registration()}</Field.Label
-                ><Field.Description
-                  >{m.ui_new_accounts_can_register_without_an_invitation()}</Field.Description
-                ></Field.Content
-              ><Switch
+          <Field.Group>
+            <Field.Field orientation="horizontal">
+              <Field.Content>
+                <Field.Label for="public-signups">
+                  {m.ui_allow_public_registration()}
+                </Field.Label><Field.Description>
+                  {m.ui_new_accounts_can_register_without_an_invitation()}
+                </Field.Description>
+              </Field.Content><Switch
                 id="public-signups"
                 bind:checked={signupsAllowed}
                 disabled={busy !== null}
-              /></Field.Field
-            ><Field.Field orientation="horizontal"
-              ><Field.Content
-                ><Field.Label for="invite-signups">{m.ui_allow_invited_registrations()}</Field.Label
-                ><Field.Description
-                  >{m.ui_when_disabled_existing_invitation_codes_cannot_be_used_either()}</Field.Description
-                ></Field.Content
-              ><Switch
+              />
+            </Field.Field><Field.Field orientation="horizontal">
+              <Field.Content>
+                <Field.Label for="invite-signups">
+                  {m.ui_allow_invited_registrations()}
+                </Field.Label><Field.Description>
+                  {m.ui_when_disabled_existing_invitation_codes_cannot_be_used_either()}
+                </Field.Description>
+              </Field.Content><Switch
                 id="invite-signups"
                 bind:checked={invitationsAllowed}
                 disabled={busy !== null}
-              /></Field.Field
-            ></Field.Group
-          ><Button class="self-start" onclick={saveRegistrationPolicy} disabled={busy !== null}
-            >{m.ui_save_registration_policy()}</Button
+              />
+            </Field.Field>
+          </Field.Group><Button
+            class="self-start"
+            onclick={saveRegistrationPolicy}
+            disabled={busy !== null}
           >
+            {m.ui_save_registration_policy()}
+          </Button>
         </div>
       </section>
 
@@ -282,63 +321,72 @@
             </p>
           </div>
           <div class="grid items-end gap-2 sm:grid-cols-[1fr_7rem_auto]">
-            <Field.Field
-              ><Field.Label for="invite-email">{m.ui_invitee_email()}</Field.Label><Input
+            <Field.Field>
+              <Field.Label for="invite-email">{m.ui_invitee_email()}</Field.Label><Input
                 id="invite-email"
                 type="email"
                 bind:value={inviteEmail}
                 placeholder="name@example.com"
                 required
-              /></Field.Field
-            ><Field.Field
-              ><Field.Label for="invite-hours">{m.ui_valid_for_hours()}</Field.Label><Input
+              />
+            </Field.Field><Field.Field>
+              <Field.Label for="invite-hours">{m.ui_valid_for_hours()}</Field.Label><Input
                 id="invite-hours"
                 type="number"
                 min="1"
                 max="720"
                 bind:value={expiresInHours}
-              /></Field.Field
-            ><Button onclick={createInvite} disabled={busy !== null || !inviteEmail.trim()}
-              >{m.ui_create_and_copy()}</Button
+              />
+            </Field.Field><Button
+              onclick={createInvite}
+              disabled={busy !== null || !inviteEmail.trim()}
             >
+              {m.ui_create_and_copy()}
+            </Button>
           </div>
         </header>
         <div class="overflow-x-auto">
-          <Table.Root
-            ><Table.Header
-              ><Table.Row
-                ><Table.Head>{m.ui_email_2()}</Table.Head><Table.Head>{m.ui_status()}</Table.Head
-                ><Table.Head>{m.ui_expires()}</Table.Head><Table.Head
-                  >{m.ui_registration_link()}</Table.Head
-                ><Table.Head class="text-end">{m.ui_actions()}</Table.Head></Table.Row
-              ></Table.Header
-            ><Table.Body
-              >{#each invites as invite (invite.code)}<Table.Row
-                  ><Table.Cell>{invite.email}</Table.Cell><Table.Cell
-                    ><Badge variant={invite.status === "active" ? "secondary" : "outline"}
-                      >{invite.status}</Badge
-                    ></Table.Cell
-                  ><Table.Cell>{formatDateTime(invite.expiresAt)}</Table.Cell><Table.Cell
-                    ><Button
+          <Table.Root>
+            <Table.Header>
+              <Table.Row>
+                <Table.Head>{m.ui_email_2()}</Table.Head><Table.Head>
+                  {m.ui_status()}
+                </Table.Head><Table.Head>{m.ui_expires()}</Table.Head><Table.Head>
+                  {m.ui_registration_link()}
+                </Table.Head><Table.Head class="text-end">{m.ui_actions()}</Table.Head>
+              </Table.Row>
+            </Table.Header><Table.Body>
+              {#each invites as invite (invite.code)}<Table.Row>
+                  <Table.Cell>{invite.email}</Table.Cell><Table.Cell>
+                    <Badge variant={invite.status === "active" ? "secondary" : "outline"}>
+                      {invite.status}
+                    </Badge>
+                  </Table.Cell><Table.Cell>
+                    {formatDateTime(invite.expiresAt)}
+                  </Table.Cell><Table.Cell>
+                    <Button
                       size="sm"
                       variant="ghost"
                       onclick={() => navigator.clipboard.writeText(invite.inviteLink)}
-                      ><Copy data-icon="inline-start" />{m.ui_copy()}</Button
-                    ></Table.Cell
-                  ><Table.Cell class="text-end"
-                    ><Button
+                    >
+                      <Copy data-icon="inline-start" />{m.ui_copy()}
+                    </Button>
+                  </Table.Cell><Table.Cell class="text-end">
+                    <Button
                       size="sm"
                       variant="destructive"
                       disabled={busy !== null}
                       onclick={() =>
                         requestConfirmation(`invite-${invite.code}`, (hash) =>
                           deleteAdminInviteApi(invite.code, hash),
-                        )}><Trash2 data-icon="inline-start" />{m.ui_delete()}</Button
-                    ></Table.Cell
-                  ></Table.Row
-                >{/each}</Table.Body
-            ></Table.Root
-          >
+                        )}
+                    >
+                      <Trash2 data-icon="inline-start" />{m.ui_delete()}
+                    </Button>
+                  </Table.Cell>
+                </Table.Row>{/each}
+            </Table.Body>
+          </Table.Root>
         </div>
       </section>
     </Tabs.Content>
@@ -354,25 +402,40 @@
                   {m.ui_email_settings_description()}
                 </p>
               </div>
-              <Badge variant={emailSettings.activeProvider ? "secondary" : "outline"}
-                >{emailSettings.activeProvider ?? m.ui_off()}</Badge
-              >
+              <Badge variant={emailSettings.activeProvider ? "secondary" : "outline"}>
+                {emailSettings.activeProvider ?? m.ui_off()}
+              </Badge>
             </div>
             {#if emailSettings.environmentOverrides.length}
               <Alert.Root>
                 <ShieldAlert /><Alert.Title>{m.ui_environment_overrides_active()}</Alert.Title>
-                <Alert.Description
-                  >{emailSettings.environmentOverrides.join(", ")}</Alert.Description
-                >
+                <Alert.Description class="font-mono break-all">
+                  {emailSettings.environmentOverrides
+                    .map((field) => emailOverrideKeys[field] ?? field)
+                    .join(", ")}
+                </Alert.Description>
               </Alert.Root>
             {/if}
             <Field.Group class="grid gap-4 md:grid-cols-2">
               <Field.Field orientation="horizontal" class="md:col-span-2">
-                <Field.Content
-                  ><Field.Label for="email-enabled">{m.ui_enable_email()}</Field.Label
-                  ></Field.Content
-                >
+                <Field.Content>
+                  <Field.Label for="email-enabled">{m.ui_enable_email()}</Field.Label>
+                </Field.Content>
                 <Switch id="email-enabled" bind:checked={emailSettings.enabled} />
+              </Field.Field>
+              <Field.Field orientation="horizontal" class="md:col-span-2">
+                <Field.Content>
+                  <Field.Label for="email-verify-new-devices">
+                    {m.ui_new_device_verification()}
+                  </Field.Label>
+                  <Field.Description>
+                    {m.ui_new_device_verification_description()}
+                  </Field.Description>
+                </Field.Content>
+                <Switch
+                  id="email-verify-new-devices"
+                  bind:checked={emailSettings.newDeviceVerification}
+                />
               </Field.Field>
               <Field.Field>
                 <Field.Label>{m.ui_provider()}</Field.Label>
@@ -383,11 +446,11 @@
                     (emailSettings!.provider = value as AdminEmailSettings["provider"])}
                 >
                   <Select.Trigger class="w-full">{emailSettings.provider}</Select.Trigger>
-                  <Select.Content
-                    ><Select.Item value="auto">auto</Select.Item><Select.Item value="cloudflare"
-                      >Cloudflare</Select.Item
-                    ><Select.Item value="resend">Resend</Select.Item></Select.Content
-                  >
+                  <Select.Content>
+                    <Select.Item value="auto">auto</Select.Item><Select.Item value="cloudflare">
+                      Cloudflare
+                    </Select.Item><Select.Item value="resend">Resend</Select.Item>
+                  </Select.Content>
                 </Select.Root>
               </Field.Field>
               <Field.Field>
@@ -399,11 +462,11 @@
                     (emailSettings!.privacyMode = value as AdminEmailSettings["privacyMode"])}
                 >
                   <Select.Trigger class="w-full">{emailSettings.privacyMode}</Select.Trigger>
-                  <Select.Content
-                    ><Select.Item value="minimal">minimal</Select.Item><Select.Item value="detailed"
-                      >detailed</Select.Item
-                    ></Select.Content
-                  >
+                  <Select.Content>
+                    <Select.Item value="minimal">minimal</Select.Item><Select.Item value="detailed">
+                      detailed
+                    </Select.Item>
+                  </Select.Content>
                 </Select.Root>
               </Field.Field>
               <Field.Field>
@@ -435,24 +498,25 @@
                 />
               </Field.Field>
               <Field.Field orientation="horizontal" class="md:col-span-2">
-                <Field.Content
-                  ><Field.Label for="clear-resend-key"
-                    >{m.ui_remove_stored_resend_key()}</Field.Label
-                  ></Field.Content
-                >
+                <Field.Content>
+                  <Field.Label for="clear-resend-key">
+                    {m.ui_remove_stored_resend_key()}
+                  </Field.Label>
+                </Field.Content>
                 <Switch id="clear-resend-key" bind:checked={clearResendApiKey} />
               </Field.Field>
             </Field.Group>
             <div class="flex flex-wrap gap-2">
-              <Button onclick={saveEmailSettings} disabled={busy !== null}
-                >{m.ui_save_email_settings()}</Button
-              >
+              <Button onclick={saveEmailSettings} disabled={busy !== null}>
+                {m.ui_save_email_settings()}
+              </Button>
               <Button
                 variant="outline"
                 onclick={sendTestEmail}
                 disabled={busy !== null || !emailSettings.activeProvider}
-                >{m.ui_send_test_to_my_account()}</Button
               >
+                {m.ui_send_test_to_my_account()}
+              </Button>
             </div>
           </div>
         {:else}
@@ -461,14 +525,14 @@
       </section>
     </Tabs.Content>
 
-    <Tabs.Content value="operations" class="mt-0">
+    <Tabs.Content value="operations" class="mt-0 flex flex-col gap-6">
       <Card.Root>
         <Card.Header>
           <Card.Title class="flex items-center justify-between gap-3">
             {m.ui_mobile_push_relay()}
-            <Badge variant={pushRelay?.enabled ? "secondary" : "outline"}
-              >{pushRelay?.enabled ? m.ui_on() : m.ui_off()}</Badge
-            >
+            <Badge variant={pushRelay?.enabled ? "secondary" : "outline"}>
+              {pushRelay?.enabled ? m.ui_on() : m.ui_off()}
+            </Badge>
           </Card.Title>
           <Card.Description>
             {m.ui_background_sync_and_device_login_approval_notifications_for_bitwarden_android_an()}
@@ -479,7 +543,11 @@
             {#if pushRelay.environmentOverrides.length}
               <Alert.Root>
                 <ShieldAlert /><Alert.Title>{m.ui_environment_overrides_active()}</Alert.Title>
-                <Alert.Description>{pushRelay.environmentOverrides.join(", ")}</Alert.Description>
+                <Alert.Description class="font-mono break-all">
+                  {pushRelay.environmentOverrides
+                    .map((field) => pushOverrideKeys[field] ?? field)
+                    .join(", ")}
+                </Alert.Description>
               </Alert.Root>
             {/if}
             <Field.Group class="grid gap-4 md:grid-cols-2">
@@ -549,20 +617,40 @@
             {/if}
           </Card.Content>
           <Card.Footer class="flex-wrap gap-2">
-            <Button onclick={savePushRelaySettings} disabled={busy !== null}
-              >{m.ui_save_push_relay_settings()}</Button
-            >
+            <Button onclick={savePushRelaySettings} disabled={busy !== null}>
+              {m.ui_save_push_relay_settings()}
+            </Button>
             <Button
               variant="outline"
               onclick={testPushRelaySettings}
               disabled={busy !== null || !pushRelay.enabled}
-              >{m.ui_test_push_relay_connection()}</Button
             >
+              {m.ui_test_push_relay_connection()}
+            </Button>
           </Card.Footer>
         {:else}
           <Card.Content>
             <p class="text-sm text-muted-foreground">{m.ui_loading_push_relay_status()}</p>
           </Card.Content>
+        {/if}
+      </Card.Root>
+      <Card.Root>
+        <Card.Header>
+          <Card.Title>{m.ui_v2_auto_upgrade()}</Card.Title>
+          <Card.Description>{m.ui_v2_auto_upgrade_description()}</Card.Description>
+        </Card.Header>
+        {#if v2Upgrade}
+          <Card.Content>
+            <Field.Field orientation="horizontal">
+              <Field.Content>
+                <Field.Label for="v2-auto-upgrade">{m.ui_v2_auto_upgrade_enabled()}</Field.Label>
+              </Field.Content>
+              <Switch id="v2-auto-upgrade" bind:checked={v2Upgrade.enabled} disabled={busy !== null} />
+            </Field.Field>
+          </Card.Content>
+          <Card.Footer>
+            <Button onclick={saveV2AutoUpgrade} disabled={busy !== null}>{m.ui_save()}</Button>
+          </Card.Footer>
         {/if}
       </Card.Root>
     </Tabs.Content>
@@ -598,27 +686,30 @@
           </div>
         </header>
         <div class="overflow-x-auto">
-          <Table.Root
-            ><Table.Header
-              ><Table.Row
-                ><Table.Head>{m.ui_account()}</Table.Head><Table.Head>{m.ui_role()}</Table.Head
-                ><Table.Head>{m.ui_status()}</Table.Head><Table.Head
-                  >{m.ui_two_step_login()}</Table.Head
-                ><Table.Head class="text-end">{m.ui_actions()}</Table.Head></Table.Row
-              ></Table.Header
-            ><Table.Body
-              >{#each filteredUsers as user (user.id)}<Table.Row
-                  ><Table.Cell
-                    ><p class="font-medium">{user.name || m.ui_untitled()}</p>
-                    <p class="text-xs text-muted-foreground">{user.email}</p></Table.Cell
-                  ><Table.Cell><Badge variant="outline">{user.role}</Badge></Table.Cell><Table.Cell
-                    ><Badge variant={user.status === "active" ? "secondary" : "destructive"}
-                      >{user.status}</Badge
-                    ></Table.Cell
-                  ><Table.Cell
-                    >{user.twoFactorEnabled ? m.ui_enabled() : m.ui_not_enabled()}</Table.Cell
-                  ><Table.Cell class="text-end"
-                    ><div class="flex justify-end gap-2">
+          <Table.Root>
+            <Table.Header>
+              <Table.Row>
+                <Table.Head>{m.ui_account()}</Table.Head><Table.Head>
+                  {m.ui_role()}
+                </Table.Head><Table.Head>{m.ui_status()}</Table.Head><Table.Head>
+                  {m.ui_two_step_login()}
+                </Table.Head><Table.Head class="text-end">{m.ui_actions()}</Table.Head>
+              </Table.Row>
+            </Table.Header><Table.Body>
+              {#each filteredUsers as user (user.id)}<Table.Row>
+                  <Table.Cell>
+                    <p class="font-medium">{user.name || m.ui_untitled()}</p>
+                    <p class="text-xs text-muted-foreground">{user.email}</p>
+                  </Table.Cell><Table.Cell>
+                    <Badge variant="outline">{user.role}</Badge>
+                  </Table.Cell><Table.Cell>
+                    <Badge variant={user.status === "active" ? "secondary" : "destructive"}>
+                      {user.status}
+                    </Badge>
+                  </Table.Cell><Table.Cell>
+                    {user.twoFactorEnabled ? m.ui_enabled() : m.ui_not_enabled()}
+                  </Table.Cell><Table.Cell class="text-end">
+                    <div class="flex justify-end gap-2">
                       <Button
                         size="sm"
                         variant="outline"
@@ -630,23 +721,26 @@
                               user.status === "active" ? "banned" : "active",
                               hash,
                             ),
-                          )}>{user.status === "active" ? m.ui_suspend() : m.ui_enable()}</Button
-                      ><Button
+                          )}
+                      >
+                        {user.status === "active" ? m.ui_suspend() : m.ui_enable()}
+                      </Button><Button
                         size="sm"
                         variant="destructive"
                         disabled={busy !== null || user.id === vault.profile?.id}
                         onclick={() => (deleteUser = user)}
-                        ><Trash2 data-icon="inline-start" />{m.ui_delete()}</Button
                       >
-                    </div></Table.Cell
-                  ></Table.Row
-                >{:else}<Table.Row
-                  ><Table.Cell colspan={5} class="h-24 text-center text-muted-foreground"
-                    >{m.ui_no_matching_users()}</Table.Cell
-                  ></Table.Row
-                >{/each}</Table.Body
-            ></Table.Root
-          >
+                        <Trash2 data-icon="inline-start" />{m.ui_delete()}
+                      </Button>
+                    </div>
+                  </Table.Cell>
+                </Table.Row>{:else}<Table.Row>
+                  <Table.Cell colspan={5} class="h-24 text-center text-muted-foreground">
+                    {m.ui_no_matching_users()}
+                  </Table.Cell>
+                </Table.Row>{/each}
+            </Table.Body>
+          </Table.Root>
         </div>
       </section>
     </Tabs.Content>
@@ -718,19 +812,23 @@
   onOpenChange={(open) => {
     if (!open) deleteUser = null;
   }}
-  ><AlertDialog.Content
-    ><AlertDialog.Header
-      ><AlertDialog.Title>{m.ui_permanently_delete_user()}</AlertDialog.Title
-      ><AlertDialog.Description
-        >{m.ui_permanently_delete_value_and_all_their_vault_data_devices_and_sessions_this_cann({
-          value0: deleteUser?.email ?? "",
-        })}</AlertDialog.Description
-      ></AlertDialog.Header
-    ><AlertDialog.Footer
-      ><AlertDialog.Cancel>{m.login_cancel()}</AlertDialog.Cancel><AlertDialog.Action
-        class="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-        onclick={confirmDeleteUser}>{m.ui_confirm_deletion()}</AlertDialog.Action
-      ></AlertDialog.Footer
-    ></AlertDialog.Content
-  ></AlertDialog.Root
 >
+  <AlertDialog.Content>
+    <AlertDialog.Header>
+      <AlertDialog.Title>
+        {m.ui_permanently_delete_user()}
+      </AlertDialog.Title><AlertDialog.Description>
+        {m.ui_permanently_delete_value_and_all_their_vault_data_devices_and_sessions_this_cann({
+          value0: deleteUser?.email ?? "",
+        })}
+      </AlertDialog.Description>
+    </AlertDialog.Header><AlertDialog.Footer>
+      <AlertDialog.Cancel>{m.login_cancel()}</AlertDialog.Cancel><AlertDialog.Action
+        class="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+        onclick={confirmDeleteUser}
+      >
+        {m.ui_confirm_deletion()}
+      </AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
+</AlertDialog.Root>

@@ -1,3 +1,4 @@
+import { matchesAccountCiphertextFormat } from "../utils/user-decryption";
 import { vValidator } from "@hono/valibot-validator";
 import { LIMITS } from "../config";
 import { factory } from "../http/factory";
@@ -10,8 +11,12 @@ import {
   putBlobObject,
 } from "../services/blob-store";
 import { executeBatch, revisionQuery } from "../services/db/batch";
-import { publishSendFileObject } from "../services/sends/file-storage";
+import {
+  isSendFilePublished,
+  publishSendFileObject,
+} from "../services/sends/file-storage";
 import { setSendPassword } from "../services/sends/password";
+import { sendEmailVerificationEnabled } from "../services/sends/recipient-codes";
 import {
   parseDateSeconds,
   parseInteger,
@@ -35,7 +40,7 @@ export const createFileSend = factory.createHandlers(
     }
 
     const fileLength = parseInteger(body.fileLength ?? body.FileLength);
-    if (fileLength === null || fileLength < 0) {
+    if (fileLength === null || fileLength < 1) {
       return errorResponse("Invalid send length", 400);
     }
     const maxFileSize = getBlobStorageMaxBytes(
@@ -51,6 +56,8 @@ export const createFileSend = factory.createHandlers(
     if (!name || !key) {
       return errorResponse("Name and Key are required", 400);
     }
+    if (!matchesAccountCiphertextFormat(user, key))
+      return errorResponse("Invalid Send key encryption format", 422);
 
     const deletionDate = parseDateSeconds(
       body.deletionDate ?? body.DeletionDate,
@@ -71,6 +78,7 @@ export const createFileSend = factory.createHandlers(
       sizeName:
         fileRaw.sizeName || `${(fileLength / 1024 / 1024).toFixed(2)} MB`,
       fileName: fileRaw.fileName || name,
+      validated: false,
     };
 
     const maxAccess = parseInteger(body.maxAccessCount ?? body.MaxAccessCount);
@@ -82,6 +90,8 @@ export const createFileSend = factory.createHandlers(
     const notes = body.notes ?? body.Notes ?? null;
     const password = body.password ?? body.Password ?? null;
     const authType = parseInteger(body.authType ?? body.AuthType) ?? 2;
+    if (authType === 0 && !(await sendEmailVerificationEnabled(db, c.env)))
+      return errorResponse("Send email verification is unavailable.", 400);
 
     const ts = now();
     const sendId = crypto.randomUUID();
@@ -136,6 +146,9 @@ export const getSendFileUpload = factory.createHandlers(async (c) => {
   const send = c.get("send");
   const fileId = c.get("sendFileId");
 
+  if (await isSendFilePublished(c.env, send, fileId))
+    return errorResponse("Send file not found", 404);
+
   return c.json({
     fileUploadType: 0,
     object: "send-fileUpload",
@@ -145,9 +158,10 @@ export const getSendFileUpload = factory.createHandlers(async (c) => {
 });
 
 export const uploadSendFile = factory.createHandlers(async (c) => {
-  const user = c.get("user");
   const send = c.get("send");
   const fileId = c.get("sendFileId");
+  if (await isSendFilePublished(c.env, send, fileId))
+    return errorResponse("File has already been uploaded.", 400);
   const maxFileSize = getBlobStorageMaxBytes(
     c.env,
     LIMITS.send.maxFileSizeBytes,
@@ -166,15 +180,21 @@ export const uploadSendFile = factory.createHandlers(async (c) => {
       contentType: upload.contentType,
       customMetadata: { sendId: send.id, fileId },
     });
-    const publication = await publishSendFileObject(c.env.DB, {
-      sendId: send.id,
-      userId: user.id,
-      fileId,
-      storageKey: candidateKey,
-      expectedStorageKey: send.storage_key,
-    });
+    const publication = await publishSendFileObject(
+      c.get("db"),
+      c.get("dbDialect"),
+      {
+        sendId: send.id,
+        session: c.get("payload"),
+        fileId,
+        storageKey: candidateKey,
+        expectedStorageKey: send.storage_key,
+      },
+    );
     if (publication !== "published") {
       await discardUnpublishedBlob(c.env, candidateKey);
+      if (publication === "unauthorized")
+        return errorResponse("Unauthorized", 401);
       return publication === "conflict"
         ? errorResponse("Send file changed during upload.", 409)
         : errorResponse("Send not found. Unable to save the file.", 404);

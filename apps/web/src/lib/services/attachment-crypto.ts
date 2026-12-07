@@ -47,8 +47,8 @@ export async function prepareAttachment(
     metadata: {
       fileName: await encryptBw(
         new TextEncoder().encode(file.name),
-        keys.enc,
-        keys.mac,
+        itemKeys.enc,
+        itemKeys.mac,
       ),
       key: await encryptBw(raw, itemKeys.enc, itemKeys.mac),
       fileSize: encryptedData.byteLength,
@@ -63,14 +63,28 @@ export async function decryptAttachmentMetadata(
   userEnc: Uint8Array,
   userMac: Uint8Array,
 ): Promise<AttachmentResponse & { _keys: AttachmentKeys }> {
+  return decryptAttachmentWithItemKey(
+    attachment,
+    await cipherKeys(cipher, userEnc, userMac),
+  );
+}
+
+export async function decryptAttachmentWithItemKey<
+  T extends Pick<AttachmentResponse, "fileName" | "key">,
+>(
+  attachment: T,
+  itemKeys: AttachmentKeys,
+): Promise<T & { _keys: AttachmentKeys }> {
   if (!attachment.key)
     throw new Error(m.ui_attachment_encryption_key_is_missing());
-  const itemKeys = await cipherKeys(cipher, userEnc, userMac);
   const raw = await decryptBw(attachment.key, itemKeys.enc, itemKeys.mac);
   if (raw.length !== 64) throw new Error(m.ui_invalid_attachment_key_length());
   const keys = { enc: raw.slice(0, 32), mac: raw.slice(32, 64) };
   const fileName = new TextDecoder().decode(
-    await decryptBw(attachment.fileName, keys.enc, keys.mac),
+    await decryptBw(attachment.fileName, itemKeys.enc, itemKeys.mac).catch(() =>
+      // Older Edgewarden Web uploads used the file-content key for the name.
+      decryptBw(attachment.fileName, keys.enc, keys.mac),
+    ),
   );
   return { ...attachment, fileName, _keys: keys };
 }

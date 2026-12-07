@@ -20,6 +20,12 @@ export const authMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
   }
   c.set("user", ctx.user);
   c.set("payload", ctx.payload);
+  c.get("dbDialect").guardAccountKeyWrites(
+    ctx.user.id,
+    ctx.user.user_key_id,
+    ctx.user.security_stamp,
+    ctx.user.account_key_rotation_id,
+  );
   await next();
 };
 

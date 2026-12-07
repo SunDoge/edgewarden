@@ -29,7 +29,7 @@ describe("Send action validation", () => {
       ...createSendEditorDraft(),
       name: "Secret",
       textContent: "content",
-      protectWithPassword: true,
+      accessMode: "password" as const,
     };
     expect(() => validateSendDraft(form, true)).toThrow(
       "Enter an access password",

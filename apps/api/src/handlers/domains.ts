@@ -50,6 +50,9 @@ export const getDomains = factory.createHandlers(async (c) => {
       equivalentDomains,
       customEquivalentDomains,
       excludedGlobalEquivalentDomains,
+      {
+        omitExcludedGlobals: c.req.query("excluded")?.toLowerCase() === "false",
+      },
     ),
   );
 });

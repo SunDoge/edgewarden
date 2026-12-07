@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { strFromU8, unzipSync } from "fflate";
+import {
+  deriveMasterKey,
+  deriveMasterPasswordHash,
+} from "../apps/web/src/lib/services/crypto.ts";
 
 const server = process.env.BW_SERVER;
 const email = process.env.BW_EMAIL;
@@ -30,6 +34,7 @@ type BwOptions = {
   quiet?: boolean;
   appDataDirectory?: string;
   expectFailure?: boolean;
+  apiKey?: { clientId: string; clientSecret: string };
 };
 
 type BwItem = {
@@ -37,6 +42,7 @@ type BwItem = {
   name?: string;
   folderId?: string | null;
   favorite?: boolean;
+  reprompt?: number;
   notes?: string | null;
   login?: {
     username?: string;
@@ -52,6 +58,7 @@ type BwItem = {
 
 type BwSend = {
   id: string;
+  accessCount?: number;
   accessId?: string;
   accessUrl?: string;
   url?: string;
@@ -87,6 +94,12 @@ async function bw(args: string[], options: BwOptions = {}): Promise<string> {
         BW_SEND_PASSWORD: "edgewarden-send-password",
         BW_SESSION: options.session ?? "",
         BW_NOINTERACTION: "true",
+        ...(options.apiKey
+          ? {
+              BW_CLIENTID: options.apiKey.clientId,
+              BW_CLIENTSECRET: options.apiKey.clientSecret,
+            }
+          : {}),
       },
       maxBuffer: 10 * 1024 * 1024,
       timeout: 60_000,
@@ -147,6 +160,358 @@ async function sync(
   });
 }
 
+async function verifyPortableExport(server: string, importEmail: string) {
+  assert(
+    new URL(server).hostname === "127.0.0.1",
+    "Export testing requires an isolated local fixture",
+  );
+  assert(importEmail !== email, "Export testing requires a separate account");
+  step("验证官方 CLI 的 JSON 迁移");
+  const name = `Portable export ${crypto.randomUUID()}`;
+  const folderName = `Migration folder ${crypto.randomUUID()}`;
+  const folder = await json<{ id: string }>(
+    ["create", "folder", encode({ name: folderName })],
+    { session },
+  );
+  folderIds.add(folder.id);
+  const passwordMarker = crypto.randomUUID();
+  const item = await createItem({
+    type: 1,
+    name,
+    folderId: folder.id,
+    favorite: true,
+    reprompt: 1,
+    notes: "Portable export note",
+    fields: [{ type: 0, name: "project", value: "edgewarden" }],
+    login: {
+      username: "migration-fixture",
+      password: passwordMarker,
+      totp: "JBSWY3DPEHPK3PXP",
+      uris: [{ uri: "https://example.com", match: 3 }],
+    },
+  });
+  const plainPath = join(appDataDirectory, "portable.json");
+  const protectedPath = join(appDataDirectory, "portable-encrypted.json");
+  const restrictedPath = join(appDataDirectory, "account-restricted.json");
+  const passwordPath = join(appDataDirectory, "export-password");
+  const exportPassword = crypto.randomUUID();
+  await writeFile(passwordPath, exportPassword, { mode: 0o600 });
+  await bw(["export", "--format", "json", "--output", plainPath], { session });
+  await bw(
+    [
+      "export", "--format", "encrypted_json", "--password", exportPassword,
+      "--output", protectedPath,
+    ],
+    { session, quiet: true },
+  );
+  await bw(["export", "--format", "encrypted_json", "--output", restrictedPath], {
+    session,
+  });
+  const protectedFile = await readFile(protectedPath, "utf8");
+  assert(
+    JSON.parse(protectedFile).passwordProtected === true,
+    "Export was not password-protected",
+  );
+  assert(
+    !protectedFile.includes(passwordMarker),
+    "Protected export contained a plaintext field",
+  );
+
+  const destination = { appDataDirectory: verificationDirectory, quiet: true };
+  await bw(["config", "server", server], destination);
+  verificationSession = await bw(
+    ["login", importEmail, "--passwordenv", "BW_PASSWORD", "--raw"],
+    destination,
+  );
+  const options = { ...destination, session: verificationSession };
+  await bw(["import", "bitwardenjson", restrictedPath], {
+    ...options,
+    expectFailure: true,
+  });
+  for (const [index, args] of [
+    [plainPath],
+    [protectedPath, "--passwordfile", passwordPath],
+  ].entries()) {
+    await bw(["import", "bitwardenjson", ...args], options);
+    await sync(verificationSession, verificationDirectory);
+    const copies = await json<BwItem[]>(
+      ["list", "items", "--search", name],
+      options,
+    );
+    assertEqual(copies.length, index + 1, "Imported item count");
+    const folders = await json<{ id: string; name: string }[]>(
+      ["list", "folders"],
+      options,
+    );
+    for (const copy of copies) {
+      assert(copy.id !== item.id, "Imported item reused its source ID");
+      assertEqual(copy.login?.username, "migration-fixture", "Imported username");
+      assertEqual(copy.login?.password, passwordMarker, "Imported password");
+      assertEqual(copy.login?.totp, "JBSWY3DPEHPK3PXP", "Imported TOTP secret");
+      assertEqual(copy.login?.uris?.[0]?.match, 3, "Imported URI matching mode");
+      assertEqual(copy.favorite, true, "Imported favorite");
+      assertEqual(copy.reprompt, 1, "Imported reprompt setting");
+      assertEqual(copy.notes, "Portable export note", "Imported note");
+      assertEqual(copy.fields?.[0]?.value, "edgewarden", "Imported custom field");
+      assertEqual(
+        folders.find(({ id }) => id === copy.folderId)?.name,
+        folderName,
+        "Imported folder",
+      );
+    }
+  }
+  await bw(["logout"], destination);
+  verificationSession = "";
+  await bw(["delete", "item", item.id, "--permanent"], { session, quiet: true });
+  itemIds.delete(item.id);
+  await bw(["delete", "folder", folder.id], { session, quiet: true });
+  folderIds.delete(folder.id);
+  step("明文和密码保护 JSON 均通过跨账号迁移，账号绑定的文件被拒绝");
+}
+
+async function verifyOrganization(
+  serverUrl: string,
+  orgId: string,
+  memberEmail: string,
+) {
+  step("验证组织集合权限和跨成员同步");
+  const options = { session, quiet: true };
+  const orgArg = ["--organizationid", orgId];
+  const members = await json<{ id: string; email: string }[]>(
+    ["list", "org-members", ...orgArg],
+    options,
+  );
+  const member = members.find((entry) => entry.email === memberEmail);
+  assert(member, "CLI did not list the restricted member");
+  const grant = {
+    id: member.id,
+    readOnly: true,
+    hidePasswords: false,
+    manage: false,
+  };
+  const privateCollection = await json<{ id: string }>(
+    [
+      "create",
+      "org-collection",
+      encode({ organizationId: orgId, name: "Owner only" }),
+      ...orgArg,
+    ],
+    options,
+  );
+  const shared = await json<{ id: string; users: (typeof grant)[] }>(
+    [
+      "create",
+      "org-collection",
+      encode({ organizationId: orgId, name: "Shared collection", users: [grant] }),
+      ...orgArg,
+    ],
+    options,
+  );
+  assertEqual(
+    shared.users.some(({ id, readOnly }) => id === member.id && readOnly),
+    true,
+    "CLI collection grant",
+  );
+  await sync();
+  const addNote = (name: string) =>
+    createItem({ type: 2, name, secureNote: { type: 0 } });
+  const { id: hiddenItem } = await addNote("Owner only note");
+  await bw(["move", hiddenItem, orgId, encode([privateCollection.id])], options);
+  const { id: visibleItem } = await addNote("Shared note");
+  const fileName = "organization-sharing-smoke.bin";
+  const source = join(appDataDirectory, fileName);
+  const originalBytes = crypto.getRandomValues(new Uint8Array(4096));
+  await writeFile(source, originalBytes);
+  const withAttachment = await json<BwItem>(
+    ["create", "attachment", "--file", source, "--itemid", visibleItem],
+    options,
+  );
+  const originalAttachment = withAttachment.attachments?.find(
+    (attachment) => attachment.fileName === fileName,
+  );
+  assert(originalAttachment, "Owner failed to attach the original file");
+  await bw(["move", visibleItem, orgId, encode([shared.id])], options);
+  await bw(["config", "server", serverUrl], {
+    ...options,
+    appDataDirectory: verificationDirectory,
+  });
+  verificationSession = await bw(
+    ["login", memberEmail, "--passwordenv", "BW_PASSWORD", "--raw"],
+    { appDataDirectory: verificationDirectory, quiet: true },
+  );
+  const memberOptions = {
+    session: verificationSession,
+    appDataDirectory: verificationDirectory,
+    quiet: true,
+  };
+  const memberSync = () => sync(verificationSession, verificationDirectory);
+  await memberSync();
+  const memberItems = await json<BwItem[]>(
+    ["list", "items", ...orgArg],
+    memberOptions,
+  );
+  assertEqual(memberItems.length, 1, "Restricted member item count");
+  assertEqual(
+    memberItems[0].name,
+    "Shared note",
+    "Member decrypted shared item",
+  );
+  assertEqual(
+    memberItems[0].id,
+    visibleItem,
+    "Restricted member item identity",
+  );
+  const sharedAttachment = memberItems[0].attachments?.find(
+    (attachment) => attachment.fileName === fileName,
+  );
+  assert(sharedAttachment, "Member could not decrypt the shared filename");
+  assertEqual(
+    sharedAttachment.id,
+    originalAttachment.id,
+    "Shared attachment identity",
+  );
+  const downloaded = join(verificationDirectory, fileName);
+  await bw(
+    [
+      "get",
+      "attachment",
+      sharedAttachment.id,
+      "--itemid",
+      visibleItem,
+      "--output",
+      downloaded,
+    ],
+    memberOptions,
+  );
+  assert(
+    (await readFile(downloaded)).equals(Buffer.from(originalBytes)),
+    "Member downloaded different attachment bytes after sharing",
+  );
+  await bw(
+    [
+      "edit",
+      "item",
+      visibleItem,
+      encode({ ...memberItems[0], notes: "read-only edit" }),
+    ],
+    { ...memberOptions, expectFailure: true },
+  );
+
+  const editCollection = (users: (typeof grant)[]) =>
+    bw(
+      [
+        "edit",
+        "org-collection",
+        shared.id,
+        encode({ organizationId: orgId, name: "Shared collection", users }),
+        ...orgArg,
+      ],
+      options,
+    );
+  await editCollection([{ ...grant, readOnly: false }]);
+  await memberSync();
+  const writableItem = await getItem(
+    visibleItem,
+    verificationSession,
+    verificationDirectory,
+  );
+  await bw(
+    [
+      "edit",
+      "item",
+      visibleItem,
+      encode({ ...writableItem, notes: "edited by organization member" }),
+    ],
+    memberOptions,
+  );
+  await sync();
+  assertEqual(
+    (await getItem(visibleItem)).notes,
+    "edited by organization member",
+    "Organization item edit synced",
+  );
+
+  await editCollection([]);
+  await memberSync();
+  const afterRevocation = await json<BwItem[]>(
+    ["list", "items", ...orgArg],
+    memberOptions,
+  );
+  assertEqual(afterRevocation.length, 0, "Revoked collection access synced");
+  for (const id of [hiddenItem, visibleItem]) {
+    await bw(["delete", "item", id, "--permanent"], options);
+    itemIds.delete(id);
+  }
+  for (const id of [privateCollection.id, shared.id]) {
+    await bw(["delete", "org-collection", id, ...orgArg], options);
+  }
+  await bw(["logout"], {
+    appDataDirectory: verificationDirectory,
+    quiet: true,
+  });
+  verificationSession = "";
+  console.log(
+    "[bw compat] Organization collections, shared attachments, and member synchronization passed",
+  );
+}
+
+async function verifyPersonalApiKey(server: string, email: string, password: string) {
+  assert(new URL(server).hostname === "127.0.0.1", "API key testing requires an isolated local fixture");
+  step("验证个人 API Key 登录、解锁、同步和轮换");
+  const key = await deriveMasterKey(password, email, 600_000);
+  const masterPasswordHash = await deriveMasterPasswordHash(key, password);
+  const request = (path: string, init: RequestInit) =>
+    fetch(new URL(path, server), { ...init, signal: AbortSignal.timeout(5_000) });
+  const tokenResponse = await request("/identity/connect/token", {
+    method: "POST",
+    body: new URLSearchParams({
+      grant_type: "password",
+      username: email,
+      password: masterPasswordHash,
+    }),
+  });
+  assert(tokenResponse.ok, "Fixture password sign-in failed");
+  const { access_token } = await tokenResponse.json() as { access_token: string };
+  const headers = { authorization: `Bearer ${access_token}`, "content-type": "application/json" };
+  const profile = await request("/api/accounts/profile", { headers });
+  assert(profile.ok, "Fixture account profile lookup failed");
+  const { id } = await profile.json() as { id: string };
+  const apiKey = async (endpoint: "api-key" | "rotate-api-key") => {
+    const response = await request(`/api/accounts/${endpoint}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ masterPasswordHash }),
+    });
+    assert(response.ok, "Fixture API key request failed");
+    const { apiKey: clientSecret } = await response.json() as { apiKey: string };
+    return { clientId: `user.${id}`, clientSecret };
+  };
+  const original = await apiKey("api-key");
+  const apiOptions = { appDataDirectory: verificationDirectory, quiet: true };
+  const note = await createItem({ type: 2, name: "Personal API key fixture", secureNote: { type: 0 } });
+  await bw(["config", "server", server], apiOptions);
+  const apiLogin = ["login", "--apikey", "--raw"];
+  const verify = async (credentials: typeof original) => {
+    await bw(apiLogin, { ...apiOptions, apiKey: credentials });
+    const locked = await json<{ status: string }>(["status"], apiOptions);
+    assertEqual(locked.status, "locked", "API key login requires the master password to unlock");
+    verificationSession = await bw(["unlock", "--passwordenv", "BW_PASSWORD", "--raw"], apiOptions);
+    await sync(verificationSession, verificationDirectory);
+    assertEqual(
+      (await getItem(note.id, verificationSession, verificationDirectory)).name,
+      note.name,
+      "API key authenticated client can decrypt a synced item after unlocking",
+    );
+    await bw(["logout"], apiOptions);
+    verificationSession = "";
+  };
+  await verify(original);
+  const replacement = await apiKey("rotate-api-key");
+  await bw(apiLogin, { ...apiOptions, apiKey: original, expectFailure: true });
+  await verify(replacement);
+  step("Personal API key login, unlock, sync, and rotation passed");
+}
+
 async function cleanup(): Promise<void> {
   for (const sendId of sendIds) {
     await bw(["send", "delete", sendId], { session, quiet: true }).catch(
@@ -179,7 +544,7 @@ async function cleanup(): Promise<void> {
   }
 }
 
-try {
+async function verifyVault() {
   step("配置服务器并验证登录状态");
   await bw(["config", "server", server], { quiet: true });
   session = await bw(
@@ -202,6 +567,15 @@ try {
     quiet: true,
     expectFailure: true,
   });
+  if (process.env.BW_COMPAT_IMPORT_EMAIL) {
+    await verifyPortableExport(server, process.env.BW_COMPAT_IMPORT_EMAIL);
+    return;
+  }
+  const { BW_COMPAT_ORG_ID, BW_COMPAT_MEMBER_EMAIL } = process.env;
+  if (BW_COMPAT_ORG_ID && BW_COMPAT_MEMBER_EMAIL)
+    await verifyOrganization(server, BW_COMPAT_ORG_ID, BW_COMPAT_MEMBER_EMAIL);
+  if (process.argv.includes("--api-key"))
+    await verifyPersonalApiKey(server, email, password);
 
   step("创建、编辑和筛选文件夹");
   const folderName = `Edgewarden CLI ${Date.now()}`;
@@ -332,15 +706,18 @@ try {
   );
   assertEqual(edited.name, "Edgewarden CLI login edited", "Item edit");
   await bw(["archive", "item", noteItem.id], { session, quiet: true });
-  await sync();
   const archived = await json<BwItem[]>(["list", "items", "--archived"], {
     session,
   });
   assert(
     archived.some((item) => item.id === noteItem.id),
-    "Archived item missing",
+    "Archive response did not update the local CLI vault",
   );
   await bw(["restore", "item", noteItem.id], { session, quiet: true });
+  assert(
+    !(await getItem(noteItem.id)).archivedDate,
+    "Unarchive response did not update the local CLI vault",
+  );
   await bw(["delete", "item", cardItem.id], { session, quiet: true });
   await sync();
   const trash = await json<BwItem[]>(["list", "items", "--trash"], {
@@ -399,7 +776,7 @@ try {
   );
   const attachmentBytes = crypto.getRandomValues(new Uint8Array(4096));
   await writeFile(attachmentPath, attachmentBytes);
-  await bw(
+  const afterUpload = await json<BwItem>(
     [
       "create",
       "attachment",
@@ -408,13 +785,33 @@ try {
       "--itemid",
       loginItem.id,
     ],
-    { session, quiet: true },
+    { session },
+  );
+  const attachmentEditNotes = "edited immediately after attachment upload";
+  const afterAttachmentEdit = await json<BwItem>(
+    [
+      "edit",
+      "item",
+      loginItem.id,
+      encode({ ...afterUpload, notes: attachmentEditNotes }),
+    ],
+    { session },
+  );
+  assertEqual(
+    afterAttachmentEdit.notes,
+    attachmentEditNotes,
+    "Post-upload edit",
   );
   await sync(verificationSession, verificationDirectory);
   const itemWithAttachment = await getItem(
     loginItem.id,
     verificationSession,
     verificationDirectory,
+  );
+  assertEqual(
+    itemWithAttachment.notes,
+    attachmentEditNotes,
+    "Post-upload edit sync",
   );
   const attachment = itemWithAttachment.attachments?.find(
     (candidate) => candidate.fileName === "encrypted-smoke-attachment.bin",
@@ -532,6 +929,13 @@ try {
   sendIds.add(fileSend.id);
   const fileSendUrl = fileSend.accessUrl ?? fileSend.url;
   assert(fileSendUrl, "File Send did not return an access URL");
+  await sync(verificationSession, verificationDirectory);
+  const readFileSend = () =>
+    json<BwSend>(["send", "get", fileSend.id], {
+      session: verificationSession,
+      appDataDirectory: verificationDirectory,
+    });
+  assertEqual((await readFileSend()).accessCount, 0, "Initial file Send access count");
   const receivedFilePath = join(
     verificationDirectory,
     "received-send-file.bin",
@@ -561,6 +965,8 @@ try {
     ),
     "File Send bytes did not round-trip",
   );
+  await sync(verificationSession, verificationDirectory);
+  assertEqual((await readFileSend()).accessCount, 1, "Synced file Send access count");
   await bw(["send", "delete", fileSend.id], { session, quiet: true });
   sendIds.delete(fileSend.id);
 
@@ -597,6 +1003,10 @@ try {
   console.log(
     "Bitwarden CLI extended compatibility test passed: auth/session, sync, all personal item types, lifecycle, attachments, and Sends.",
   );
+}
+
+try {
+  await verifyVault();
 } finally {
   await cleanup();
 }

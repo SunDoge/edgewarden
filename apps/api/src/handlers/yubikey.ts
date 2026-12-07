@@ -3,12 +3,13 @@ import type { Context } from "hono";
 import { sql } from "kysely";
 import type { HonoEnv } from "../env";
 import { factory } from "../http/factory";
+import { AccountActionVerificationSchema } from "../schemas/accounts";
 import {
   DeleteYubicoKeysSchema,
   SaveYubicoConfigSchema,
   SaveYubicoKeysSchema,
-  SecretVerificationSchema,
 } from "../schemas/two-factor";
+import { verifyAccountActionSecret } from "../services/account-action-verification";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
 import { invalidateUserCache, verifyPassword } from "../services/auth";
 import { encryptCredential } from "../services/credential-protection";
@@ -79,10 +80,10 @@ async function settingsDetails(c: Context<HonoEnv>) {
 }
 
 export const getYubikeySettings = factory.createHandlers(
-  vValidator("json", SecretVerificationSchema),
+  vValidator("json", AccountActionVerificationSchema),
   async (c) => {
-    if (!(await verified(c, c.req.valid("json").masterPasswordHash)))
-      return errorResponse("Master password verification failed", 400);
+    if (!(await verifyAccountActionSecret(c, c.req.valid("json"))))
+      return errorResponse("User verification failed.", 400);
     const user = c.get("user");
     return c.json(
       yubiKeyReadResponse(

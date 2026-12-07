@@ -5,7 +5,7 @@ import {
   encryptBw,
   encryptStr,
   toBufferSource,
-} from "./crypto";
+} from "./crypto.ts";
 
 function parseRsaWrapped(value: string): Uint8Array {
   const [type, payload] = value.split(".", 2);
@@ -24,6 +24,12 @@ export async function importAccountPrivateKey(
     accountEncKey,
     accountMacKey,
   );
+  return importAccountPrivateKeyBytes(privateKey);
+}
+
+export async function importAccountPrivateKeyBytes(
+  privateKey: Uint8Array,
+): Promise<CryptoKey> {
   return crypto.subtle.importKey(
     "pkcs8",
     toBufferSource(privateKey),

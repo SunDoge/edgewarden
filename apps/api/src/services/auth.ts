@@ -1,4 +1,4 @@
-import type { Kysely, Selectable } from "kysely";
+import { type Kysely, type Selectable, sql } from "kysely";
 import { LIMITS } from "../config";
 import type { DB, Users } from "../types/db";
 import type { JWTPayload } from "../utils/jwt";
@@ -9,9 +9,7 @@ import {
   verifyJWT,
 } from "../utils/jwt";
 import { now } from "../utils/time";
-import * as devicesDb from "./db/devices";
 import * as refreshTokensDb from "./db/refresh-tokens";
-import * as usersDb from "./db/users";
 
 const SERVER_HASH_ITERATIONS = 100_000;
 const SERVER_HASH_PREFIX = "$s$";
@@ -86,6 +84,7 @@ export async function generateAccessToken(
     {
       sub: user.id,
       email: user.email,
+      email_verified: user.email_verified === 1,
       name: user.name,
       sstamp: user.security_stamp,
       ...(device
@@ -120,6 +119,44 @@ export interface VerifiedContext {
   user: Selectable<Users>;
 }
 
+export type SessionIdentity = Pick<
+  JWTPayload,
+  "sub" | "sstamp" | "did" | "dstamp"
+>;
+
+export function sessionIdentityQuery(db: Kysely<DB>, session: SessionIdentity) {
+  const { sub, sstamp, did, dstamp } = session;
+  const account = db
+    .selectFrom("users")
+    .where("id", "=", sub)
+    .where("security_stamp", "=", sstamp)
+    .where("status", "=", "active")
+    .where("deletion_requested_at", "is", null);
+  if (!did) return account;
+  if (!dstamp) return account.where(sql<boolean>`false`);
+  return account.where(({ exists }) =>
+    exists(
+      db
+        .selectFrom("devices")
+        .select("id")
+        .where("user_id", "=", sub)
+        .where("device_identifier", "=", did)
+        .where("session_stamp", "=", dstamp),
+    ),
+  );
+}
+
+export async function verifySessionIdentity(
+  db: Kysely<DB>,
+  session: SessionIdentity,
+): Promise<Selectable<Users> | null> {
+  if (session.did && !session.dstamp) return null;
+  return (
+    (await sessionIdentityQuery(db, session).selectAll().executeTakeFirst()) ??
+    null
+  );
+}
+
 export async function verifyAccessToken(
   authHeader: string | null,
   db: Kysely<DB>,
@@ -132,17 +169,8 @@ export async function verifyAccessToken(
   const payload = await verifyJWT(parts[1], secret);
   if (!payload) return null;
 
-  const user = await usersDb.getUserById(db, payload.sub);
-  if (!user || user.status !== "active") return null;
-  if (payload.sstamp !== user.security_stamp) return null;
-
-  if (payload.did) {
-    const device = await devicesDb.getDevice(db, user.id, payload.did);
-    if (!payload.dstamp || device?.session_stamp !== payload.dstamp)
-      return null;
-  }
-
-  return { payload, user };
+  const user = await verifySessionIdentity(db, payload);
+  return user ? { payload, user } : null;
 }
 
 export { createRefreshToken };

@@ -1,4 +1,7 @@
-import type { CipherBulkShareInput } from "@edgewarden/shared";
+import {
+  type CipherBulkShareInput,
+  isSealedCipherData,
+} from "@edgewarden/shared";
 import { vValidator } from "@hono/valibot-validator";
 import { type RawBuilder, sql } from "kysely";
 import type { EdgewardenBatchQuery } from "../../services/db/d1-dialect";
@@ -29,7 +32,7 @@ export const shareCiphers = factory.createHandlers(
     const user = c.get("user");
     const access = await validateOrganizationCollections(
       db,
-      user.id,
+      user,
       organizationId,
       body.collectionIds,
     );
@@ -63,6 +66,14 @@ export const shareCiphers = factory.createHandlers(
         );
       const current = existingById.get(cipher.id);
       if (!current) return errorResponse("Cipher not found", 409);
+      if (
+        isSealedCipherData(JSON.parse(current.data).data) &&
+        !isSealedCipherData(cipher.data)
+      )
+        return errorResponse(
+          "This item requires a client that supports sealed items.",
+          422,
+        );
       if (
         cipher.lastKnownRevisionDate &&
         Math.floor(Date.parse(cipher.lastKnownRevisionDate) / 1000) !==
@@ -99,12 +110,14 @@ export const shareCiphers = factory.createHandlers(
     const [claimed] = await c.get("dbDialect").batch([
       bulkCipherMutationClaimQuery(db, existing, mutationToken, {
         userId: user.id,
-      }).where(
-        sql<boolean>`${sql.join(
-          [...attachmentMutations.values()].map((mutation) => mutation.guard),
-          sql` AND `,
-        )}`,
-      ),
+      })
+        .where(access.writeGuard)
+        .where(
+          sql<boolean>`${sql.join(
+            [...attachmentMutations.values()].map((mutation) => mutation.guard),
+            sql` AND `,
+          )}`,
+        ),
       ...body.ciphers.flatMap((cipher) => {
         const current = existingById.get(cipher.id);
         if (!current) return [];
@@ -152,7 +165,7 @@ export const shareCiphers = factory.createHandlers(
             .deleteFrom("cipher_collections")
             .where("cipher_id", "=", cipher.id)
             .where(({ exists }) => exists(committed)),
-          ...body.collectionIds.map((collectionId) =>
+          ...access.collectionIds.map((collectionId) =>
             db
               .insertInto("cipher_collections")
               .columns(["cipher_id", "collection_id", "org_id"])
@@ -177,6 +190,7 @@ export const shareCiphers = factory.createHandlers(
     ]);
     if (claimed.numAffectedRows !== BigInt(existing.length))
       return errorResponse("Ciphers changed during sharing", 409);
+    c.set("organizationVaultMutation", organizationId);
 
     const responses = [];
     for (const cipher of body.ciphers) {

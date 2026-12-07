@@ -1,8 +1,8 @@
 import * as m from "#lib/paraglide/messages.js";
+import type { CoseVaultKey } from "./vault-v2-crypto";
 import {
   createFileSendApi,
   createSendApi,
-  removeSendPasswordApi,
   updateSendApi,
 } from "#lib/services/api-sends.ts";
 import { encryptBw, encryptBwFileData } from "#lib/services/crypto.ts";
@@ -26,11 +26,16 @@ export function validateSendDraft(form: SendEditorDraft, isCreating: boolean) {
   if (form.type === 1 && !form.file && isCreating) {
     throw new Error(m.ui_select_a_file_to_upload());
   }
-  if (isCreating && form.protectWithPassword && !form.password) {
+  if (isCreating && form.accessMode === "password" && !form.password) {
     throw new Error(
       m.ui_enter_an_access_password_when_password_protection_is_enabled(),
     );
   }
+  if (
+    form.accessMode === "email" &&
+    !form.recipientEmails.split(",").some((email) => email.trim())
+  )
+    throw new Error(m.ui_send_recipient_required());
 }
 
 export async function saveOwnedSend({
@@ -44,7 +49,7 @@ export async function saveOwnedSend({
   selectedSend: DecryptedSend | null;
   isCreating: boolean;
   isEditing: boolean;
-  vaultKeys: { encKey: Uint8Array; macKey: Uint8Array };
+  vaultKeys: { encKey: Uint8Array; macKey: Uint8Array } | CoseVaultKey | null;
 }) {
   validateSendDraft(form, isCreating);
   if (isEditing && !selectedSend)
@@ -58,9 +63,16 @@ export async function saveOwnedSend({
     },
     keys,
   );
-  const encryptedSendKey = selectedSend
-    ? selectedSend.key
-    : await wrapSendKey(keys, vaultKeys.encKey, vaultKeys.macKey);
+  if (!vaultKeys)
+    throw new Error(m.ui_keys_are_not_ready_unlock_your_vault_again());
+  const encryptedSendKey =
+    selectedSend?.key ??
+    ("algorithm" in vaultKeys
+      ? await (await import("./vault-v2-crypto")).encryptV2SendSecret(
+          keys.raw,
+          vaultKeys,
+        )
+      : await wrapSendKey(keys, vaultKeys.encKey, vaultKeys.macKey));
   const payload: SendMutationPayload = {
     type: form.type,
     name: encrypted.name,
@@ -76,10 +88,21 @@ export async function saveOwnedSend({
     disabled: form.disabled,
     hideEmail: form.hideEmail,
   };
-  if (form.protectWithPassword && form.password) {
+  if (form.accessMode === "password" && form.password) {
     payload.authType = 1;
+    payload.emails = null;
     payload.password = await deriveSendPasswordHash(form.password, keys.raw);
-  } else if (!form.protectWithPassword) payload.authType = 2;
+  } else if (form.accessMode === "email") {
+    payload.authType = 0;
+    payload.emails = form.recipientEmails;
+  } else if (form.accessMode === "link") {
+    payload.authType = 2;
+    payload.emails = null;
+  } else if (!selectedSend?.password) {
+    throw new Error(
+      m.ui_enter_an_access_password_when_password_protection_is_enabled(),
+    );
+  }
 
   if (isCreating && form.type === 0) {
     payload.text = encrypted.text;
@@ -89,9 +112,6 @@ export async function saveOwnedSend({
   } else if (isEditing && selectedSend) {
     if (form.type === 0) payload.text = encrypted.text;
     await updateSendApi(selectedSend.id, payload);
-    if (selectedSend.password && !form.protectWithPassword) {
-      await removeSendPasswordApi(selectedSend.id);
-    }
   }
 }
 

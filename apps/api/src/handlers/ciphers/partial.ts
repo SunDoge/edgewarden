@@ -22,7 +22,7 @@ export const updateCipherPartial = factory.createHandlers(
     )
       return errorResponse("Folder not found", 400);
 
-    const timestamp = Math.max(now(), cipher.updated_at + 1);
+    const timestamp = now();
     if (cipher.org_id) {
       // Folder and favorite are per-user views for organization ciphers. A
       // read-only member may change them without mutating the shared item.
@@ -48,13 +48,14 @@ export const updateCipherPartial = factory.createHandlers(
       ]);
     } else {
       const mutationToken = crypto.randomUUID();
+      // Folder and favorite changes advance account sync without changing
+      // the item's content revision, matching the official partial endpoint.
       const [updated] = await c.get("dbDialect").batch([
         db
           .updateTable("ciphers")
           .set({
             folder_id: body.folderId ?? null,
             favorite: body.favorite ? 1 : 0,
-            updated_at: timestamp,
             mutation_token: mutationToken,
           })
           .where("id", "=", cipher.id)

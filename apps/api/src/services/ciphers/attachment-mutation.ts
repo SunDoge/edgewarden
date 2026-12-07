@@ -15,7 +15,9 @@ export async function prepareCipherAttachmentMutation(
   | { guard: RawBuilder<boolean>; queries: EdgewardenBatchQuery[] }
 > {
   const updates = Object.entries(body.attachments2 ?? {});
-  if (!sharing && !updates.length)
+  const changingItemKey = (body.key ?? null) !== cipher.key;
+  const needsCompletedUploads = sharing || changingItemKey;
+  if (!needsCompletedUploads && !updates.length)
     return { guard: sql<boolean>`true`, queries: [] };
   const attachments = await db
     .selectFrom("attachments")
@@ -26,15 +28,17 @@ export async function prepareCipherAttachmentMutation(
   const ids = new Set(attachments.map((attachment) => attachment.id));
   if (updates.some(([id]) => !ids.has(id)))
     return { error: "Attachment not found on this cipher" };
-  // Without an item key, attachment metadata is encrypted with the previous
-  // owner's key. Require a complete rewrap instead of accepting broken sharing.
+  // A share with an item key on both sides can preserve the underlying item
+  // key. Other key changes need metadata for every published attachment.
+  const needsRewrap = sharing ? !cipher.key || !body.key : changingItemKey;
   if (
-    sharing &&
-    !cipher.key &&
+    needsRewrap &&
     attachments.some((attachment) => !body.attachments2?.[attachment.id])
   )
     return {
-      error: "Sharing this cipher requires re-encrypted attachment metadata",
+      error: sharing
+        ? "Sharing this cipher requires re-encrypted attachment metadata"
+        : "Changing the item key requires re-encrypted attachment metadata",
     };
 
   const snapshot = JSON.stringify(attachments);
@@ -52,7 +56,14 @@ export async function prepareCipherAttachmentMutation(
           AND current.key IS json_extract(expected.value, '$.key')
       )
     )
-    AND ${sharing ? sql<boolean>`NOT EXISTS (SELECT 1 FROM attachment_uploads WHERE cipher_id = ${cipher.id})` : sql<boolean>`true`}
+    AND ${
+      needsCompletedUploads
+        ? sql<boolean>`NOT EXISTS (
+          SELECT 1 FROM attachment_uploads
+          WHERE cipher_id = ${cipher.id} AND expires_at > unixepoch()
+        )`
+        : sql<boolean>`true`
+    }
   `;
   const committed = db
     .selectFrom("ciphers")

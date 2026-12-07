@@ -8,6 +8,10 @@ import {
 } from "../services/backup/operation-lease";
 import { hashCredential } from "../services/credential-protection";
 import { runMaintenance } from "../services/maintenance";
+import type {
+  RealtimeMessage,
+  VaultResourceMessage,
+} from "../services/realtime";
 
 export interface AdminOrganizationScenarioContext {
   readonly database: D1Database;
@@ -121,6 +125,20 @@ export function registerAdminOrganizationScenarios(
       authorization: `Bearer ${context.accessToken}`,
       "content-type": "application/json",
     };
+    const withoutProvider = await request("/api/admin/email", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        masterPasswordHash: MASTER_PASSWORD_HASH,
+        enabled: false,
+        provider: "auto",
+        from: "",
+        replyTo: null,
+        privacyMode: "minimal",
+        newDeviceVerification: true,
+      }),
+    });
+    assert.equal(withoutProvider.status, 400);
     const saved = await request("/api/admin/email", {
       method: "PUT",
       headers,
@@ -131,6 +149,7 @@ export function registerAdminOrganizationScenarios(
         from: "Edgewarden <vault@example.test>",
         replyTo: "support@example.test",
         privacyMode: "minimal",
+        newDeviceVerification: true,
         resendApiKey: "re_super_secret_test_key",
       }),
     });
@@ -138,9 +157,11 @@ export function registerAdminOrganizationScenarios(
     const response = await saved.json<{
       resendApiKeyConfigured: boolean;
       activeProvider: string | null;
+      newDeviceVerification: boolean;
     }>();
     assert.equal(response.resendApiKeyConfigured, true);
     assert.equal(response.activeProvider, "resend");
+    assert.equal(response.newDeviceVerification, true);
     assert.doesNotMatch(JSON.stringify(response), /re_super_secret/);
     const stored = await context.database
       .prepare(
@@ -149,12 +170,15 @@ export function registerAdminOrganizationScenarios(
       .first<{ value: string }>();
     assert.ok(stored);
     assert.doesNotMatch(stored.value, /re_super_secret/);
+    assert.doesNotMatch(stored.value, /newDeviceVerification/);
 
     const read = await request("/api/admin/email", {
       headers: { authorization: `Bearer ${context.accessToken}` },
     });
     assert.equal(read.status, 200);
-    assert.doesNotMatch(await read.text(), /re_super_secret/);
+    const readBody = await read.json<{ newDeviceVerification: boolean }>();
+    assert.equal(readBody.newDeviceVerification, true);
+    assert.doesNotMatch(JSON.stringify(readBody), /re_super_secret/);
     await context.database
       .prepare("DELETE FROM config WHERE key = 'system.email.settings.v1'")
       .run();
@@ -238,6 +262,50 @@ export function registerAdminOrganizationScenarios(
       environmentOverrides: [],
       object: "pushRelaySettings",
     });
+    const v2UpgradeEndpoint = "/api/admin/v2-upgrade";
+    const getV2FeatureFlag = async () => {
+      const response = await request("/api/config");
+      const config = await response.json<{
+        featureStates: Record<string, boolean>;
+      }>();
+      return config.featureStates["force-upgrade-v2-encryption"];
+    };
+    const setV2AutoUpgrade = (
+      enabled: boolean,
+      masterPasswordHash: string,
+      headers = adminAuth,
+    ) =>
+      request(v2UpgradeEndpoint, {
+        method: "PUT",
+        headers: { ...headers, "content-type": "application/json" },
+        body: JSON.stringify({ enabled, masterPasswordHash }),
+      });
+    assert.equal(await getV2FeatureFlag(), false);
+    assert.equal((await setV2AutoUpgrade(true, "incorrect")).status, 400);
+    assert.equal(
+      (
+        await setV2AutoUpgrade(true, MASTER_PASSWORD_HASH, {
+          authorization: `Bearer ${context.memberAccessToken}`,
+        })
+      ).status,
+      403,
+    );
+    assert.equal(await getV2FeatureFlag(), false);
+    try {
+      assert.equal(
+        (await setV2AutoUpgrade(true, MASTER_PASSWORD_HASH)).status,
+        200,
+      );
+      assert.equal(await getV2FeatureFlag(), true);
+      const settings = await request(v2UpgradeEndpoint, { headers: adminAuth });
+      assert.deepEqual(await settings.json(), { enabled: true });
+    } finally {
+      assert.equal(
+        (await setV2AutoUpgrade(false, MASTER_PASSWORD_HASH)).status,
+        200,
+      );
+    }
+    assert.equal(await getV2FeatureFlag(), false);
 
     const wrongPassword = await request("/api/admin/invites", {
       method: "POST",
@@ -784,6 +852,574 @@ export function registerAdminOrganizationScenarios(
       .run();
   });
 
+  test("registers an invited organization member and grants access only after confirmation", async () => {
+    const database = context.database;
+    const owner = await database
+      .prepare("SELECT id FROM users WHERE email = ?")
+      .bind(EMAIL)
+      .first<{ id: string }>();
+    assert.ok(owner);
+    const orgId = crypto.randomUUID();
+    const ownerMembership = crypto.randomUUID();
+    const collectionId = crypto.randomUUID();
+    const timestamp = Math.floor(Date.now() / 1000);
+    await database.batch([
+      database
+        .prepare(
+          "INSERT INTO organizations (id,name,created_at,updated_at) VALUES (?,?,?,?)",
+        )
+        .bind(orgId, "Family test", timestamp, timestamp),
+      database
+        .prepare(
+          "INSERT INTO org_members (id,org_id,user_id,email,role,status,access_all,key,created_at,updated_at) VALUES (?,?,?,?,'owner','confirmed',1,?,?,?)",
+        )
+        .bind(
+          ownerMembership,
+          orgId,
+          owner.id,
+          EMAIL,
+          "wrapped-owner-key",
+          timestamp,
+          timestamp,
+        ),
+      database
+        .prepare(
+          "INSERT INTO collections (id,org_id,name,created_at,updated_at) VALUES (?,?,?,?,?)",
+        )
+        .bind(
+          collectionId,
+          orgId,
+          "encrypted-family-collection",
+          timestamp,
+          timestamp,
+        ),
+    ]);
+    const { EMAIL: emailBinding } = context.bindings;
+    const bindings = context.bindings as CloudflareBindings & {
+      EMAIL_FROM?: string;
+      EMAIL_PROVIDER?: string;
+    };
+    const { EMAIL_FROM, EMAIL_PROVIDER } = bindings;
+    const delivered: EmailMessageBuilder[] = [];
+    bindings.EMAIL = {
+      async send(message) {
+        if ("to" in message && "subject" in message) delivered.push(message);
+        return { messageId: "test-organization-invitation" };
+      },
+    };
+    bindings.EMAIL_FROM = "vault@example.com";
+    bindings.EMAIL_PROVIDER = "cloudflare";
+    const oldPolicy = await database
+      .prepare("SELECT value FROM config WHERE key = 'registration.policy.v1'")
+      .first<{ value: string }>();
+    await database
+      .prepare(
+        "INSERT OR REPLACE INTO config (key,value) VALUES ('registration.policy.v1',?)",
+      )
+      .bind(JSON.stringify({ signupsAllowed: false, invitationsAllowed: true }))
+      .run();
+    const recipient = `family-invite-${crypto.randomUUID()}@example.com`;
+    const api = `/api/organizations/${orgId}/users`;
+    const membershipRequest = (
+      path: string,
+      method: string,
+      body?: unknown,
+      account = context.accessToken,
+    ) =>
+      request(`${api}${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${account}`,
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    const json = (url: string, body: unknown, token = context.accessToken) =>
+      request(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(body),
+      });
+    try {
+      const invited = await json(`${api}/invite`, {
+        emails: [recipient.toUpperCase()],
+        type: 4,
+        permissions: {
+          createNewCollections: false,
+          editAnyCollection: false,
+          deleteAnyCollection: false,
+        },
+        collections: [{ id: collectionId, readOnly: true }],
+      });
+      assert.equal(invited.status, 200, await invited.clone().text());
+      assert.equal(delivered.length, 1);
+      assert.equal(delivered[0]?.to, recipient);
+      const link = delivered[0]?.text?.match(/https?:\/\/[^\s]+/)?.[0];
+      assert.ok(link);
+      const params = new URLSearchParams(new URL(link).hash.slice(1));
+      const originalToken = params.get("invite");
+      const memberId = params.get("organizationMember");
+      assert.ok(originalToken && memberId);
+      const stored = await database
+        .prepare(
+          "SELECT code FROM organization_invitations WHERE member_id = ?",
+        )
+        .bind(memberId)
+        .first<{ code: string }>();
+      assert.equal(stored?.code, await hashCredential(originalToken));
+      const list = () =>
+        request(api, {
+          headers: { authorization: `Bearer ${context.accessToken}` },
+        });
+      const newMember = (
+        await (
+          await list()
+        ).json<{
+          data: { id: string; status: number; userId: string | null }[];
+        }>()
+      ).data.find((member) => member.id === memberId);
+      assert.equal(newMember?.status, 0);
+      assert.equal(newMember?.userId, null);
+      const memberPath = `/${memberId}`;
+      const memberStatus = async () =>
+        (
+          await (
+            await membershipRequest(memberPath, "GET")
+          ).json<{ status: number }>()
+        ).status;
+      assert.equal(
+        (await membershipRequest(`${memberPath}/revoke`, "PUT")).status,
+        204,
+      );
+      assert.equal(await memberStatus(), -1);
+      assert.equal(
+        (await membershipRequest(`${memberPath}/restore/vnext`, "PUT", {}))
+          .status,
+        204,
+      );
+      assert.equal(await memberStatus(), 0);
+      assert.equal((await json(`${api}/${memberId}/reinvite`, {})).status, 409);
+      await database
+        .prepare(
+          "UPDATE organization_invitations SET created_at = ? WHERE member_id = ?",
+        )
+        .bind(timestamp - 61, memberId)
+        .run();
+      const resent = await json(`${api}/reinvite`, { ids: [memberId] });
+      assert.equal(resent.status, 200);
+      assert.equal(
+        (await resent.json<{ data: { error: string | null }[] }>()).data[0]
+          ?.error,
+        null,
+      );
+      assert.equal(delivered.length, 2);
+      const replacementLink =
+        delivered[1]?.text?.match(/https?:\/\/[^\s]+/)?.[0];
+      assert.ok(replacementLink);
+      const token = new URLSearchParams(
+        new URL(replacementLink).hash.slice(1),
+      ).get("invite");
+      assert.ok(token);
+      assert.notEqual(token, originalToken);
+
+      const publicKey = "family-invite-public-key-registered-account";
+      const register = (email: string, inviteCode?: string) =>
+        json(
+          "/api/edgewarden/accounts/register",
+          {
+            email,
+            inviteCode,
+            masterPasswordHash: MASTER_PASSWORD_HASH,
+            key: "encrypted-vault-key",
+            keys: { publicKey, encryptedPrivateKey: "encrypted-private-key" },
+            kdf: 0,
+            kdfIterations: 600_000,
+          },
+          "",
+        );
+      assert.equal((await register(recipient)).status, 403);
+      assert.equal((await register(recipient, originalToken)).status, 400);
+      assert.equal(
+        (await register("wrong-family-email@example.com", token)).status,
+        400,
+      );
+      const registered = await register(recipient, token);
+      assert.equal(registered.status, 204, await registered.clone().text());
+      const login = await request("/identity/connect/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "password",
+          username: recipient,
+          password: MASTER_PASSWORD_HASH,
+        }),
+      });
+      assert.equal(login.status, 200);
+      const { access_token: invitedAccount } = await login.json<{
+        access_token: string;
+      }>();
+      const accept = (account: string) =>
+        json(`${api}/${memberId}/accept`, { token }, account);
+      assert.equal((await accept(context.memberAccessToken)).status, 404);
+      const unauthenticatedPreview = await json(
+        "/api/edgewarden/organization-invitations/preview",
+        { memberId, token },
+        context.memberAccessToken,
+      );
+      assert.equal(unauthenticatedPreview.status, 404);
+      assert.equal(
+        (
+          await json(
+            "/api/edgewarden/organization-invitations/preview",
+            { memberId, token },
+            invitedAccount,
+          )
+        ).status,
+        200,
+      );
+      const accepted = await Promise.all([
+        accept(invitedAccount),
+        accept(invitedAccount),
+      ]);
+      assert.deepEqual(accepted.map(({ status }) => status).sort(), [200, 404]);
+      assert.equal(delivered.length, 3);
+      assert.equal(delivered[2]?.to, EMAIL);
+      const collections = () =>
+        request(`/api/organizations/${orgId}/collections`, {
+          headers: { authorization: `Bearer ${invitedAccount}` },
+        });
+      assert.equal((await collections()).status, 404);
+      assert.equal(
+        (await membershipRequest(`${memberPath}/revoke`, "PUT")).status,
+        204,
+      );
+      assert.equal(await memberStatus(), -1);
+      assert.equal(
+        (await membershipRequest(`${memberPath}/restore/vnext`, "PUT", {}))
+          .status,
+        204,
+      );
+      assert.equal(await memberStatus(), 1);
+      assert.equal((await collections()).status, 404);
+      const keys = await json(`${api}/public-keys`, { ids: [memberId] });
+      assert.equal(keys.status, 200);
+      assert.equal(
+        (await keys.json<{ data: { key: string }[] }>()).data[0]?.key,
+        publicKey,
+      );
+      const confirmation = await json(`${api}/${memberId}/confirm`, {
+        key: "encrypted-organization-key-for-invitee",
+        publicKey,
+      });
+      assert.equal(confirmation.status, 200, await confirmation.clone().text());
+      assert.equal(delivered.length, 4);
+      assert.equal(delivered[3]?.to, recipient);
+      const collection = await collections();
+      assert.equal(collection.status, 200, await collection.clone().text());
+      assert.equal(
+        (await collection.json<{ data: { id: string }[] }>()).data[0]?.id,
+        collectionId,
+      );
+      const memberDirectory = await membershipRequest(
+        "/mini-details",
+        "GET",
+        undefined,
+        invitedAccount,
+      );
+      assert.equal(memberDirectory.status, 200);
+      const mini = (
+        await memberDirectory.json<{ data: Record<string, unknown>[] }>()
+      ).data.find(({ id }) => id === memberId);
+      assert.ok(mini);
+      assert.deepEqual(Object.keys(mini).sort(), [
+        "email",
+        "id",
+        "name",
+        "object",
+        "status",
+        "type",
+        "userId",
+      ]);
+      assert.equal(mini.status, 2);
+      assert.equal(mini.type, 4);
+
+      const managerPermissions = {
+        createNewCollections: true,
+        editAnyCollection: true,
+        deleteAnyCollection: true,
+      };
+      const promotedManager = await membershipRequest(memberPath, "PUT", {
+        type: 4,
+        permissions: managerPermissions,
+        collections: [],
+        groups: [],
+      });
+      assert.equal(
+        promotedManager.status,
+        200,
+        await promotedManager.clone().text(),
+      );
+      const details = async () =>
+        (await membershipRequest(memberPath, "GET")).json<{
+          type: number;
+          accessAll: boolean;
+          permissions: Record<string, boolean>;
+          collections: Record<string, unknown>[];
+        }>();
+      const manager = await details();
+      assert.equal(manager.type, 4);
+      assert.equal(manager.accessAll, true);
+      assert.ok(
+        Object.keys(managerPermissions).every(
+          (key) => manager.permissions[key],
+        ),
+      );
+      const memberGrant = {
+        id: collectionId,
+        readOnly: true,
+        hidePasswords: true,
+        manage: false,
+      };
+      assert.equal(
+        (await membershipRequest(memberPath, "PUT", { type: 1 })).status,
+        200,
+      );
+      assert.equal(
+        (
+          await json(
+            `${api}/invite`,
+            {
+              emails: ["unauthorized-owner@example.com"],
+              type: 0,
+            },
+            invitedAccount,
+          )
+        ).status,
+        403,
+      );
+      assert.equal(
+        (
+          await membershipRequest(memberPath, "PUT", {
+            type: 2,
+            collections: [memberGrant],
+          })
+        ).status,
+        200,
+      );
+      assert.deepEqual((await details()).collections, [memberGrant]);
+      assert.equal(
+        (
+          await membershipRequest(memberPath, "PUT", {
+            type: 2,
+            collections: [{ ...memberGrant, id: crypto.randomUUID() }],
+          })
+        ).status,
+        404,
+      );
+      assert.deepEqual((await details()).collections, [memberGrant]);
+      assert.equal(
+        (await membershipRequest(`/${ownerMembership}`, "PUT", { type: 2 }))
+          .status,
+        400,
+      );
+      const absentId = crypto.randomUUID();
+      const bulk = async (path: string, method: string) => {
+        const response = await membershipRequest(path, method, {
+          ids: [memberId, absentId],
+        });
+        assert.equal(response.status, 200, await response.clone().text());
+        const { data } = await response.json<{
+          data: { id: string; error: string }[];
+        }>();
+        assert.deepEqual(
+          data.map(({ id, error }) => [id, error]),
+          [
+            [memberId, ""],
+            [absentId, "Member not found"],
+          ],
+        );
+      };
+      await bulk("/revoke", "PUT");
+      assert.equal(await memberStatus(), -1);
+      assert.equal((await collections()).status, 404);
+      await bulk("/restore", "PUT");
+      assert.equal(await memberStatus(), 2);
+      assert.equal((await collections()).status, 200);
+      assert.equal(
+        (await membershipRequest(memberPath, "PUT", { type: 0 })).status,
+        200,
+      );
+      assert.equal(
+        (await membershipRequest(`/${ownerMembership}`, "PUT", { type: 2 }))
+          .status,
+        200,
+      );
+      assert.equal(
+        (
+          await membershipRequest(
+            `/${ownerMembership}`,
+            "PUT",
+            { type: 0 },
+            invitedAccount,
+          )
+        ).status,
+        200,
+      );
+      const competingRevocations = await Promise.all([
+        membershipRequest(`${memberPath}/revoke`, "PUT"),
+        membershipRequest(
+          `/${ownerMembership}/revoke`,
+          "PUT",
+          undefined,
+          invitedAccount,
+        ),
+      ]);
+      assert.equal(
+        competingRevocations.filter(({ status }) => status === 204).length,
+        1,
+      );
+      const remaining = await database
+        .prepare(
+          "SELECT id FROM org_members WHERE org_id = ? AND role = 'owner' AND status = 'confirmed'",
+        )
+        .bind(orgId)
+        .all<{ id: string }>();
+      assert.equal(remaining.results.length, 1);
+      const primaryRetainedAccess = remaining.results[0].id === ownerMembership;
+      const restoredOwner = await membershipRequest(
+        `/${primaryRetainedAccess ? memberId : ownerMembership}/restore/vnext`,
+        "PUT",
+        {},
+        primaryRetainedAccess ? context.accessToken : invitedAccount,
+      );
+      assert.equal(restoredOwner.status, 204);
+      assert.equal(
+        (
+          await membershipRequest(memberPath, "PUT", {
+            type: 2,
+            collections: [memberGrant],
+          })
+        ).status,
+        200,
+      );
+      await bulk("", "DELETE");
+      assert.equal((await membershipRequest(memberPath, "GET")).status, 404);
+      assert.equal((await collections()).status, 404);
+      assert.equal(
+        (
+          await request("/api/accounts/profile", {
+            headers: { authorization: `Bearer ${invitedAccount}` },
+          })
+        ).status,
+        200,
+      );
+      const ownerInvite = await json(`${api}/invite`, {
+        emails: [recipient],
+        type: 0,
+      });
+      assert.equal(ownerInvite.status, 200, await ownerInvite.clone().text());
+      const ownerInviteLink = delivered
+        .at(-1)
+        ?.text?.match(/https?:\/\/[^\s]+/)?.[0];
+      assert.ok(ownerInviteLink);
+      const ownerInviteDetails = new URLSearchParams(
+        new URL(ownerInviteLink).hash.slice(1),
+      );
+      const newMembershipId = ownerInviteDetails.get("organizationMember");
+      const newInviteToken = ownerInviteDetails.get("invite");
+      assert.ok(newMembershipId && newInviteToken);
+      assert.equal(
+        (
+          await json(
+            `${api}/${newMembershipId}/accept`,
+            {
+              token: newInviteToken,
+            },
+            invitedAccount,
+          )
+        ).status,
+        200,
+      );
+      assert.equal((await collections()).status, 404);
+      assert.equal(
+        (
+          await json(`${api}/${newMembershipId}/confirm`, {
+            key: "encrypted-organization-key-for-new-owner",
+            publicKey,
+          })
+        ).status,
+        200,
+      );
+      const newOwner = await membershipRequest(`/${newMembershipId}`, "GET");
+      assert.equal(newOwner.status, 200);
+      const newOwnerDetails = await newOwner.json<{
+        type: number;
+        accessAll: boolean;
+      }>();
+      assert.equal(newOwnerDetails.type, 0);
+      assert.equal(newOwnerDetails.accessAll, true);
+      assert.equal((await collections()).status, 200);
+
+      const unconfirmedOwner = "unconfirmed-owner@example.com";
+      assert.equal(
+        (await json(`${api}/invite`, { emails: [unconfirmedOwner], type: 0 }))
+          .status,
+        200,
+      );
+      const pending = await database
+        .prepare("SELECT id FROM org_members WHERE email = ? AND org_id = ?")
+        .bind(unconfirmedOwner, orgId)
+        .first<{ id: string }>();
+      assert.ok(pending);
+      assert.equal(
+        (await membershipRequest(`/${pending.id}`, "DELETE")).status,
+        204,
+      );
+      const managerEmail = "collection-manager@example.com";
+      const managerInvite = await json(`${api}/invite`, {
+        emails: [managerEmail],
+        type: 4,
+        permissions: managerPermissions,
+      });
+      assert.equal(managerInvite.status, 200);
+      const invitedManager = await database
+        .prepare(
+          "SELECT role, access_all FROM org_members WHERE email = ? AND org_id = ?",
+        )
+        .bind(managerEmail, orgId)
+        .first();
+      assert.deepEqual(invitedManager, { role: "manager", access_all: 1 });
+    } finally {
+      Object.assign(bindings, {
+        EMAIL: emailBinding,
+        EMAIL_FROM,
+        EMAIL_PROVIDER,
+      });
+      await database
+        .prepare("DELETE FROM organizations WHERE id = ?")
+        .bind(orgId)
+        .run();
+      await database
+        .prepare("DELETE FROM users WHERE email = ?")
+        .bind(recipient)
+        .run();
+      if (oldPolicy)
+        await database
+          .prepare(
+            "UPDATE config SET value = ? WHERE key = 'registration.policy.v1'",
+          )
+          .bind(oldPolicy.value)
+          .run();
+      else
+        await database
+          .prepare("DELETE FROM config WHERE key = 'registration.policy.v1'")
+          .run();
+    }
+  });
+
   test("admits only one concurrent organization member invitation", async () => {
     const targetEmail = `concurrent-invite-${crypto.randomUUID()}@example.com`;
     const registered = await request("/api/edgewarden/accounts/register", {
@@ -943,6 +1579,611 @@ export function registerAdminOrganizationScenarios(
     }
   });
 
+  test("imports and exports a shared vault with collection permissions and atomic writes", async () => {
+    const db = context.database;
+    const findUser = (email: string) =>
+      db
+        .prepare("SELECT id FROM users WHERE email = ?")
+        .bind(email)
+        .first<{ id: string }>();
+    const owner = await findUser(EMAIL);
+    const member = await findUser(MEMBER_EMAIL);
+    assert.ok(owner && member);
+    const orgId = crypto.randomUUID();
+    const restrictedMembership = crypto.randomUUID();
+    const existingCollection = crypto.randomUUID();
+    const timestamp = Math.floor(Date.now() / 1000);
+    const membership = (
+      id: string,
+      userId: string,
+      email: string,
+      accessAll: boolean,
+    ) =>
+      db
+        .prepare(`INSERT INTO org_members
+        (id,org_id,user_id,email,role,status,access_all,key,created_at,updated_at)
+        VALUES (?,?,?,?,?,'confirmed',?,'encrypted-org-key',?,?)`)
+        .bind(
+          id,
+          orgId,
+          userId,
+          email,
+          accessAll ? "owner" : "member",
+          Number(accessAll),
+          timestamp,
+          timestamp,
+        );
+    await db.batch([
+      db
+        .prepare(
+          "INSERT INTO organizations (id,name,created_at,updated_at) VALUES (?,?,?,?)",
+        )
+        .bind(orgId, "Transfer test", timestamp, timestamp),
+      membership(crypto.randomUUID(), owner.id, EMAIL, true),
+      membership(restrictedMembership, member.id, MEMBER_EMAIL, false),
+      db
+        .prepare(
+          "INSERT INTO collections (id,org_id,name,created_at,updated_at) VALUES (?,?,?,?,?)",
+        )
+        .bind(
+          existingCollection,
+          orgId,
+          "existing-encrypted-name",
+          timestamp,
+          timestamp,
+        ),
+      db
+        .prepare(`INSERT INTO collection_members
+        (collection_id,org_member_id,org_id,read_only,hide_passwords) VALUES (?,?,?,1,0)`)
+        .bind(existingCollection, restrictedMembership, orgId),
+    ]);
+    const importData = (data: unknown, token = context.accessToken) =>
+      request(`/api/ciphers/import-organization?organizationId=${orgId}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(data),
+      });
+    const exportData = (token = context.accessToken) =>
+      request(`/api/organizations/${orgId}/export`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+    const legacySourceId = crypto.randomUUID();
+    const cipher = {
+      type: 1,
+      name: "encrypted-shared-item",
+      key: "encrypted-item-key",
+      organizationId: orgId,
+      login: { password: "encrypted-password" },
+    };
+    const input = {
+      collections: [
+        { id: existingCollection, name: "ignored-name" },
+        {
+          id: legacySourceId,
+          name: "encrypted-new-collection",
+          externalId: "external-reference",
+        },
+      ],
+      ciphers: [{ ...cipher, favorite: true }],
+      folders: [{ id: null, name: "encrypted-personal-folder" }],
+      folderRelationships: [{ key: 0, value: 0 }],
+      collectionRelationships: [
+        { key: 0, value: 0 },
+        { key: 0, value: 1 },
+        { key: 0, value: 1 },
+      ],
+    };
+    const counts = () =>
+      db
+        .prepare(`SELECT
+      (SELECT count(*) FROM ciphers WHERE org_id = ?) AS ciphers,
+      (SELECT count(*) FROM collections WHERE org_id = ?) AS collections,
+      (SELECT count(*) FROM folders WHERE user_id = ? AND name = 'encrypted-personal-folder') AS folders`)
+        .bind(orgId, orgId, owner.id)
+        .first();
+    try {
+      assert.equal((await exportData(context.memberAccessToken)).status, 404);
+      assert.equal(
+        (await importData(input, context.memberAccessToken)).status,
+        403,
+      );
+      assert.equal(
+        (
+          await importData({
+            ...input,
+            collectionRelationships: [{ key: 0, value: 9 }],
+          })
+        ).status,
+        400,
+      );
+      assert.equal(
+        (
+          await importData({
+            ...input,
+            ciphers: [{ ...cipher, organizationId: crypto.randomUUID() }],
+          })
+        ).status,
+        400,
+      );
+      assert.deepEqual(await counts(), {
+        ciphers: 0,
+        collections: 1,
+        folders: 0,
+      });
+
+      await db
+        .prepare(`CREATE TRIGGER transfer_fixture_abort BEFORE INSERT ON cipher_collections
+        WHEN NEW.org_id = '${orgId}' BEGIN SELECT RAISE(ABORT, 'transfer fixture failure'); END`)
+        .run();
+      try {
+        assert.equal((await importData(input)).status, 500);
+        assert.deepEqual(await counts(), {
+          ciphers: 0,
+          collections: 1,
+          folders: 0,
+        });
+      } finally {
+        await db.prepare("DROP TRIGGER IF EXISTS transfer_fixture_abort").run();
+      }
+      const imported = await importData(input);
+      assert.equal(imported.status, 200, await imported.text());
+      assert.deepEqual(await counts(), {
+        ciphers: 1,
+        collections: 2,
+        folders: 1,
+      });
+      const exported = await exportData();
+      assert.equal(exported.status, 200, await exported.clone().text());
+      assert.equal(exported.headers.get("cache-control"), "private, no-store");
+      const result = await exported.json<{
+        object: string;
+        collections: Array<{
+          id: string;
+          name: string;
+          externalId: string | null;
+        }>;
+        ciphers: Array<{
+          id: string;
+          organizationId: string;
+          folderId: string | null;
+          name: string;
+          key: string;
+          login: { password: string };
+          collectionIds: string[];
+          favorite: boolean;
+        }>;
+      }>();
+      const createdCollection = result.collections.find(
+        ({ name }) => name === "encrypted-new-collection",
+      );
+      const [createdCipher] = result.ciphers;
+      assert.equal(result.object, "organizationExport");
+      assert.ok(createdCollection);
+      assert.notEqual(createdCollection.id, legacySourceId);
+      assert.equal(createdCollection.externalId, "external-reference");
+      assert.equal(
+        result.collections.find(({ id }) => id === existingCollection)?.name,
+        "existing-encrypted-name",
+      );
+      assert.equal(createdCipher.organizationId, orgId);
+      assert.equal(createdCipher.key, cipher.key);
+      assert.equal(createdCipher.login.password, cipher.login.password);
+      assert.equal(createdCipher.folderId, null);
+      assert.equal(createdCipher.favorite, false);
+      assert.deepEqual(
+        new Set(createdCipher.collectionIds),
+        new Set([existingCollection, createdCollection.id]),
+      );
+      const memberCipher = await request(`/api/ciphers/${createdCipher.id}`, {
+        headers: { authorization: `Bearer ${context.memberAccessToken}` },
+      });
+      assert.equal(memberCipher.status, 200);
+      assert.equal(
+        (await memberCipher.json<{ folderId: string | null }>()).folderId,
+        null,
+      );
+      const mine = await db
+        .prepare(
+          "SELECT folder_id, favorite FROM cipher_user_settings WHERE cipher_id = ? AND user_id = ?",
+        )
+        .bind(createdCipher.id, owner.id)
+        .first<{ folder_id: string; favorite: number }>();
+      assert.ok(mine?.folder_id);
+      assert.equal(mine.favorite, 1);
+
+      const restricted = {
+        collections: input.collections.slice(0, 1),
+        ciphers: [cipher],
+        collectionRelationships: [{ key: 0, value: 0 }],
+      };
+      assert.equal(
+        (await importData(restricted, context.memberAccessToken)).status,
+        403,
+      );
+      await db
+        .prepare(
+          "UPDATE collection_members SET read_only = 0 WHERE org_member_id = ?",
+        )
+        .bind(restrictedMembership)
+        .run();
+      assert.equal(
+        (await importData(restricted, context.memberAccessToken)).status,
+        200,
+      );
+      assert.equal(
+        (
+          await importData(
+            { ...restricted, collectionRelationships: [] },
+            context.memberAccessToken,
+          )
+        ).status,
+        403,
+      );
+      assert.equal((await exportData(context.memberAccessToken)).status, 404);
+    } finally {
+      await db.batch([
+        db.prepare("DELETE FROM organizations WHERE id = ?").bind(orgId),
+        db
+          .prepare(
+            "DELETE FROM folders WHERE user_id = ? AND name = 'encrypted-personal-folder'",
+          )
+          .bind(owner.id),
+      ]);
+    }
+  });
+
+  test("delivers shared item events only to users with collection access", async () => {
+    const db = context.database;
+    const findUser = (email: string) =>
+      db
+        .prepare("SELECT id FROM users WHERE email = ?")
+        .bind(email)
+        .first<{ id: string }>();
+    const owner = await findUser(EMAIL);
+    const member = await findUser(MEMBER_EMAIL);
+    assert.ok(owner && member);
+    const orgId = crypto.randomUUID();
+    const visible = crypto.randomUUID();
+    const hidden = crypto.randomUUID();
+    const unassigned = crypto.randomUUID();
+    const unassignedEmail = `unassigned-${unassigned}@example.com`;
+    const restrictedMembership = crypto.randomUUID();
+    const ts = Math.floor(Date.now() / 1000);
+    const membership = (
+      id: string,
+      userId: string,
+      email: string,
+      accessAll: boolean,
+    ) =>
+      db
+        .prepare(`INSERT INTO org_members
+        (id,org_id,user_id,email,role,status,access_all,key,created_at,updated_at)
+        VALUES (?,?,?,?,?,'confirmed',?,'encrypted-org-key',?,?)`)
+        .bind(
+          id,
+          orgId,
+          userId,
+          email,
+          accessAll ? "owner" : "member",
+          Number(accessAll),
+          ts,
+          ts,
+        );
+    await db.batch([
+      db
+        .prepare(`INSERT INTO users
+        (id,email,master_password_hash,key,kdf_type,kdf_iterations,security_stamp,created_at,updated_at)
+        VALUES (?,?,'synthetic-hash','encrypted-key',0,600000,'test-stamp',?,?)`)
+        .bind(unassigned, unassignedEmail, ts, ts),
+      db
+        .prepare(
+          "INSERT INTO organizations (id,name,created_at,updated_at) VALUES (?,?,?,?)",
+        )
+        .bind(orgId, "Notification organization", ts, ts),
+      membership(crypto.randomUUID(), owner.id, EMAIL, true),
+      membership(restrictedMembership, member.id, MEMBER_EMAIL, false),
+      membership(crypto.randomUUID(), unassigned, unassignedEmail, false),
+      ...[visible, hidden].map((id) =>
+        db
+          .prepare(
+            "INSERT INTO collections (id,org_id,name,created_at,updated_at) VALUES (?,?,?,?,?)",
+          )
+          .bind(id, orgId, "encrypted-collection-name", ts, ts),
+      ),
+      db
+        .prepare(`INSERT INTO collection_members
+        (collection_id,org_member_id,org_id,read_only,hide_passwords) VALUES (?,?,?,1,0)`)
+        .bind(visible, restrictedMembership, orgId),
+    ]);
+    const deliveries = new Map<string, RealtimeMessage>();
+    const realtime = context.bindings.REALTIME;
+    context.bindings.REALTIME = {
+      getByName: (userId: string) => ({
+        async fetch(_input: RequestInfo, init: RequestInit) {
+          deliveries.set(userId, JSON.parse(String(init.body)));
+          return new Response(null, { status: 204 });
+        },
+      }),
+    } as unknown as CloudflareBindings["REALTIME"];
+    const send = (
+      path: string,
+      method: string,
+      payload?: unknown,
+      token = context.accessToken,
+    ) =>
+      request(path, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: payload === undefined ? undefined : JSON.stringify(payload),
+      });
+    const ownerRevision = async () =>
+      (await send("/api/accounts/revision-date", "GET")).json<number>();
+    try {
+      const create = await send("/api/ciphers/create", "POST", {
+        cipher: { type: 2, name: "encrypted-note", organizationId: orgId },
+        collectionIds: [visible, hidden],
+      });
+      assert.equal(create.status, 200, await create.clone().text());
+      const cipher = await create.json<{ id: string; revisionDate: string }>();
+      const path = `/api/ciphers/${cipher.id}`;
+      const received = (
+        userId: string,
+        operation: VaultResourceMessage["operation"],
+        ids: string[],
+      ) => {
+        const message = deliveries.get(userId);
+        assert.ok(message?.type === "vault-resource");
+        assert.equal(message.id, cipher.id);
+        assert.equal(message.organizationId, orgId);
+        assert.equal(message.operation, operation);
+        assert.deepEqual(message.collectionIds?.sort(), ids.sort());
+        assert.equal(message.userId, userId);
+        return message;
+      };
+      assert.equal(
+        received(owner.id, "create", [visible, hidden]).resourceRevisionDate,
+        cipher.revisionDate,
+      );
+      received(member.id, "create", [visible]);
+      assert.equal(deliveries.size, 2);
+
+      deliveries.clear();
+      const previousRevision = await ownerRevision();
+      assert.equal(
+        (
+          await send(
+            `${path}/partial`,
+            "PUT",
+            { favorite: true },
+            context.memberAccessToken,
+          )
+        ).status,
+        200,
+      );
+      received(member.id, "update", [visible]);
+      assert.equal(deliveries.size, 1);
+      assert.equal(await ownerRevision(), previousRevision);
+
+      for (const action of ["archive", "unarchive"]) {
+        deliveries.clear();
+        assert.equal((await send(`${path}/${action}`, "PUT")).status, 200);
+        received(owner.id, "update", [visible, hidden]);
+        assert.equal(deliveries.size, 1);
+      }
+
+      deliveries.clear();
+      assert.equal(
+        (
+          await send(`${path}/collections_v2`, "PUT", {
+            collectionIds: [hidden],
+          })
+        ).status,
+        200,
+      );
+      received(owner.id, "update", [hidden]);
+      const refresh = deliveries.get(member.id);
+      assert.equal(refresh?.type, "vault-revision");
+      assert.equal(refresh && "id" in refresh, false);
+      assert.equal(deliveries.size, 2);
+      assert.equal(
+        (await send(path, "GET", undefined, context.memberAccessToken)).status,
+        404,
+      );
+
+      deliveries.clear();
+      assert.equal(
+        (
+          await send(`${path}/collections`, "PUT", {
+            collectionIds: [visible, hidden],
+          })
+        ).status,
+        200,
+      );
+      received(member.id, "update", [visible]);
+      assert.equal(
+        (await send(path, "GET", undefined, context.memberAccessToken)).status,
+        200,
+      );
+
+      deliveries.clear();
+      const attachmentRequest = {
+        adminRequest: true,
+        fileName: "encrypted-filename",
+        key: "2.AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        fileSize: "3",
+      };
+      const staged = await send(
+        `${path}/attachment/v2`,
+        "POST",
+        attachmentRequest,
+      );
+      assert.equal(staged.status, 200, await staged.clone().text());
+      const metadata = await staged.json<{
+        attachmentId: string;
+        url: string;
+        cipherResponse: unknown;
+        cipherMiniResponse: {
+          id: string;
+          object: string;
+          attachments: { id: string }[];
+        };
+      }>();
+      assert.equal(metadata.cipherResponse, null);
+      assert.equal(metadata.cipherMiniResponse.id, cipher.id);
+      assert.equal(metadata.cipherMiniResponse.object, "cipherMini");
+      assert.ok(
+        metadata.cipherMiniResponse.attachments.some(
+          ({ id }) => id === metadata.attachmentId,
+        ),
+      );
+      const uploadUrl = new URL(metadata.url);
+      const attachmentPath = `${path}/attachment/${metadata.attachmentId}`;
+      assert.equal(deliveries.size, 0);
+      const upload = () =>
+        request(`${uploadUrl.pathname}${uploadUrl.search}`, {
+          method: "PUT",
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": "3",
+          },
+          body: new Uint8Array([1, 2, 3]),
+        });
+      const uploadFromClient = () => {
+        const form = new FormData();
+        form.set(
+          "data",
+          new File([new Uint8Array([1, 2, 3])], "attachment.bin"),
+        );
+        return request(attachmentPath, {
+          method: "POST",
+          headers: { authorization: `Bearer ${context.accessToken}` },
+          body: form,
+        });
+      };
+      assert.equal((await send(`${attachmentPath}/renew`, "GET")).status, 200);
+      const setOwnerRole = (role: string) =>
+        db
+          .prepare(
+            "UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?",
+          )
+          .bind(role, orgId, owner.id)
+          .run();
+      await setOwnerRole("member");
+      try {
+        assert.equal(
+          (await send(`${path}/attachment/v2`, "POST", attachmentRequest))
+            .status,
+          404,
+        );
+        assert.equal(
+          (await send(`${attachmentPath}/renew`, "GET")).status,
+          404,
+        );
+        assert.equal((await upload()).status, 404);
+        assert.equal((await uploadFromClient()).status, 404);
+        assert.equal(deliveries.size, 0);
+      } finally {
+        await setOwnerRole("owner");
+      }
+      assert.equal((await uploadFromClient()).status, 201);
+      received(member.id, "update", [visible]);
+      assert.equal(deliveries.size, 2);
+      deliveries.clear();
+      assert.equal((await upload()).status, 201);
+      assert.equal(deliveries.size, 0);
+      const abortable = await send(
+        `${path}/attachment/v2`,
+        "POST",
+        attachmentRequest,
+      );
+      assert.equal(abortable.status, 200, await abortable.clone().text());
+      const aborted = await abortable.json<{ attachmentId: string }>();
+      const abortedPath = `${path}/attachment/${aborted.attachmentId}`;
+      assert.equal((await send(`${abortedPath}/admin`, "DELETE")).status, 200);
+      assert.equal((await send(`${abortedPath}/renew`, "GET")).status, 404);
+
+      const readAsMember = () =>
+        send(attachmentPath, "GET", undefined, context.memberAccessToken);
+      const memberAttachment = await readAsMember();
+      assert.equal(memberAttachment.status, 200);
+      const downloadUrl = new URL(
+        (await memberAttachment.json<{ url: string }>()).url,
+      );
+      const download = () =>
+        request(`${downloadUrl.pathname}${downloadUrl.search}`);
+      const originalDownload = await download();
+      assert.equal(originalDownload.status, 200);
+      assert.deepEqual(
+        new Uint8Array(await originalDownload.arrayBuffer()),
+        new Uint8Array([1, 2, 3]),
+      );
+      const assignCollections = (collectionIds: string[]) =>
+        send(`${path}/collections_v2`, "PUT", { collectionIds });
+      assert.equal((await assignCollections([hidden])).status, 200);
+      assert.equal((await readAsMember()).status, 404);
+      assert.equal((await download()).status, 404);
+      assert.equal((await assignCollections([visible, hidden])).status, 200);
+      deliveries.clear();
+
+      assert.equal(
+        (
+          await send("/api/ciphers/bulk-collections", "POST", {
+            organizationId: orgId,
+            cipherIds: [cipher.id],
+            collectionIds: [hidden],
+            removeCollections: false,
+          })
+        ).status,
+        200,
+      );
+      assert.equal(deliveries.size, 3);
+      assert.ok(
+        [...deliveries.values()].every(
+          (message) => message.type === "vault-revision",
+        ),
+      );
+
+      deliveries.clear();
+      assert.equal((await send(`${path}/delete`, "PUT")).status, 200);
+      assert.equal(received(member.id, "update", [visible]).action, "upsert");
+      const trash = await send(
+        path,
+        "GET",
+        undefined,
+        context.memberAccessToken,
+      );
+      assert.ok(
+        (await trash.json<{ deletedDate: string | null }>()).deletedDate,
+      );
+      assert.equal(deliveries.size, 2);
+
+      deliveries.clear();
+      assert.equal((await send(path, "DELETE")).status, 200);
+      assert.equal(
+        received(owner.id, "delete", [visible, hidden]).action,
+        "delete",
+      );
+      assert.equal(received(member.id, "delete", [visible]).action, "delete");
+      assert.equal(deliveries.size, 2);
+      assert.equal(
+        (await send(path, "GET", undefined, context.memberAccessToken)).status,
+        404,
+      );
+    } finally {
+      context.bindings.REALTIME = realtime;
+      await db.batch([
+        db.prepare("DELETE FROM organizations WHERE id = ?").bind(orgId),
+        db.prepare("DELETE FROM users WHERE id = ?").bind(unassigned),
+      ]);
+    }
+  });
+
   // This end-to-end scenario performs many sequential requests and awaits their
   // background work; allow headroom on shared CI runners without relaxing assertions.
   test("enforces organization collection visibility and read-only writes", async () => {
@@ -1077,6 +2318,17 @@ export function registerAdminOrganizationScenarios(
         object: "userKey",
       },
     );
+    assert.deepEqual(
+      await request(`/api/users/${restrictedUser.id}/keys`, {
+        headers: { authorization: `Bearer ${context.accessToken}` },
+      }).then((response) => response.json()),
+      {
+        object: "publicKeys",
+        publicKey: "member-public-key",
+        signedPublicKey: null,
+        verifyingKey: null,
+      },
+    );
     const restrictedCollections = await request("/api/collections", {
       headers: { authorization: `Bearer ${context.memberAccessToken}` },
     });
@@ -1104,6 +2356,251 @@ export function registerAdminOrganizationScenarios(
       ).data.map((collection) => [collection.id, collection.readOnly]),
       [[collectionId, false]],
     );
+    const collectionApi = (
+      path: string,
+      method = "GET",
+      data?: unknown,
+      token = context.accessToken,
+    ) =>
+      request(`/api/organizations/${orgId}/collections${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(data ? { "content-type": "application/json" } : {}),
+        },
+        body: data === undefined ? undefined : JSON.stringify(data),
+      });
+    const grant = {
+      id: restrictedMemberId,
+      readOnly: true,
+      hidePasswords: true,
+      manage: false,
+    };
+    const createdCollection = await collectionApi("", "POST", {
+      name: "encrypted-managed-collection",
+      externalId: "compat-collection",
+      groups: [],
+      users: [grant],
+    });
+    assert.equal(
+      createdCollection.status,
+      201,
+      await createdCollection.clone().text(),
+    );
+    const createdCollectionDetails = await createdCollection.json<{
+      id: string;
+      externalId: string;
+      object: string;
+      users: unknown[];
+    }>();
+    const managedPath = `/${createdCollectionDetails.id}`;
+    assert.equal(createdCollectionDetails.object, "collectionAccessDetails");
+    assert.equal(createdCollectionDetails.externalId, "compat-collection");
+    assert.deepEqual(createdCollectionDetails.users, [grant]);
+    assert.deepEqual(
+      await (await collectionApi(`${managedPath}/users`)).json(),
+      [grant],
+    );
+    assert.deepEqual(
+      await (await collectionApi(`${managedPath}/details`)).json(),
+      createdCollectionDetails,
+    );
+    const detailedList = await collectionApi("/details");
+    assert.equal(detailedList.status, 200);
+    assert.ok(
+      (await detailedList.json<{ data: { id: string }[] }>()).data.some(
+        ({ id }) => id === createdCollectionDetails.id,
+      ),
+    );
+    assert.equal(
+      (
+        await collectionApi(
+          managedPath,
+          "GET",
+          undefined,
+          context.memberAccessToken,
+        )
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await collectionApi(
+          `${managedPath}/details`,
+          "GET",
+          undefined,
+          context.memberAccessToken,
+        )
+      ).status,
+      404,
+    );
+    assert.equal(
+      (await collectionApi(`/${otherCollectionId}/details`)).status,
+      404,
+    );
+    const restrictedDetails = await collectionApi(
+      "/details",
+      "GET",
+      undefined,
+      context.memberAccessToken,
+    );
+    assert.equal(restrictedDetails.status, 200);
+    assert.deepEqual(
+      (await restrictedDetails.json<{ data: unknown[] }>()).data,
+      [],
+    );
+
+    const invalidGrants = await collectionApi(managedPath, "PUT", {
+      name: "should-not-be-written",
+      users: [{ ...grant, id: crypto.randomUUID() }],
+    });
+    assert.equal(invalidGrants.status, 404);
+    const changedGrant = { ...grant, readOnly: false };
+    const changedCollection = await collectionApi(managedPath, "PUT", {
+      users: [changedGrant],
+      externalId: null,
+    });
+    assert.equal(
+      changedCollection.status,
+      200,
+      await changedCollection.clone().text(),
+    );
+    assert.deepEqual(
+      await (await collectionApi(`${managedPath}/users`)).json(),
+      [changedGrant],
+    );
+    const renamedCollection = await collectionApi(managedPath, "PUT", {
+      name: "encrypted-renamed-managed-collection",
+    });
+    assert.equal(renamedCollection.status, 200);
+    assert.deepEqual(
+      await (await collectionApi(`${managedPath}/users`)).json(),
+      [changedGrant],
+    );
+    assert.equal(
+      (await collectionApi(managedPath, "PUT", { users: [] })).status,
+      200,
+    );
+    assert.equal(
+      (
+        await collectionApi(
+          managedPath,
+          "GET",
+          undefined,
+          context.memberAccessToken,
+        )
+      ).status,
+      404,
+    );
+    const secondManaged = await collectionApi("", "POST", {
+      name: "second-encrypted-managed-collection",
+    });
+    assert.equal(secondManaged.status, 201, await secondManaged.clone().text());
+    const { id: secondManagedId } = await secondManaged.json<{ id: string }>();
+    const ownerGrant = {
+      id: ownerMemberId,
+      readOnly: false,
+      hidePasswords: false,
+      manage: true,
+    };
+    const savedOwnerGrant = await collectionApi(managedPath, "PUT", {
+      users: [ownerGrant],
+    });
+    assert.equal(
+      savedOwnerGrant.status,
+      200,
+      await savedOwnerGrant.clone().text(),
+    );
+    await context.database
+      .prepare("UPDATE org_members SET role = 'admin' WHERE id = ?")
+      .bind(restrictedMemberId)
+      .run();
+    try {
+      const escalation = await collectionApi(
+        managedPath,
+        "PUT",
+        { users: [ownerGrant, changedGrant] },
+        context.memberAccessToken,
+      );
+      assert.equal(escalation.status, 403);
+    } finally {
+      await context.database
+        .prepare("UPDATE org_members SET role = 'member' WHERE id = ?")
+        .bind(restrictedMemberId)
+        .run();
+    }
+    const bulkAssign = (collectionIds: string[], users: unknown[]) =>
+      collectionApi("/bulk-access", "POST", {
+        collectionIds,
+        users,
+        groups: [],
+      });
+    assert.equal(
+      (
+        await bulkAssign(
+          [createdCollectionDetails.id, otherCollectionId],
+          [grant],
+        )
+      ).status,
+      404,
+    );
+    assert.deepEqual(
+      await (await collectionApi(`${managedPath}/users`)).json(),
+      [ownerGrant],
+    );
+    const managedIds = [createdCollectionDetails.id, secondManagedId];
+    assert.equal((await bulkAssign(managedIds, [grant])).status, 200);
+    assert.equal((await bulkAssign(managedIds, [changedGrant])).status, 200);
+    const firstGrants = await (
+      await collectionApi(`${managedPath}/users`)
+    ).json<(typeof grant)[]>();
+    assert.deepEqual(
+      firstGrants.sort((left, right) => left.id.localeCompare(right.id)),
+      [ownerGrant, changedGrant].sort((left, right) =>
+        left.id.localeCompare(right.id),
+      ),
+    );
+    assert.deepEqual(
+      await (await collectionApi(`/${secondManagedId}/users`)).json(),
+      [changedGrant],
+    );
+
+    const sharedByBoth = await request("/api/ciphers", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${context.accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        type: 1,
+        name: "encrypted-collection-delete-guard",
+        organizationId: orgId,
+        collectionIds: managedIds,
+      }),
+    });
+    assert.equal(sharedByBoth.status, 200, await sharedByBoth.clone().text());
+    const { id: sharedByBothId } = await sharedByBoth.json<{ id: string }>();
+    const bulkDelete = (ids: string[]) => collectionApi("", "DELETE", { ids });
+    assert.equal(
+      (await bulkDelete([createdCollectionDetails.id, otherCollectionId]))
+        .status,
+      404,
+    );
+    assert.equal((await bulkDelete(managedIds)).status, 409);
+    for (const id of managedIds)
+      assert.equal((await collectionApi(`/${id}`)).status, 200);
+    assert.equal(
+      (
+        await request(`/api/ciphers/${sharedByBothId}`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${context.accessToken}` },
+        })
+      ).status,
+      200,
+    );
+    assert.equal((await bulkDelete(managedIds)).status, 204);
+    for (const id of managedIds)
+      assert.equal((await collectionApi(`/${id}`)).status, 404);
     assert.equal(
       (
         await request(`/api/organizations/${orgId}`, {
@@ -1658,6 +3155,50 @@ export function registerAdminOrganizationScenarios(
       });
       assert.equal(readable.status, 200);
     }
+    await context.database
+      .prepare(
+        "UPDATE collection_members SET hide_passwords = 1 WHERE collection_id = ? AND org_member_id = ?",
+      )
+      .bind(collectionId, restrictedMemberId)
+      .run();
+    const hiddenPermissionHeaders = {
+      authorization: `Bearer ${context.memberAccessToken}`,
+      "content-type": "application/json",
+    };
+    const hiddenUnchanged = await request(
+      `/api/ciphers/${cipher.id}/collections`,
+      {
+        method: "PUT",
+        headers: hiddenPermissionHeaders,
+        body: JSON.stringify({
+          collectionIds: [collectionId, secondCollectionId],
+        }),
+      },
+    );
+    assert.equal(
+      hiddenUnchanged.status,
+      200,
+      await hiddenUnchanged.clone().text(),
+    );
+    const hiddenReassign = await request(
+      `/api/ciphers/${cipher.id}/collections`,
+      {
+        method: "PUT",
+        headers: hiddenPermissionHeaders,
+        body: JSON.stringify({ collectionIds: [collectionId] }),
+      },
+    );
+    assert.equal(
+      hiddenReassign.status,
+      403,
+      await hiddenReassign.clone().text(),
+    );
+    await context.database
+      .prepare(
+        "UPDATE collection_members SET hide_passwords = 0 WHERE collection_id = ? AND org_member_id = ?",
+      )
+      .bind(collectionId, restrictedMemberId)
+      .run();
     await context.database.batch([
       context.database
         .prepare(
@@ -1854,6 +3395,7 @@ export function registerAdminOrganizationScenarios(
       persistedApiKey?.api_key_encrypted ?? "",
       new RegExp(apiKey),
     );
+    const apiDevice = crypto.randomUUID();
     const apiSession = await request("/identity/connect/token", {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -1861,9 +3403,41 @@ export function registerAdminOrganizationScenarios(
         grant_type: "client_credentials",
         client_id: `user.${owner.id}`,
         client_secret: apiKey,
+        deviceIdentifier: apiDevice,
+        deviceName: "API key smoke device",
+        deviceType: "14",
       }),
     });
     assert.equal(apiSession.status, 200, await apiSession.clone().text());
+    const apiSessionBody = await apiSession.json<{
+      access_token: string;
+      refresh_token?: string;
+      scope: string;
+      Kdf: number;
+      KdfIterations: number;
+      userDecryptionOptions: unknown;
+    }>();
+    assert.equal(apiSessionBody.scope, "api");
+    assert.equal(apiSessionBody.refresh_token, undefined);
+    assert.equal(apiSessionBody.Kdf, 0);
+    assert.equal(apiSessionBody.KdfIterations, 600_000);
+    assert.ok(apiSessionBody.userDecryptionOptions);
+    const syncAsApiKey = () =>
+      request("/api/sync", {
+        headers: { authorization: `Bearer ${apiSessionBody.access_token}` },
+      });
+    assert.equal((await syncAsApiKey()).status, 200);
+    const deviceRow = await context.database
+      .prepare("SELECT id FROM devices WHERE user_id = ? AND device_identifier = ?")
+      .bind(owner.id, apiDevice)
+      .first<{ id: string }>();
+    assert.ok(deviceRow);
+    const removedDevice = await request(`/api/devices/${deviceRow.id}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${context.accessToken}` },
+    });
+    assert.ok(removedDevice.ok);
+    assert.equal((await syncAsApiKey()).status, 401);
     const backupResponse = await request("/api/admin/backup/export", {
       method: "POST",
       headers: {

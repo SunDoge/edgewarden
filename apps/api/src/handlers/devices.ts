@@ -13,6 +13,10 @@ import {
   UntrustDevicesSchema,
   UpdateDevicesTrustSchema,
 } from "../schemas/requests";
+import {
+  notifyAccountLogout,
+  notifyRevokedDeviceSessions,
+} from "../services/account-logout";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
 import { invalidateUserCache, verifyPassword } from "../services/auth";
 import {
@@ -144,7 +148,7 @@ export const updateDevicesTrust = factory.createHandlers(
     const rotationToken = crypto.randomUUID();
     const expectedDevices = JSON.stringify(
       devices.map((device) => ({
-        id: device.device_identifier,
+        id: device.id,
         mutationToken: device.mutation_token,
       })),
     );
@@ -159,12 +163,14 @@ export const updateDevicesTrust = factory.createHandlers(
         })
         .where("user_id", "=", user.id)
         .where("device_identifier", "=", currentIdentifier)
-        .where(sql<boolean>`NOT EXISTS (
+        .where(sql<boolean>`(
+					SELECT count(*) FROM devices WHERE user_id = ${user.id}
+				) = ${devices.length} AND NOT EXISTS (
 					SELECT 1 FROM json_each(${expectedDevices}) expected
 					LEFT JOIN devices device
 					  ON device.user_id = ${user.id}
-					 AND device.device_identifier = json_extract(expected.value, '$.id')
-					WHERE device.device_identifier IS NULL
+					 AND device.id = json_extract(expected.value, '$.id')
+					WHERE device.id IS NULL
 					   OR device.mutation_token IS NOT json_extract(expected.value, '$.mutationToken')
 				)`),
       ...devices
@@ -219,28 +225,27 @@ export const untrustDevices = factory.createHandlers(
     const db = c.get("db");
     const userId = c.get("user").id;
     const ids = c.req.valid("json").devices;
-    const owned = ids.length
-      ? await db
-          .selectFrom("devices")
-          .select("id")
-          .where("user_id", "=", userId)
-          .where(textColumnInJson("id", ids))
-          .execute()
-      : [];
-    if (owned.length !== ids.length) return errorResponse("Forbidden", 403);
-    if (ids.length) {
-      await db
-        .updateTable("devices")
-        .set({
-          encrypted_user_key: null,
-          encrypted_public_key: null,
-          encrypted_private_key: null,
-          updated_at: now(),
-        })
-        .where("user_id", "=", userId)
-        .where(textColumnInJson("id", ids))
-        .execute();
-    }
+    if (!ids.length) return new Response(null, { status: 204 });
+    const ownedCount = db
+      .selectFrom("devices as owned")
+      .select(({ fn }) => fn.countAll<number>().as("count"))
+      .where("owned.user_id", "=", userId)
+      .where(textColumnInJson("owned.id", ids));
+    const result = await db
+      .updateTable("devices")
+      .set({
+        encrypted_user_key: null,
+        encrypted_public_key: null,
+        encrypted_private_key: null,
+        updated_at: sql<number>`MAX(updated_at + 1, ${now()})`,
+        mutation_token: crypto.randomUUID(),
+      })
+      .where("user_id", "=", userId)
+      .where(textColumnInJson("id", ids))
+      .where((eb) => eb(ownedCount, "=", ids.length))
+      .executeTakeFirst();
+    if (result.numUpdatedRows !== BigInt(ids.length))
+      return errorResponse("Forbidden", 403);
     return new Response(null, { status: 204 });
   },
 );
@@ -248,6 +253,21 @@ export const untrustDevices = factory.createHandlers(
 export const getDevice = factory.createHandlers(async (c) =>
   c.json(deviceToResponse(c.get("device"))),
 );
+
+export const getProtectedDevice = factory.createHandlers(async (c) => {
+  const device = c.get("device");
+  c.header("Cache-Control", "no-store");
+  return c.json({
+    id: device.id,
+    name: device.name,
+    type: device.type,
+    identifier: device.device_identifier,
+    creationDate: toIso(device.created_at),
+    encryptedUserKey: device.encrypted_user_key ?? null,
+    encryptedPublicKey: device.encrypted_public_key ?? null,
+    object: "protectedDevice",
+  });
+});
 
 export const createDevice = factory.createHandlers(
   vValidator("json", DeviceSchema),
@@ -371,40 +391,64 @@ export const updateDevicePushToken = factory.createHandlers(
     if (!(await resolvePushRelayStatus(c.get("db"), c.env)).enabled)
       return new Response(null, { status: 200 });
     const device = c.get("device");
-    await c
+    const userId = c.get("user").id;
+    const updated = await c
       .get("db")
       .updateTable("devices")
       .set({
         push_token: c.req.valid("json").pushToken,
-        push_uuid: device.push_uuid ?? crypto.randomUUID(),
-        updated_at: now(),
+        push_uuid: sql<string>`COALESCE(push_uuid, ${crypto.randomUUID()})`,
+        updated_at: sql<number>`MAX(updated_at + 1, ${now()})`,
+        mutation_token: crypto.randomUUID(),
       })
-      .where("user_id", "=", c.get("user").id)
-      .where("device_identifier", "=", device.device_identifier)
-      .execute();
-    c.executionCtx.waitUntil(
-      pushDeviceRegistrationFromDatabase(
-        c.env,
-        c.get("user").id,
-        device.device_identifier,
-      ).catch((error) =>
-        logPushRelayFailure("push.device.register.failed", error),
-      ),
-    );
-    return new Response(null, { status: 200 });
+      .where("user_id", "=", userId)
+      .where("id", "=", device.id)
+      .executeTakeFirst();
+    if (updated.numUpdatedRows !== 1n)
+      return errorResponse("Device not found", 404);
+    // Native clients record a successful registration as soon as they receive
+    // a successful response. They need to retry when the relay rejects it.
+    try {
+      if (
+        await pushDeviceRegistrationFromDatabase(
+          c.env,
+          userId,
+          device.device_identifier,
+        )
+      )
+        return new Response(null, { status: 200 });
+    } catch (error) {
+      logPushRelayFailure("push.device.register.failed", error);
+    }
+    return errorResponse("Could not register device for notifications", 502);
   },
 );
 
 export const clearDevicePushToken = factory.createHandlers(async (c) => {
   const device = c.get("device");
-  await c
-    .get("db")
-    .updateTable("devices")
-    .set({ push_token: null, push_uuid: null, updated_at: now() })
-    .where("user_id", "=", c.get("user").id)
-    .where("device_identifier", "=", device.device_identifier)
-    .execute();
-  schedulePushUnregistration(c, [device.push_uuid]);
+  const db = c.get("db");
+  const userId = c.get("user").id;
+  // Keep the registration ID from the same transaction that clears it.
+  const [previous] = await c.get("dbDialect").batch([
+    db
+      .selectFrom("devices")
+      .select("push_uuid")
+      .where("id", "=", device.id)
+      .where("user_id", "=", userId),
+    db
+      .updateTable("devices")
+      .set({
+        push_token: null,
+        push_uuid: null,
+        updated_at: sql<number>`MAX(updated_at + 1, ${now()})`,
+        mutation_token: crypto.randomUUID(),
+      })
+      .where("id", "=", device.id)
+      .where("user_id", "=", userId),
+  ]);
+  const removed = previous.rows[0];
+  if (!removed) return errorResponse("Device not found", 404);
+  schedulePushUnregistration(c, [removed.push_uuid]);
   return new Response(null, { status: 200 });
 });
 
@@ -461,6 +505,7 @@ export const deleteDevice = factory.createHandlers(async (c) => {
   if (deleted.numAffectedRows !== 1n)
     return errorResponse("Device not found", 404);
   invalidateUserCache(userId);
+  notifyRevokedDeviceSessions(c, userId, [device]);
   schedulePushUnregistration(c, [device.push_uuid]);
   return new Response(null, { status: 200 });
 });
@@ -539,16 +584,17 @@ export const deleteDevices = factory.createHandlers(
 							where json_extract(expected.value, '$.id') = devices.id
 							  and devices.session_stamp is json_extract(expected.value, '$.session_stamp')
 							  and devices.mutation_token is json_extract(expected.value, '$.mutation_token')
-						)`),
+						)`)
+          .returning(["device_identifier", "session_stamp", "push_uuid"]),
       ]);
-      const deletedCount = Number(deleted.numAffectedRows ?? 0n);
+      const deletedCount = deleted.rows.length;
       if (deletedCount) {
         invalidateUserCache(userId);
-        if (deletedCount === ownedDevices.length)
-          schedulePushUnregistration(
-            c,
-            ownedDevices.map(({ push_uuid }) => push_uuid),
-          );
+        notifyRevokedDeviceSessions(c, userId, deleted.rows);
+        schedulePushUnregistration(
+          c,
+          deleted.rows.map(({ push_uuid }) => push_uuid),
+        );
       }
       return c.json({ deleted: deletedCount });
     }
@@ -650,7 +696,7 @@ export const deleteAllDevices = factory.createHandlers(
       ]);
     if (claimed.numAffectedRows !== 1n)
       return errorResponse("Account security changed by another request", 409);
-    invalidateUserCache(userId);
+    notifyAccountLogout(c);
     schedulePushUnregistration(
       c,
       pushDevices.map(({ push_uuid }) => push_uuid),

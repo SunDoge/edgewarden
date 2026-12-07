@@ -5,12 +5,20 @@ import type { WorkerBindings } from "../worker-bindings";
 import {
   createAccountPasskeyToken,
   getAccountPasskeyRpConfig,
+  isSerializedEncString,
+  matchesPasskeyManagementAuthorization,
   normalizeRegistrationResponse,
   verifyAccountPasskeyToken,
 } from "./account-passkeys";
 import { deriveJwtPurposeSecret } from "./jwt";
 
 const JWT_SECRET = "account-passkey-test-secret-at-least-thirty-two-characters";
+
+test("accepts a V2 passkey public-key envelope and rejects invalid framing", () => {
+  assert.equal(isSerializedEncString("7.AQIDBA=="), true);
+  assert.equal(isSerializedEncString("7.AQID|BA=="), false);
+  assert.equal(isSerializedEncString("7."), false);
+});
 
 test("preserves legacy WebAuthn transports while filtering unsupported values", () => {
   const transports = [
@@ -110,6 +118,39 @@ test("validates account passkey token claims after signature verification", asyn
   assert.equal(
     await verifyAccountPasskeyToken(JWT_SECRET, token, "UpdateKeySet", "login"),
     null,
+  );
+
+  const managementToken = await createAccountPasskeyToken(JWT_SECRET, {
+    scope: "UpdateKeySet",
+    challenge: "challenge",
+    userId: "user-id",
+    rpId: "vault.example.com",
+    purpose: "login",
+    management: { securityStamp: "session-stamp", accountKeyRotationId: null },
+    credentialId: "selected-credential",
+  });
+  const management = await verifyAccountPasskeyToken(
+    JWT_SECRET,
+    managementToken,
+    "UpdateKeySet",
+    "login",
+  );
+  assert.ok(management);
+  assert.equal(management.credentialId, "selected-credential");
+  const current = {
+    security_stamp: "session-stamp",
+    account_key_rotation_id: null,
+  };
+  assert.equal(
+    matchesPasskeyManagementAuthorization(management, current),
+    true,
+  );
+  assert.equal(
+    matchesPasskeyManagementAuthorization(management, {
+      ...current,
+      account_key_rotation_id: "new-key-rotation",
+    }),
+    false,
   );
 
   const now = Math.floor(Date.now() / 1000);

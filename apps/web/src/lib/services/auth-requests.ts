@@ -1,12 +1,19 @@
 import * as m from "#lib/paraglide/messages.js";
 import { long as fingerprintWords } from "@wordlist/english-eff/long";
 import type { TokenResponse } from "@edgewarden/shared";
+import { type LoginSecondFactor, loginSecondFactorForm } from "./api-auth";
 import {
   browserDeviceName,
   getOrCreateDeviceIdentifier,
   WEB_DEVICE_TYPE,
 } from "./client-device";
 import { rpc, rpcJson, rpcVoid } from "./rpc";
+import {
+  decodeAccountUserKey,
+  decryptAccountKeyEnvelope,
+  wrapAccountUserKey,
+} from "./account-key-rsa";
+import type { VaultSymmetricKey } from "./vault-v2-crypto";
 import {
   bytesToBase64,
   base64ToBytes,
@@ -26,6 +33,7 @@ export interface AuthRequest {
   approved: boolean | null;
   responseDate: string | null;
   key: string | null;
+  masterPasswordHash: string | null;
   fingerprintPhrase: string;
 }
 
@@ -73,6 +81,10 @@ export function normalizeAuthRequest(
     responseDate:
       typeof raw.responseDate === "string" ? raw.responseDate : null,
     key: typeof raw.key === "string" ? raw.key : null,
+    masterPasswordHash:
+      typeof raw.masterPasswordHash === "string"
+        ? raw.masterPasswordHash
+        : null,
   };
 }
 
@@ -86,11 +98,9 @@ export interface DeviceLoginRequest {
   creationDate: string;
 }
 
-export interface ApprovedDeviceLogin {
+export type ApprovedDeviceLogin = {
   request: DeviceLoginRequest;
-  encKey: Uint8Array;
-  macKey: Uint8Array;
-}
+} & ({ vaultKey: VaultSymmetricKey } | { masterKey: ArrayBuffer });
 
 function randomAlphanumeric(length: number): string {
   const alphabet =
@@ -174,39 +184,43 @@ export async function pollDeviceLoginRequest(
   if (!response.approved) return "declined";
   if (!response.key)
     throw new Error(m.ui_the_approval_response_is_missing_a_valid_vault_key());
-  const { encKey, macKey } = await decryptApprovedVaultKey(
-    response.key,
-    request.privateKey,
-  );
-
-  return { request, encKey, macKey };
+  if (response.masterPasswordHash) {
+    const raw = await decryptAccountKeyEnvelope(
+      request.privateKey,
+      response.key,
+    );
+    if (raw.length !== 32)
+      throw new Error(m.ui_invalid_vault_key_length_in_approval_response());
+    return { request, masterKey: toBufferSource(raw) };
+  }
+  return {
+    request,
+    vaultKey: await decryptApprovedVaultKey(response.key, request.privateKey),
+  };
 }
 
 export async function decryptApprovedVaultKey(
   encryptedKey: string,
   privateKey: CryptoKey,
-): Promise<{ encKey: Uint8Array; macKey: Uint8Array }> {
+): Promise<VaultSymmetricKey> {
   if (!encryptedKey.startsWith("4."))
     throw new Error(m.ui_the_approval_response_is_missing_a_valid_vault_key());
-  const raw = new Uint8Array(
-    await crypto.subtle.decrypt(
-      { name: "RSA-OAEP" },
-      privateKey,
-      toBufferSource(base64ToBytes(encryptedKey.slice(2))),
-    ),
-  );
-  if (raw.length !== 64)
+  const raw = await decryptAccountKeyEnvelope(privateKey, encryptedKey);
+  try {
+    return await decodeAccountUserKey(raw);
+  } catch {
     throw new Error(m.ui_invalid_vault_key_length_in_approval_response());
-  return { encKey: raw.slice(0, 32), macKey: raw.slice(32, 64) };
+  } finally {
+    raw.fill(0);
+  }
 }
 
 export async function exchangeApprovedDeviceLogin(
   approved: ApprovedDeviceLogin,
-  twoFactor?: { token: string; provider?: string },
+  twoFactor?: LoginSecondFactor,
 ): Promise<{
   accessToken: string;
-  encKey: Uint8Array;
-  macKey: Uint8Array;
+  vaultKey: VaultSymmetricKey;
 }> {
   const { request } = approved;
   const token = (await rpcJson(
@@ -220,19 +234,20 @@ export async function exchangeApprovedDeviceLogin(
         deviceIdentifier: getOrCreateDeviceIdentifier(),
         deviceName: browserDeviceName(),
         deviceType: String(WEB_DEVICE_TYPE),
-        ...(twoFactor
-          ? {
-              twoFactorToken: twoFactor.token.trim(),
-              twoFactorProvider: twoFactor.provider ?? "0",
-            }
-          : {}),
+        ...loginSecondFactorForm(twoFactor),
       },
     }),
   )) as TokenResponse;
+  const vaultKey =
+    "vaultKey" in approved
+      ? approved.vaultKey
+      : await (await import("./vault-v2-crypto")).unlockPasswordWrappedVaultKey(
+          token.Key,
+          approved.masterKey,
+        );
   return {
     accessToken: token.access_token,
-    encKey: approved.encKey,
-    macKey: approved.macKey,
+    vaultKey,
   };
 }
 
@@ -286,14 +301,13 @@ export async function listPendingAuthRequestsApi(
 
 export async function encryptVaultKeyForAuthRequest(
   requestPublicKey: string,
-  symEncKey: Uint8Array,
-  symMacKey: Uint8Array,
+  vaultKey: VaultSymmetricKey,
 ): Promise<string> {
-  if (symEncKey.length !== 32 || symMacKey.length !== 32)
+  if (
+    vaultKey.algorithm === "legacy" &&
+    (vaultKey.encKey.length !== 32 || vaultKey.macKey.length !== 32)
+  )
     throw new Error(m.ui_invalid_vault_key());
-  const userKey = new Uint8Array(64);
-  userKey.set(symEncKey, 0);
-  userKey.set(symMacKey, 32);
   const publicKey = await crypto.subtle.importKey(
     "spki",
     toBufferSource(base64ToBytes(requestPublicKey)),
@@ -301,12 +315,7 @@ export async function encryptVaultKeyForAuthRequest(
     false,
     ["encrypt"],
   );
-  const encrypted = await crypto.subtle.encrypt(
-    { name: "RSA-OAEP" },
-    publicKey,
-    toBufferSource(userKey),
-  );
-  return `4.${bytesToBase64(new Uint8Array(encrypted))}`;
+  return wrapAccountUserKey(publicKey, vaultKey);
 }
 
 export async function respondToAuthRequestApi(

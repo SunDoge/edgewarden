@@ -11,7 +11,7 @@
     respondToAuthRequestApi,
     type AuthRequest,
   } from "#lib/services/auth-requests.ts";
-  import { vault } from "#lib/stores/vault.svelte.ts";
+  import { getVaultOwnerKey } from "#lib/stores/vault.svelte.ts";
   import { RefreshCw, ShieldCheck } from "@lucide/svelte";
 
   let {
@@ -57,14 +57,11 @@
     try {
       let key: string | undefined;
       if (approved) {
-        if (!vault.symEncKey || !vault.symMacKey) {
+        const vaultKey = getVaultOwnerKey();
+        if (!vaultKey) {
           throw new Error(m.ui_vault_key_is_unavailable_unlock_your_vault_again());
         }
-        key = await encryptVaultKeyForAuthRequest(
-          request.publicKey,
-          vault.symEncKey,
-          vault.symMacKey,
-        );
+        key = await encryptVaultKeyForAuthRequest(request.publicKey, vaultKey);
       }
       await respondToAuthRequestApi(request.id, approved, key);
       requests = requests.filter((item) => item.id !== request.id);
