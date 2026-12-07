@@ -208,6 +208,8 @@ Core scope includes:
   The pending approval list also includes unregistered devices. Once a more
   recent request has been created, an older request from that device cannot
   reappear in the list or be approved.
+  Approving or rejecting a request rechecks the signed-in session and the
+  responding device in the same write that records the decision.
   Account-login passkey management accepts a master password hash or a
   one-time email code. Management challenges expire on account-session
   revocation or account-key rotation.

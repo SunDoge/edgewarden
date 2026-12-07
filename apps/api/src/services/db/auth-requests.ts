@@ -144,6 +144,7 @@ export async function approveAuthRequest(
   responseDeviceIdentifier: string,
   key: string | null,
   masterPasswordHash: string | null,
+  requires?: Expression<boolean>,
 ): Promise<boolean> {
   const timestamp = now();
   const cutoff = timestamp - AUTH_REQUEST_TTL_SECONDS;
@@ -162,6 +163,7 @@ export async function approveAuthRequest(
     .where("authentication_date", "is", null)
     .where("consumption_token", "is", null)
     .where("creation_date", ">=", cutoff);
+  if (requires) query = query.where(requires);
 
   // An older prompt may still be rejected to dismiss it safely.
   if (approved) {
