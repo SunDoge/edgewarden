@@ -39,7 +39,7 @@
     searchQuery = $bindable(),
     duplicateMode = $bindable(),
     sortMode = $bindable(),
-    selectedItem = $bindable(),
+    selectedItem,
     selectedIds,
     selectedCount,
     onToggleSelection,
@@ -66,7 +66,7 @@
     onClearSelection: () => void;
     onSelectRedundant: () => void;
     onMove: () => void;
-    onSelectItem?: (item: VaultCipher) => void;
+    onSelectItem: (item: VaultCipher) => void;
     onOpenFilters?: () => void;
   } = $props();
 
@@ -274,10 +274,7 @@
                 "h-auto w-full justify-start gap-3.5 rounded-none border-l-2 border-transparent p-4 text-left",
                 selectedItem?.id === item.id && "border-primary bg-muted/60",
               )}
-              onclick={() => {
-                selectedItem = item;
-                onSelectItem?.(item);
-              }}
+              onclick={() => onSelectItem(item)}
             >
               <div
                 class="relative flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-xl border bg-muted text-muted-foreground"

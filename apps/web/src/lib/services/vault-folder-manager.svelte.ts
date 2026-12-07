@@ -10,6 +10,7 @@ import type { VaultFolder } from "./vault-types";
 import { errorDetail } from "./error-message";
 import {
   applyVaultResourceUpdate,
+  getVaultOwnerKey,
   syncVaultData,
   vault,
 } from "#lib/stores/vault.svelte.ts";
@@ -84,12 +85,14 @@ export function createVaultFolderManager(activeFolder: {
       if (!dialogName.trim()) return;
       dialogLoading = true;
       try {
+        const key = getVaultOwnerKey();
         const saved = await saveVaultFolder({
           mode: dialogMode,
           name: dialogName,
           folderId: target?.id,
           encKey: vault.symEncKey,
           macKey: vault.symMacKey,
+          v2Key: key?.algorithm !== "legacy" ? key : null,
         });
         if (saved) {
           try {

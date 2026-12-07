@@ -3,16 +3,21 @@ import { match } from "ts-pattern";
 import { canManageOrganizationMembers } from "@edgewarden/shared";
 import { deriveAccountPasswordHash } from "./api-auth";
 import {
+  confirmOrganizationInvitationApi,
   createOrganizationApi,
   createOrganizationCollectionApi,
   deleteOrganizationApi,
   deleteOrganizationCollectionApi,
+  emailOrganizationInvitationApi,
   getOrganizationInviteeApi,
+  getOrganizationMemberPublicKeyApi,
   inviteOrganizationMemberApi,
+  leaveOrganizationApi,
   listOrganizationCollectionsApi,
   listOrganizationMembersApi,
   listOrganizationsApi,
   removeOrganizationMemberApi,
+  resendOrganizationInvitationApi,
   updateOrganizationApi,
   updateOrganizationCollectionApi,
   updateOrganizationMemberApi,
@@ -32,6 +37,7 @@ import type {
 } from "./organization-types";
 import {
   getOrganizationKey,
+  reconcileVaultData,
   syncVaultData,
   vault,
 } from "#lib/stores/vault.svelte.ts";
@@ -46,6 +52,7 @@ interface OrganizationManagerState {
   loading: boolean;
   busy: string;
   error: string;
+  message: string;
   createOpen: boolean;
   organizationName: string;
   initialCollectionName: string;
@@ -62,6 +69,7 @@ interface OrganizationManagerState {
   renameTarget: OrganizationRenameTarget | null;
   renameName: string;
   removeTarget: OrganizationRemoveTarget | null;
+  leaveTarget: OrganizationSummary | null;
 }
 
 function errorMessage(value: unknown, fallback: string): string {
@@ -77,6 +85,7 @@ export function createOrganizationManager() {
     loading: true,
     busy: "",
     error: "",
+    message: "",
     createOpen: false,
     organizationName: "",
     initialCollectionName: m.ui_default_collection(),
@@ -93,6 +102,7 @@ export function createOrganizationManager() {
     renameTarget: null,
     renameName: "",
     removeTarget: null,
+    leaveTarget: null,
   });
 
   function collectionsFor(organizationId: string) {
@@ -170,26 +180,24 @@ export function createOrganizationManager() {
     }
   }
 
-  async function inviteMember() {
-    if (!state.selected || !state.inviteEmail.trim()) return;
-    const organizationKey = getOrganizationKey(state.selected.id);
-    if (!organizationKey) {
-      state.error =
-        m.ui_organization_key_is_unavailable_sync_and_unlock_again();
-      return;
-    }
+  async function inviteMember(delivery: "email" | "direct") {
+    const orgId = state.selected?.id;
+    const email = state.inviteEmail.trim();
+    if (!orgId || !email || state.busy) return;
+    state.error = "";
+    state.message = "";
     state.busy = "invite";
     try {
-      const invitee = await getOrganizationInviteeApi(
-        state.selected.id,
-        state.inviteEmail.trim(),
-      );
-      if (!state.inviteAccessAll && !state.inviteCollectionIds.length)
+      if (
+        delivery === "direct" &&
+        !state.inviteAccessAll &&
+        !state.inviteCollectionIds.length
+      )
         throw new Error(
           m.ui_select_at_least_one_collection_for_a_restricted_member(),
         );
-      await inviteOrganizationMemberApi(state.selected.id, {
-        email: invitee.email,
+      const payload = {
+        email,
         role: state.inviteRole,
         accessAll: state.inviteAccessAll,
         collections: state.inviteAccessAll
@@ -199,14 +207,66 @@ export function createOrganizationManager() {
               readOnly: false,
               hidePasswords: false,
             })),
-        key: await wrapOrganizationKey(organizationKey, invitee.publicKey),
-      });
+      };
+      if (delivery === "email") {
+        await emailOrganizationInvitationApi(orgId, payload);
+        state.message = m.ui_org_invitation_queued();
+      } else {
+        const organizationKey = getOrganizationKey(orgId);
+        if (!organizationKey)
+          throw new Error(
+            m.ui_organization_key_is_unavailable_sync_and_unlock_again(),
+          );
+        const invitee = await getOrganizationInviteeApi(orgId, email);
+        await inviteOrganizationMemberApi(orgId, {
+          ...payload,
+          key: await wrapOrganizationKey(organizationKey, invitee.publicKey),
+        });
+      }
       state.inviteEmail = "";
       state.inviteAccessAll = true;
       state.inviteCollectionIds = [];
-      state.members = (
-        await listOrganizationMembersApi(state.selected.id)
-      ).data;
+      await loadSelected();
+    } catch (caught) {
+      state.error = errorMessage(caught, m.ui_unable_to_add_member());
+    } finally {
+      state.busy = "";
+    }
+  }
+
+  async function updateInvitation(
+    member: OrganizationMember,
+    action: "resend" | "confirm",
+  ) {
+    const orgId = state.selected?.id;
+    if (!orgId || state.busy) return;
+    state.busy = "invite";
+    state.error = "";
+    state.message = "";
+    try {
+      if (action === "resend") {
+        await resendOrganizationInvitationApi(orgId, member.id);
+        state.message = m.ui_org_invitation_queued();
+      } else {
+        const organizationKey = getOrganizationKey(orgId);
+        if (!organizationKey)
+          throw new Error(
+            m.ui_organization_key_is_unavailable_sync_and_unlock_again(),
+          );
+        const publicKey = await getOrganizationMemberPublicKeyApi(
+          orgId,
+          member.id,
+        );
+        if (!publicKey) throw new Error(m.ui_unable_to_add_member());
+        await confirmOrganizationInvitationApi(
+          orgId,
+          member.id,
+          await wrapOrganizationKey(organizationKey, publicKey),
+          publicKey,
+        );
+        state.message = m.ui_org_invitation_confirmed();
+      }
+      await loadSelected();
     } catch (caught) {
       state.error = errorMessage(caught, m.ui_unable_to_add_member());
     } finally {
@@ -384,6 +444,50 @@ export function createOrganizationManager() {
     }
   }
 
+  function openLeaveOrganization() {
+    if (!state.selected || state.busy) return;
+    state.error = "";
+    state.message = "";
+    state.leaveTarget = state.selected;
+  }
+
+  function closeLeaveOrganization() {
+    if (state.busy === "leave-org") return;
+    state.leaveTarget = null;
+    state.error = "";
+  }
+
+  async function leaveOrganization() {
+    const target = state.leaveTarget;
+    if (!target || state.busy) return;
+    state.error = "";
+    state.busy = "leave-org";
+    try {
+      await leaveOrganizationApi(target.id);
+    } catch (caught) {
+      state.error = errorMessage(caught, m.ui_unable_to_leave_organization());
+      state.busy = "";
+      return;
+    }
+
+    state.leaveTarget = null;
+    state.organizations = state.organizations.filter(
+      ({ id }) => id !== target.id,
+    );
+    state.selected = null;
+    state.members = [];
+    state.collections = [];
+    const refreshed = await reconcileVaultData().then(
+      () => vault.status !== "offline",
+      () => false,
+    );
+    state.message = refreshed
+      ? m.ui_left_organization({ name: target.name })
+      : m.ui_left_organization_sync_pending({ name: target.name });
+    await load();
+    state.busy = "";
+  }
+
   return {
     state,
     load,
@@ -391,6 +495,7 @@ export function createOrganizationManager() {
     collectionsFor,
     create,
     inviteMember,
+    updateInvitation,
     editMember,
     saveMember,
     addCollection,
@@ -399,5 +504,8 @@ export function createOrganizationManager() {
     saveRename,
     confirmRemove,
     removeOrganization,
+    openLeaveOrganization,
+    closeLeaveOrganization,
+    leaveOrganization,
   };
 }

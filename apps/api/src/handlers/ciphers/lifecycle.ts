@@ -5,17 +5,18 @@ import {
   auditEventInsertQuery,
   auditRequestMetadata,
 } from "../../services/audit";
+import { sessionIdentityQuery } from "../../services/auth";
 import {
+  cipherWriteGuard,
   conditionalCipherRevisionQuery,
-  organizationCipherViewStateQuery,
 } from "../../services/ciphers/access";
-import * as ciphersDb from "../../services/db/ciphers";
 import { errorResponse } from "../../utils/response";
 import { now } from "../../utils/time";
 import { loadCipherResponse } from "./response";
+import { updateCipherViews } from "./view-state";
 
-// Delete, restore, and archive operations use compare-and-swap guards to reject concurrent changes instead of overwriting them.
-// DELETE /api/ciphers/:id (soft delete, Bitwarden compat)
+// Delete and restore operations use compare-and-swap guards to reject concurrent changes.
+// PUT /api/ciphers/:id/delete
 export const deleteCipher = factory.createHandlers(async (c) => {
   const db = c.get("db");
   const cipher = c.get("cipher");
@@ -23,7 +24,8 @@ export const deleteCipher = factory.createHandlers(async (c) => {
   const deletionTimestamp = now();
   const revisionTimestamp = Math.max(deletionTimestamp, cipher.updated_at + 1);
   const mutationToken = crypto.randomUUID();
-  const [deleted] = await c.get("dbDialect").batch([
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+  const [deleted, , , checkedSession] = await c.get("dbDialect").batch([
     db
       .updateTable("ciphers")
       .set({
@@ -34,6 +36,11 @@ export const deleteCipher = factory.createHandlers(async (c) => {
       })
       .where("id", "=", cipher.id)
       .where("deleted_at", "is", null)
+      .where(({ exists }) => exists(session))
+      .where(
+        c.get("organizationCipherAdminGuard") ??
+          cipherWriteGuard(db, c.get("user"), cipher),
+      )
       .where(sql<boolean>`mutation_token IS ${cipher.mutation_token}`),
     conditionalCipherRevisionQuery(
       db,
@@ -57,7 +64,10 @@ export const deleteCipher = factory.createHandlers(async (c) => {
 			)`,
       deletionTimestamp,
     ),
+    session,
   ]);
+  if (!checkedSession.rows.length)
+    return errorResponse("Invalid or expired session", 401);
   if (deleted.numAffectedRows !== 1n)
     return errorResponse("Cipher changed during deletion", 409);
   return new Response(null, { status: 200 });
@@ -66,7 +76,7 @@ export const deleteCipher = factory.createHandlers(async (c) => {
 // PUT /api/ciphers/:id/delete (soft delete)
 export const putDeleteCipher = deleteCipher;
 
-// DELETE /api/ciphers/:id/delete (hard delete)
+// DELETE /api/ciphers/:id (hard delete)
 export const hardDeleteCipher = factory.createHandlers(async (c) => {
   const db = c.get("db");
   const cipher = c.get("cipher");
@@ -74,7 +84,8 @@ export const hardDeleteCipher = factory.createHandlers(async (c) => {
   const deletionTimestamp = now();
   const revisionTimestamp = Math.max(deletionTimestamp, cipher.updated_at + 1);
   const mutationToken = crypto.randomUUID();
-  const [deleted] = await c.get("dbDialect").batch([
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+  const [deleted, , , checkedSession] = await c.get("dbDialect").batch([
     db
       .updateTable("ciphers")
       .set({
@@ -84,6 +95,11 @@ export const hardDeleteCipher = factory.createHandlers(async (c) => {
         mutation_token: mutationToken,
       })
       .where("id", "=", cipherId)
+      .where(({ exists }) => exists(session))
+      .where(
+        c.get("organizationCipherAdminGuard") ??
+          cipherWriteGuard(db, c.get("user"), cipher),
+      )
       .where(sql<boolean>`mutation_token IS ${cipher.mutation_token}`),
     conditionalCipherRevisionQuery(
       db,
@@ -108,7 +124,10 @@ export const hardDeleteCipher = factory.createHandlers(async (c) => {
 			)`,
       deletionTimestamp,
     ),
+    session,
   ]);
+  if (!checkedSession.rows.length)
+    return errorResponse("Invalid or expired session", 401);
   if (deleted.numAffectedRows !== 1n)
     return errorResponse("Cipher changed during permanent deletion", 409);
   return new Response(null, { status: 200 });
@@ -119,9 +138,14 @@ export const restoreCipher = factory.createHandlers(async (c) => {
   const db = c.get("db");
   const existing = c.get("cipher");
   const id = existing.id;
-  const ts = Math.max(now(), existing.updated_at + 1);
+  const timestamp = now();
+  const ts = Math.max(timestamp, existing.updated_at + 1);
   const mutationToken = crypto.randomUUID();
-  const [restored] = await c.get("dbDialect").batch([
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+  const canWrite =
+    c.get("organizationCipherAdminGuard") ??
+    cipherWriteGuard(db, c.get("user"), existing);
+  const [restored, , alreadyRestored, active] = await c.get("dbDialect").batch([
     db
       .updateTable("ciphers")
       .set({
@@ -133,117 +157,56 @@ export const restoreCipher = factory.createHandlers(async (c) => {
       .where("id", "=", id)
       .where("deleted_at", "is not", null)
       .where("purge_token", "is", null)
+      .where(({ eb, or }) =>
+        or([eb("purge_after", "is", null), eb("purge_after", ">", timestamp)]),
+      )
+      .where(({ exists }) => exists(session))
+      .where(canWrite)
       .where(sql<boolean>`mutation_token IS ${existing.mutation_token}`),
     conditionalCipherRevisionQuery(db, id, mutationToken, ts),
+    db
+      .selectFrom("ciphers")
+      .select("id")
+      .where("id", "=", id)
+      .where("deleted_at", "is", null)
+      .where("user_id", "is", existing.user_id)
+      .where("org_id", "is", existing.org_id)
+      .where(canWrite),
+    session,
   ]);
-  if (restored.numAffectedRows !== 1n)
+  if (!active.rows.length)
+    return errorResponse("Invalid or expired session", 401);
+  if (restored.numAffectedRows !== 1n && !alreadyRestored.rows.length)
     return errorResponse("Cipher changed during restore", 409);
-  const cipher = await ciphersDb.getCipherById(db, id, c.get("user").id);
-  if (!cipher) return errorResponse("Cipher changed after restore", 409);
   const response = await loadCipherResponse(c, id);
-  return response
+  return response && response.deletedDate === null
     ? c.json(response)
-    : errorResponse("Cipher access changed after restore", 409);
+    : errorResponse("Cipher changed after restore", 409);
 });
 
-export const archiveCipher = factory.createHandlers(async (c) => {
-  const db = c.get("db");
-  const cipher = c.get("cipher");
-  if (cipher.deleted_at)
-    return errorResponse("Cannot archive a deleted cipher", 400);
-  if (cipher.archived_at === null) {
-    const ts = Math.max(now(), cipher.updated_at + 1);
-    const mutationToken = crypto.randomUUID();
-    const [archived] = await c.get("dbDialect").batch([
-      db
-        .updateTable("ciphers")
-        .set({
-          archived_at: cipher.org_id ? null : now(),
-          updated_at: ts,
-          mutation_token: mutationToken,
-        })
-        .where("id", "=", cipher.id)
-        .where("deleted_at", "is", null)
-        .$if(!cipher.org_id, (query) => query.where("archived_at", "is", null))
-        .where(sql<boolean>`mutation_token IS ${cipher.mutation_token}`),
-      ...(cipher.org_id
-        ? [
-            organizationCipherViewStateQuery(db, {
-              cipherId: cipher.id,
-              userId: c.get("user").id,
-              folderId: cipher.folder_id,
-              favorite: cipher.favorite,
-              archivedAt: ts,
-              updatedAt: ts,
-              committedMutationToken: mutationToken,
-            }),
-          ]
-        : []),
-      conditionalCipherRevisionQuery(db, cipher.id, mutationToken, ts),
-    ]);
-    if (archived.numAffectedRows !== 1n)
-      return errorResponse("Cipher changed during archive", 409);
-  }
-  const updated = await ciphersDb.getCipherById(
-    db,
-    cipher.id,
-    c.get("user").id,
-  );
-  if (!updated) return errorResponse("Cipher changed after archive", 409);
-  const response = await loadCipherResponse(c, cipher.id);
-  return response
-    ? c.json(response)
-    : errorResponse("Cipher access changed after archive", 409);
-});
+function cipherArchiveOperation(archive: boolean) {
+  return factory.createHandlers(async (c) => {
+    const cipher = c.get("cipher");
+    const timestamp = now();
+    const changed = await updateCipherViews(
+      c,
+      [cipher.id],
+      { archivedAt: archive ? timestamp : null },
+      timestamp,
+    );
+    if (changed.status !== "updated")
+      return errorResponse("Invalid or expired session", 401);
+    if (!changed.ids.length)
+      return errorResponse(
+        archive ? "The item was not archived" : "The item was not unarchived",
+        400,
+      );
+    const response = await loadCipherResponse(c, cipher.id);
+    if (!response || (response.archivedDate !== null) !== archive)
+      return errorResponse("Cipher changed while updating archive state", 409);
+    return c.json({ ...response, object: "cipher" as const });
+  });
+}
 
-export const unarchiveCipher = factory.createHandlers(async (c) => {
-  const db = c.get("db");
-  const cipher = c.get("cipher");
-  if (cipher.deleted_at)
-    return errorResponse("Cannot unarchive a deleted cipher", 400);
-  if (cipher.archived_at !== null) {
-    const ts = Math.max(now(), cipher.updated_at + 1);
-    const mutationToken = crypto.randomUUID();
-    const [unarchived] = await c.get("dbDialect").batch([
-      db
-        .updateTable("ciphers")
-        .set({
-          archived_at: null,
-          updated_at: ts,
-          mutation_token: mutationToken,
-        })
-        .where("id", "=", cipher.id)
-        .where("deleted_at", "is", null)
-        .$if(!cipher.org_id, (query) =>
-          query.where("archived_at", "is not", null),
-        )
-        .where(sql<boolean>`mutation_token IS ${cipher.mutation_token}`),
-      ...(cipher.org_id
-        ? [
-            organizationCipherViewStateQuery(db, {
-              cipherId: cipher.id,
-              userId: c.get("user").id,
-              folderId: cipher.folder_id,
-              favorite: cipher.favorite,
-              archivedAt: null,
-              updatedAt: ts,
-              committedMutationToken: mutationToken,
-            }),
-          ]
-        : []),
-      conditionalCipherRevisionQuery(db, cipher.id, mutationToken, ts),
-    ]);
-    if (unarchived.numAffectedRows !== 1n)
-      return errorResponse("Cipher changed during unarchive", 409);
-  }
-  const updated = await ciphersDb.getCipherById(
-    db,
-    cipher.id,
-    c.get("user").id,
-  );
-  if (!updated) return errorResponse("Cipher changed after unarchive", 409);
-  const response = await loadCipherResponse(c, cipher.id);
-  return response
-    ? c.json(response)
-    : errorResponse("Cipher access changed after unarchive", 409);
-});
+export const archiveCipher = cipherArchiveOperation(true);
+export const unarchiveCipher = cipherArchiveOperation(false);

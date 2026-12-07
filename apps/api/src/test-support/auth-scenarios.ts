@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { test } from "vitest";
+import { test, vi } from "vitest";
+import { verifyJWT } from "../utils/jwt";
 import type { WorkerBindings } from "../worker-bindings";
 
 export interface AuthScenarioContext {
@@ -47,6 +48,15 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
       adminPasswordConfigured: true,
     });
     assert.equal(JSON.stringify(configBody).includes(ADMIN_PASSWORD), false);
+    const nativeStart = await request(
+      "/identity/accounts/register/send-verification-email",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "bootstrap-rejected@example.com" }),
+      },
+    );
+    assert.equal(nativeStart.status, 403);
 
     for (const adminPassword of [undefined, "incorrect-password"]) {
       const response = await request("/api/edgewarden/accounts/register", {
@@ -127,7 +137,7 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
       password: MASTER_PASSWORD_HASH,
       deviceIdentifier: "api-test-device",
       deviceName: "API Test Device",
-      deviceType: "0",
+      deviceType: "SDK",
       DevicePushToken: "must-not-be-stored-while-relay-is-disabled",
     });
     const login = await request("/identity/connect/token", {
@@ -144,6 +154,8 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
       UserDecryptionOptions?: Record<string, unknown>;
     }>();
     assert.equal(tokenBody.token_type, "Bearer");
+    assert.ok("AccountKeys" in tokenBody);
+    assert.equal("accountKeys" in tokenBody, false);
     assert.ok(tokenBody.userDecryptionOptions);
     assert.equal("UserDecryptionOptions" in tokenBody, false);
     context.accessToken = tokenBody.access_token;
@@ -172,11 +184,11 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
     assert.deepEqual(
       await context.database
         .prepare(
-          "SELECT push_token, push_uuid FROM devices WHERE device_identifier = ?",
+          "SELECT type, push_token, push_uuid FROM devices WHERE device_identifier = ?",
         )
         .bind("api-test-device")
         .first(),
-      { push_token: null, push_uuid: null },
+      { type: 21, push_token: null, push_uuid: null },
     );
     const disabledPushUpdate = await request(
       "/api/devices/identifier/api-test-device/token",
@@ -199,6 +211,357 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
         .first(),
       { push_token: null, push_uuid: null },
     );
+  });
+
+  test("retries mobile push registration and reconciles late relay responses", async () => {
+    const originalFetch = globalThis.fetch;
+    const previousInstallationId = context.bindings.PUSH_INSTALLATION_ID;
+    const previousInstallationKey = context.bindings.PUSH_INSTALLATION_KEY;
+    context.bindings.PUSH_INSTALLATION_ID = "test-push-installation";
+    context.bindings.PUSH_INSTALLATION_KEY = "test-push-key";
+    vi.stubGlobal("caches", { default: null });
+    const registrations: { deviceId: string; pushToken: string }[] = [];
+    const deletions: { id: string }[] = [];
+    const relayDevices = new Map<string, string>();
+    let paused: {
+      token: string;
+      started: PromiseWithResolvers<string>;
+      finish: PromiseWithResolvers<void>;
+    } | null = null;
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url === "https://identity.bitwarden.com/connect/token") {
+          return Response.json({
+            access_token: "relay-token",
+            expires_in: 600,
+          });
+        }
+        if (url === "https://push.bitwarden.com/push/register") {
+          const registration = JSON.parse(
+            String(init?.body),
+          ) as (typeof registrations)[number];
+          registrations.push(registration);
+          if (registrations.length === 1)
+            return new Response(null, { status: 503 });
+          if (paused?.token === registration.pushToken) {
+            paused.started.resolve(registration.deviceId);
+            await paused.finish.promise;
+          }
+          relayDevices.set(registration.deviceId, registration.pushToken);
+          return new Response(null, { status: 200 });
+        }
+        if (url === "https://push.bitwarden.com/push/delete") {
+          const deletion = JSON.parse(String(init?.body)) as { id: string };
+          deletions.push(deletion);
+          relayDevices.delete(deletion.id);
+          return new Response(null, { status: 200 });
+        }
+        return originalFetch(input, init);
+      });
+    const register = (pushToken = "new-mobile-token") =>
+      request("/api/devices/identifier/api-test-device/token", {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${context.accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ pushToken }),
+      });
+    try {
+      const failed = await register();
+      assert.equal(failed.status, 502);
+      const retried = await register();
+      assert.equal(retried.status, 200);
+      assert.equal(registrations.length, 2);
+      assert.equal(registrations[0].pushToken, "new-mobile-token");
+      assert.match(registrations[0].deviceId, /^[0-9a-f-]{36}$/);
+      assert.deepEqual(registrations[0], registrations[1]);
+
+      const clear = () =>
+        request("/api/devices/identifier/api-test-device/clear-token", {
+          method: "PUT",
+          headers: { authorization: `Bearer ${context.accessToken}` },
+        });
+      assert.equal((await clear()).status, 200);
+      assert.equal((await clear()).status, 200);
+      assert.deepEqual(deletions, [{ id: registrations[0].deviceId }]);
+      assert.deepEqual(
+        await context.database
+          .prepare(
+            "SELECT push_token, push_uuid FROM devices WHERE device_identifier = ?",
+          )
+          .bind("api-test-device")
+          .first(),
+        { push_token: null, push_uuid: null },
+      );
+
+      for (const clearBeforeReplacing of [false, true]) {
+        const old = {
+          token: "slow-registration",
+          started: Promise.withResolvers<string>(),
+          finish: Promise.withResolvers<void>(),
+        };
+        paused = old;
+        const slowResponse = register(old.token);
+        try {
+          const oldId = await Promise.race([
+            old.started.promise,
+            slowResponse.then((result) => {
+              throw new Error(
+                `Slow relay registration finished early with HTTP ${result.status}`,
+              );
+            }),
+          ]);
+          if (clearBeforeReplacing) assert.equal((await clear()).status, 200);
+          assert.equal((await register("replacement-token")).status, 200);
+          const replacement = registrations.at(-1);
+          assert.ok(replacement);
+          assert.equal(replacement.deviceId !== oldId, clearBeforeReplacing);
+          old.finish.resolve();
+          assert.equal(
+            (await slowResponse).status,
+            clearBeforeReplacing ? 502 : 200,
+          );
+          assert.deepEqual(
+            [...relayDevices],
+            [[replacement.deviceId, "replacement-token"]],
+          );
+          assert.equal(
+            deletions.filter(({ id }) => id === oldId).length,
+            clearBeforeReplacing ? 2 : 0,
+          );
+          assert.equal((await clear()).status, 200);
+        } finally {
+          old.finish.resolve();
+          await slowResponse;
+          paused = null;
+        }
+      }
+    } finally {
+      fetchMock.mockRestore();
+      vi.unstubAllGlobals();
+      context.bindings.PUSH_INSTALLATION_ID = previousInstallationId;
+      context.bindings.PUSH_INSTALLATION_KEY = previousInstallationKey;
+      await context.database
+        .prepare(
+          "UPDATE devices SET push_token = NULL, push_uuid = NULL WHERE device_identifier = ?",
+        )
+        .bind("api-test-device")
+        .run();
+    }
+  });
+
+  test("registers a V2 account with an email-bound token and imports sealed items", async () => {
+    const email = `native-${crypto.randomUUID()}@example.com`;
+    const path = "/identity/accounts/register";
+    const post = (action: string, body: unknown) =>
+      request(`${path}/${action}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const started = await post("send-verification-email", {
+      email,
+      name: "Native V2",
+    });
+    assert.equal(started.status, 200, await started.clone().text());
+    const emailVerificationToken = await started.json<string>();
+    assert.equal(
+      (
+        await post("verification-email-clicked", {
+          email,
+          emailVerificationToken,
+        })
+      ).status,
+      200,
+    );
+    const masterPasswordAuthenticationHash = "v2-registration-auth-hash";
+    const salt = "native-registration-salt";
+    const kdf = { kdfType: 0, iterations: 600_000 };
+    const containedKeyId = "1234567890abcdef".repeat(2);
+    const body = {
+      email,
+      emailVerificationToken,
+      masterPasswordAuthentication: {
+        salt,
+        kdf,
+        masterPasswordAuthenticationHash,
+      },
+      masterPasswordUnlock: {
+        salt,
+        kdf,
+        containedKeyId,
+        masterKeyWrappedUserKey: "2.YQ==|Yg==|Yw==",
+      },
+      accountKeys: {
+        publicKeyEncryptionKeyPair: {
+          publicKey: "public",
+          signedPublicKey: "signed",
+          wrappedPrivateKey: "7.YQ==",
+        },
+        signatureKeyPair: {
+          signatureAlgorithm: "ed25519",
+          wrappedSigningKey: "7.Yg==",
+          verifyingKey: "verify",
+        },
+        securityState: { securityVersion: 1, securityState: "state" },
+      },
+    };
+    try {
+      assert.equal(
+        (await post("finish", { ...body, email: "other@example.com" })).status,
+        400,
+      );
+      assert.equal(
+        (
+          await post("finish", {
+            ...body,
+            masterPasswordAuthentication: {
+              ...body.masterPasswordAuthentication,
+              salt: "wrong",
+            },
+          })
+        ).status,
+        400,
+      );
+      assert.equal(
+        (
+          await post("finish", {
+            ...body,
+            masterPasswordUnlock: {
+              ...body.masterPasswordUnlock,
+              containedKeyId: null,
+            },
+          })
+        ).status,
+        400,
+      );
+      const savedPolicy = await context.database
+        .prepare(
+          "SELECT value FROM config WHERE key = 'registration.policy.v1'",
+        )
+        .first<string>("value");
+      try {
+        await context.database
+          .prepare(
+            "INSERT OR REPLACE INTO config (key, value) VALUES ('registration.policy.v1', ?)",
+          )
+          .bind(
+            JSON.stringify({ signupsAllowed: false, invitationsAllowed: true }),
+          )
+          .run();
+        assert.equal((await post("finish", body)).status, 403);
+      } finally {
+        if (savedPolicy === null) {
+          await context.database
+            .prepare("DELETE FROM config WHERE key = 'registration.policy.v1'")
+            .run();
+        } else {
+          await context.database
+            .prepare(
+              "UPDATE config SET value = ? WHERE key = 'registration.policy.v1'",
+            )
+            .bind(savedPolicy)
+            .run();
+        }
+      }
+      const finished = await post("finish", body);
+      assert.equal(finished.status, 200, await finished.clone().text());
+      assert.deepEqual(await finished.json(), { object: "registerFinish" });
+      assert.equal((await post("finish", body)).status, 400);
+      const credentials = await context.database
+        .prepare(`SELECT name, email_verified, master_password_salt,
+        user_key_id, private_key, signed_public_key, signature_algorithm, wrapped_signing_key, verifying_key, security_state
+        FROM users WHERE email = ?`)
+        .bind(email)
+        .first();
+      assert.deepEqual(credentials, {
+        name: "Native V2",
+        email_verified: 0,
+        master_password_salt: salt,
+        user_key_id: containedKeyId,
+        private_key: "7.YQ==",
+        signed_public_key: "signed",
+        signature_algorithm: "ed25519",
+        wrapped_signing_key: "7.Yg==",
+        verifying_key: "verify",
+        security_state: "state",
+      });
+      const loggedIn = await request("/identity/connect/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "password",
+          username: email,
+          password: masterPasswordAuthenticationHash,
+        }),
+      });
+      assert.equal(loggedIn.status, 200, await loggedIn.clone().text());
+      const { access_token } = await loggedIn.json<{ access_token: string }>();
+      const headers = {
+        authorization: `Bearer ${access_token}`,
+        "content-type": "application/json",
+      };
+      const folderName = "7.Zm9sZGVy";
+      const cipher = {
+        type: 2,
+        name: "",
+        key: "7.a2V5",
+        data: JSON.stringify({
+          format_version: 1,
+          wrapped_cek: "7.Y2Vr",
+          envelope: "7.Y29udGVudA==",
+        }),
+        encryptedByKeyId: containedKeyId,
+        archivedDate: "2026-07-08T09:10:11.000Z",
+      };
+      const importVault = (encryptedByKeyId: string) =>
+        request("/api/ciphers/import?returnCipherMap=1", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            folders: [{ name: folderName }],
+            ciphers: [{ ...cipher, encryptedByKeyId }],
+            folderRelationships: [{ key: 0, value: 0 }],
+          }),
+        });
+      assert.equal((await importVault("a".repeat(32))).status, 422);
+      const imported = await importVault(containedKeyId);
+      assert.equal(imported.status, 200, await imported.clone().text());
+      const { cipherMap } = await imported.json<{
+        cipherMap: Array<{ id: string }>;
+      }>();
+      const sync = await request("/api/sync", { headers });
+      assert.equal(sync.status, 200, await sync.clone().text());
+      const synced = await sync.json<{
+        folders: Array<{ id: string; name: string }>;
+        ciphers: Array<{
+          id: string;
+          folderId: string;
+          name: string | null;
+          key: string;
+          data: string;
+          archivedDate: string;
+        }>;
+      }>();
+      assert.equal(synced.folders.length, 1);
+      assert.equal(synced.folders[0].name, folderName);
+      assert.equal(synced.ciphers.length, 1);
+      const [item] = synced.ciphers;
+      assert.equal(item.id, cipherMap[0].id);
+      assert.equal(item.folderId, synced.folders[0].id);
+      assert.equal(item.name, null);
+      assert.equal(item.key, cipher.key);
+      assert.equal(item.data, cipher.data);
+      assert.equal(item.archivedDate, cipher.archivedDate);
+    } finally {
+      await context.database
+        .prepare("DELETE FROM users WHERE email = ?")
+        .bind(email)
+        .run();
+    }
   });
 
   test("registers a non-admin account for authorization tests", async () => {
@@ -311,6 +674,51 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
     assert.equal(context.refreshToken, previousRefreshToken);
   });
 
+  test("delivers the stored password hint only to the account email", async () => {
+    const {
+      EMAIL: binding,
+      EMAIL_FROM: from,
+      EMAIL_PROVIDER: provider,
+    } = context.bindings;
+    const messages: EmailMessageBuilder[] = [];
+    const hint = "<test & non-secret>";
+    await context.database
+      .prepare("UPDATE users SET master_password_hint = ? WHERE email = ?")
+      .bind(hint, EMAIL)
+      .run();
+    context.bindings.EMAIL = {
+      async send(message) {
+        if ("to" in message && "subject" in message) messages.push(message);
+        return { messageId: "password-hint-test" };
+      },
+    };
+    context.bindings.EMAIL_FROM = "vault@example.com";
+    context.bindings.EMAIL_PROVIDER = "cloudflare";
+    try {
+      for (const email of ["unregistered@example.com", EMAIL.toUpperCase()]) {
+        const response = await request("/api/accounts/password-hint", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email }),
+        });
+        assert.equal(response.status, 204);
+        assert.equal(await response.text(), "");
+      }
+      assert.equal(messages.length, 1);
+      assert.equal(messages[0]?.to, EMAIL);
+      assert.ok(messages[0]?.text?.includes(hint));
+      assert.ok(messages[0]?.html?.includes("&lt;test &amp; non-secret&gt;"));
+    } finally {
+      context.bindings.EMAIL = binding;
+      context.bindings.EMAIL_FROM = from;
+      context.bindings.EMAIL_PROVIDER = provider;
+      await context.database
+        .prepare("UPDATE users SET master_password_hint = NULL WHERE email = ?")
+        .bind(EMAIL)
+        .run();
+    }
+  });
+
   test("keeps concurrent first logins for one device valid", async () => {
     const deviceIdentifier = `concurrent-${crypto.randomUUID()}`;
     const login = () =>
@@ -410,6 +818,54 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
     assert.equal(replay.status, 400);
   });
 
+  test("returns refresh tokens to the official web OAuth client and preserves its client ID", async () => {
+    const call = (form: Record<string, string>) =>
+      request("/identity/connect/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(form),
+      });
+    const login = await call({
+      grant_type: "password",
+      client_id: "web",
+      scope: "api offline_access",
+      username: EMAIL,
+      password: MASTER_PASSWORD_HASH,
+    });
+    assert.equal(login.status, 200, await login.clone().text());
+    assert.equal(login.headers.get("set-cookie"), null);
+    const initial = await login.json<{
+      access_token: string;
+      refresh_token: string;
+    }>();
+    const claims = await verifyJWT(
+      initial.access_token,
+      context.bindings.JWT_SECRET,
+    );
+    assert.equal(claims?.client_id, "web");
+    assert.ok(initial.refresh_token);
+
+    // The official web client takes client_id from the access token and sends
+    // the refresh token in the form on its next request.
+    const refresh = await call({
+      grant_type: "refresh_token",
+      client_id: claims.client_id,
+      refresh_token: initial.refresh_token,
+    });
+    assert.equal(refresh.status, 200, await refresh.clone().text());
+    assert.equal(refresh.headers.get("set-cookie"), null);
+    const renewed = await refresh.json<{
+      access_token: string;
+      refresh_token: string;
+    }>();
+    assert.equal(renewed.refresh_token, initial.refresh_token);
+    assert.equal(
+      (await verifyJWT(renewed.access_token, context.bindings.JWT_SECRET))
+        ?.client_id,
+      "web",
+    );
+  });
+
   test("revokes an explicit refresh token idempotently", async () => {
     const login = await request("/identity/connect/token", {
       method: "POST",
@@ -502,6 +958,79 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
         headers: { Upgrade: "websocket" },
       });
       assert.equal(invalid.status, 401);
+    } finally {
+      context.bindings.REALTIME = originalRealtime;
+    }
+  });
+
+  test("invalidates an issued realtime ticket when its device is removed", async () => {
+    const deviceIdentifier = crypto.randomUUID();
+    const login = await request("/identity/connect/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "password",
+        username: EMAIL,
+        password: MASTER_PASSWORD_HASH,
+        deviceIdentifier,
+        deviceName: "Disposable ticket device",
+        deviceType: "14",
+      }),
+    });
+    assert.equal(login.status, 200, await login.clone().text());
+    const { access_token: token } = await login.json<{
+      access_token: string;
+    }>();
+    const ticketFor = async (accessToken: string) => {
+      const issued = await request("/api/notifications/token", {
+        method: "POST",
+        headers: { authorization: `Bearer ${accessToken}` },
+      });
+      assert.equal(issued.status, 200);
+      return (await issued.json<{ token: string }>()).token;
+    };
+    const ticket = await ticketFor(token);
+    const unaffectedTicket = await ticketFor(context.accessToken);
+    const connect = (value: string) =>
+      request(`/api/notifications/hub?ticket=${encodeURIComponent(value)}`, {
+        headers: { Upgrade: "websocket" },
+      });
+    const device = await context.database
+      .prepare(
+        "SELECT user_id, id, session_stamp FROM devices WHERE device_identifier = ?",
+      )
+      .bind(deviceIdentifier)
+      .first<{ user_id: string; id: string; session_stamp: string }>();
+    assert.ok(device?.session_stamp);
+    const broadcasts: unknown[] = [];
+    const originalRealtime = context.bindings.REALTIME;
+    context.bindings.REALTIME = {
+      getByName: () => ({
+        fetch: async (input: Request | string, init?: RequestInit) => {
+          if (typeof input === "string" && input.endsWith("/broadcast"))
+            broadcasts.push(JSON.parse(String(init?.body)));
+          return new Response(null, { status: 204 });
+        },
+      }),
+    } as unknown as CloudflareBindings["REALTIME"];
+    try {
+      assert.equal((await connect(ticket)).status, 204);
+      const deleted = await request(`/api/devices/${device.id}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${context.accessToken}` },
+      });
+      assert.equal(deleted.status, 200);
+      assert.deepEqual(broadcasts, [
+        {
+          type: "device-logout",
+          userId: device.user_id,
+          devices: [
+            { identifier: deviceIdentifier, stamp: device.session_stamp },
+          ],
+        },
+      ]);
+      assert.equal((await connect(ticket)).status, 401);
+      assert.equal((await connect(unaffectedTicket)).status, 204);
     } finally {
       context.bindings.REALTIME = originalRealtime;
     }

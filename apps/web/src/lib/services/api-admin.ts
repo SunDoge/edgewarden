@@ -27,6 +27,7 @@ export interface AdminEmailSettings {
   from: string;
   replyTo: string | null;
   privacyMode: "minimal" | "detailed";
+  newDeviceVerification: boolean;
   resendApiKeyConfigured: boolean;
   environmentOverrides: string[];
 }
@@ -39,6 +40,23 @@ export async function listAdminUsersApi(): Promise<ApiList<AdminUser>> {
 
 export async function getAdminRegistrationPolicyApi(): Promise<AdminRegistrationPolicy> {
   return rpcJson(await rpc.api.admin.registration.$get());
+}
+
+export async function getAdminV2AutoUpgradeApi(): Promise<{
+  enabled: boolean;
+}> {
+  return rpcJson(await rpc.api.admin["v2-upgrade"].$get());
+}
+
+export async function updateAdminV2AutoUpgradeApi(
+  masterPasswordHash: string,
+  enabled: boolean,
+): Promise<void> {
+  rpcVoid(
+    await rpc.api.admin["v2-upgrade"].$put({
+      json: { masterPasswordHash, enabled },
+    }),
+  );
 }
 
 export async function getAdminPushRelayStatusApi(): Promise<AdminPushRelayStatus> {
@@ -64,10 +82,11 @@ export async function updateAdminPushRelaySettingsApi(
 
 export async function testAdminPushRelaySettingsApi(
   masterPasswordHash: string,
+  storedOnly = false,
 ): Promise<void> {
   rpcVoid(
     await rpc.api.admin["push-relay"].test.$post({
-      json: { masterPasswordHash },
+      json: { masterPasswordHash, storedOnly },
     }),
   );
 }
@@ -94,9 +113,12 @@ export async function updateAdminEmailSettingsApi(
 
 export async function testAdminEmailSettingsApi(
   masterPasswordHash: string,
+  storedOnly = false,
 ): Promise<void> {
   rpcVoid(
-    await rpc.api.admin.email.test.$post({ json: { masterPasswordHash } }),
+    await rpc.api.admin.email.test.$post({
+      json: { masterPasswordHash, storedOnly },
+    }),
   );
 }
 

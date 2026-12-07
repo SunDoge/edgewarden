@@ -3,7 +3,7 @@ import { test } from "vitest";
 import { createDatabase } from "../middleware/db";
 import { generateAccessToken, verifyAccessToken } from "../services/auth";
 import {
-  conditionalAccountPasskeyClaimQuery,
+  conditionalAccountPasskeyInsertQuery,
   conditionalAllDevicesDeletionClaimQuery,
   conditionalAllDevicesDeletionQuery,
   conditionalDeviceTrustTokenDeletionQuery,
@@ -11,9 +11,9 @@ import {
   conditionalWebauthnChallengeConsumptionQuery,
   conditionalWebauthnCredentialDeletionClaimQuery,
   conditionalWebauthnCredentialDeletionQuery,
-  conditionalWebauthnCredentialInsertQuery,
   conditionalWebauthnEncryptionRevisionQuery,
   conditionalWebauthnEncryptionUpdateQuery,
+  webauthnCredentialRevisionQuery,
 } from "../services/db/batch";
 import * as webauthnDb from "../services/db/webauthn";
 import { refreshTokenReuseQuery } from "../services/identity-refresh";
@@ -33,6 +33,38 @@ export interface AuthReliabilityScenarioContext {
 export function registerAuthReliabilityScenarios(
   context: AuthReliabilityScenarioContext,
 ): void {
+  test("does not issue a session if the asserted account passkey was removed", async () => {
+    const { db, dialect } = await createDatabase(context.database);
+    try {
+      const user = await db
+        .selectFrom("users")
+        .selectAll()
+        .where("email", "=", context.email)
+        .executeTakeFirstOrThrow();
+      const identifier = crypto.randomUUID();
+      const session = await issueIdentitySession({
+        db,
+        dialect,
+        user,
+        device: { identifier, name: "Passkey race test", type: 14 },
+        jwtSecret: "passkey-race-test-secret-at-least-32-bytes",
+        loginPasskeyId: crypto.randomUUID(),
+      });
+      assert.equal(session, null);
+      assert.equal(
+        await db
+          .selectFrom("devices")
+          .select("id")
+          .where("user_id", "=", user.id)
+          .where("device_identifier", "=", identifier)
+          .executeTakeFirst(),
+        undefined,
+      );
+    } finally {
+      await db.destroy();
+    }
+  });
+
   test("counts concurrent login failures without lost updates", async () => {
     const email = `concurrent-failures-${crypto.randomUUID()}@example.com`;
     const connections = await Promise.all(
@@ -56,7 +88,7 @@ export function registerAuthReliabilityScenarios(
     }
   });
 
-  test("adds one login passkey from a shared security snapshot", async () => {
+  test("allows only one login passkey to claim the last credential slot", async () => {
     const { db, dialect } = await createDatabase(context.database);
     const user = await db
       .selectFrom("users")
@@ -85,9 +117,8 @@ export function registerAuthReliabilityScenarios(
           })),
         )
         .execute();
-      const affected: Array<[bigint, bigint, bigint]> = [];
+      const affected: Array<[bigint, bigint]> = [];
       for (const [attempt, id] of ids.entries()) {
-        const securityStamp = crypto.randomUUID();
         const credential = {
           id,
           user_id: user.id,
@@ -107,21 +138,14 @@ export function registerAuthReliabilityScenarios(
           created_at: timestamp,
           updated_at: timestamp,
         };
-        const [claimed, inserted, consumed] = await dialect.batch([
-          conditionalAccountPasskeyClaimQuery(
-            db,
-            user.id,
-            user.security_stamp,
-            credential.credential_id,
-            securityStamp,
-            5,
-            timestamp,
-            { hash: challengeHashes[attempt], scope: "register" },
-          ),
-          conditionalWebauthnCredentialInsertQuery(
+        const [inserted, consumed] = await dialect.batch([
+          conditionalAccountPasskeyInsertQuery(
             db,
             credential,
-            securityStamp,
+            user.security_stamp,
+            1,
+            challengeHashes[attempt],
+            timestamp,
           ),
           conditionalWebauthnChallengeConsumptionQuery(db, {
             challengeHash: challengeHashes[attempt],
@@ -131,17 +155,21 @@ export function registerAuthReliabilityScenarios(
             mutationToken: credential.mutation_token,
             timestamp,
           }),
-          conditionalUserRevisionQuery(db, user.id, securityStamp, timestamp),
+          webauthnCredentialRevisionQuery(
+            db,
+            user.id,
+            credential.id,
+            timestamp,
+          ),
         ]);
         affected.push([
-          claimed.numAffectedRows ?? 0n,
           inserted.numAffectedRows ?? 0n,
           consumed.numAffectedRows ?? 0n,
         ]);
       }
       assert.deepEqual(affected, [
-        [1n, 1n, 1n],
-        [0n, 0n, 0n],
+        [1n, 1n],
+        [0n, 0n],
       ]);
       assert.deepEqual(
         await db
@@ -169,11 +197,6 @@ export function registerAuthReliabilityScenarios(
         .where("id", "in", ids)
         .execute();
       await db
-        .updateTable("users")
-        .set({ security_stamp: user.security_stamp })
-        .where("id", "=", user.id)
-        .execute();
-      await db
         .updateTable("user_revisions")
         .set({ revision_date: revision.revision_date })
         .where("user_id", "=", user.id)
@@ -182,7 +205,7 @@ export function registerAuthReliabilityScenarios(
     }
   });
 
-  test("removes one login passkey from a shared security snapshot", async () => {
+  test("removes one two-step passkey from a shared security snapshot", async () => {
     const { db, dialect } = await createDatabase(context.database);
     const user = await db
       .selectFrom("users")
@@ -202,8 +225,8 @@ export function registerAuthReliabilityScenarios(
         .values({
           id,
           user_id: user.id,
-          purpose: "login",
-          name: "Concurrent deletion login passkey",
+          purpose: "twoFactor",
+          name: "Concurrent deletion of a two-step passkey",
           public_key: "AQID",
           credential_id: `delete-login-credential-${id}`,
           counter: 0,
@@ -226,7 +249,7 @@ export function registerAuthReliabilityScenarios(
             db,
             user.id,
             id,
-            "login",
+            "twoFactor",
             user.security_stamp,
             securityStamp,
             timestamp,
@@ -235,7 +258,7 @@ export function registerAuthReliabilityScenarios(
             db,
             user.id,
             id,
-            "login",
+            "twoFactor",
             securityStamp,
           ),
           conditionalUserRevisionQuery(db, user.id, securityStamp, timestamp),

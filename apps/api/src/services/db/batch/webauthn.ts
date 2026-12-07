@@ -1,4 +1,10 @@
-import { type Insertable, type Kysely, sql } from "kysely";
+import {
+  type Expression,
+  type Insertable,
+  type Kysely,
+  type RawBuilder,
+  sql,
+} from "kysely";
 import type { DB, WebauthnCredentials } from "../../../types/db";
 import { now } from "../../../utils/time";
 
@@ -8,6 +14,7 @@ export function webauthnCredentialRevisionQuery(
   userId: string,
   credentialId: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
   return sql`
 		INSERT INTO user_revisions (user_id, revision_date)
@@ -15,6 +22,7 @@ export function webauthnCredentialRevisionQuery(
 		FROM webauthn_credentials
 		WHERE id = ${credentialId}
 		  AND user_id = ${userId}
+	  ${requires ? sql`AND ${requires}` : sql``}
 		ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
 			user_revisions.revision_date + 1,
 			excluded.revision_date
@@ -39,6 +47,7 @@ export function conditionalWebauthnEncryptionUpdateQuery(
   encryptedPrivateKey: string,
   mutationToken: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
   return sql`
 		UPDATE webauthn_credentials
@@ -56,6 +65,7 @@ export function conditionalWebauthnEncryptionUpdateQuery(
 		  AND encrypted_private_key IS ${credential.encrypted_private_key}
 		  AND supports_prf = ${credential.supports_prf}
 		  AND mutation_token IS ${credential.mutation_token}
+	  ${requires ? sql`AND ${requires}` : sql``}
 	`.compile(db);
 }
 
@@ -85,13 +95,19 @@ export function conditionalUserRevisionQuery(
   userId: string,
   securityStamp: string,
   timestamp = now(),
+  rotationId?: string,
 ) {
+  const committedRotation =
+    rotationId === undefined
+      ? sql``
+      : sql`AND account_key_rotation_id = ${rotationId}`;
   return sql`
 		INSERT INTO user_revisions (user_id, revision_date)
 		SELECT id, ${timestamp}
 		FROM users
 		WHERE id = ${userId}
 		  AND security_stamp = ${securityStamp}
+		  ${committedRotation}
 		ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
 			user_revisions.revision_date + 1,
 			excluded.revision_date
@@ -108,16 +124,18 @@ export function conditionalAuthenticatorUpdateQuery(
   encryptedRecoveryCode: string,
   securityStamp: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
   return sql`
 		UPDATE users
 		SET totp_secret = ${encryptedSecret},
-		    totp_recovery_code = ${encryptedRecoveryCode},
+		    totp_recovery_code = COALESCE(totp_recovery_code, ${encryptedRecoveryCode}),
 		    security_stamp = ${securityStamp},
 		    updated_at = ${timestamp}
 		WHERE id = ${userId}
 		  AND security_stamp = ${expectedSecurityStamp}
 		  AND totp_secret IS ${expectedSecret}
+		  ${requires ? sql`AND ${requires}` : sql``}
 	`.compile(db);
 }
 
@@ -130,6 +148,7 @@ export function conditionalYubikeyUpdateQuery(
   encryptedRecoveryCode: string,
   securityStamp: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
   return sql`
 		UPDATE users
@@ -143,6 +162,7 @@ export function conditionalYubikeyUpdateQuery(
 		WHERE id = ${userId}
 		  AND security_stamp = ${expectedSecurityStamp}
 		  AND yubikey_config = ${expectedConfig}
+		  ${requires ? sql`AND ${requires}` : sql``}
 	`.compile(db);
 }
 
@@ -156,6 +176,7 @@ export function conditionalTwoFactorPasskeyClaimQuery(
   maximumCredentials: number,
   timestamp = now(),
   challenge?: { hash: string; scope: string },
+  requires?: Expression<boolean>,
 ) {
   return sql`
 		UPDATE users
@@ -167,6 +188,7 @@ export function conditionalTwoFactorPasskeyClaimQuery(
 		    updated_at = ${timestamp}
 		WHERE id = ${userId}
 		  AND security_stamp = ${expectedSecurityStamp}
+		  ${requires ? sql`AND ${requires}` : sql``}
 		  AND NOT EXISTS (
 		    SELECT 1 FROM webauthn_credentials
 		    WHERE credential_id = ${credentialId}
@@ -194,6 +216,7 @@ export function conditionalWebauthnCredentialInsertQuery(
   db: Kysely<DB>,
   credential: Insertable<WebauthnCredentials>,
   securityStamp: string,
+  eligible: RawBuilder<boolean> = sql<boolean>`TRUE`,
 ) {
   return sql`
 		INSERT INTO webauthn_credentials (
@@ -215,45 +238,43 @@ export function conditionalWebauthnCredentialInsertQuery(
 		FROM users
 		WHERE id = ${credential.user_id}
 		  AND security_stamp = ${securityStamp}
+		  AND ${eligible}
 	`.compile(db);
 }
 
-export function conditionalAccountPasskeyClaimQuery(
+export function conditionalAccountPasskeyInsertQuery(
   db: Kysely<DB>,
-  userId: string,
-  expectedSecurityStamp: string,
-  credentialId: string,
+  credential: Insertable<WebauthnCredentials>,
   securityStamp: string,
   maximumCredentials: number,
+  challengeHash: string,
   timestamp = now(),
-  challenge?: { hash: string; scope: string },
+  requires?: Expression<boolean>,
 ) {
-  return sql`
-		UPDATE users
-		SET security_stamp = ${securityStamp}, updated_at = ${timestamp}
-		WHERE id = ${userId}
-		  AND security_stamp = ${expectedSecurityStamp}
-		  AND NOT EXISTS (
+  return conditionalWebauthnCredentialInsertQuery(
+    db,
+    credential,
+    securityStamp,
+    sql<boolean>`
+      NOT EXISTS (
 		    SELECT 1 FROM webauthn_credentials
-		    WHERE credential_id = ${credentialId}
+		    WHERE credential_id = ${credential.credential_id}
 		  )
 		  AND (
 		    SELECT COUNT(*) FROM webauthn_credentials
-		    WHERE user_id = ${userId} AND purpose = 'login'
+		    WHERE user_id = ${credential.user_id} AND purpose = 'login'
 		  ) < ${maximumCredentials}
-		  AND ${
-        challenge
-          ? sql<boolean>`EXISTS (
+		  AND EXISTS (
 		    SELECT 1 FROM webauthn_challenges
-		    WHERE challenge_hash = ${challenge.hash}
-		      AND scope = ${challenge.scope}
-		      AND user_id = ${userId}
+		    WHERE challenge_hash = ${challengeHash}
+		      AND scope = 'register'
+		      AND user_id = ${credential.user_id}
 		      AND used_at IS NULL
 		      AND expires_at > ${timestamp}
-		  )`
-          : sql<boolean>`TRUE`
-      }
-	`.compile(db);
+		  )
+	  ${requires ? sql`AND ${requires}` : sql``}
+	`,
+  );
 }
 
 export function conditionalWebauthnChallengeConsumptionQuery(
@@ -291,12 +312,14 @@ export function conditionalWebauthnCredentialDeletionClaimQuery(
   expectedSecurityStamp: string,
   securityStamp: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
   return sql`
 		UPDATE users
 		SET security_stamp = ${securityStamp}, updated_at = ${timestamp}
 		WHERE id = ${userId}
 		  AND security_stamp = ${expectedSecurityStamp}
+		  ${requires ? sql`AND ${requires}` : sql``}
 		  AND EXISTS (
 		    SELECT 1 FROM webauthn_credentials
 		    WHERE id = ${credentialId}

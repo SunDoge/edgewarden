@@ -78,13 +78,11 @@ export const updateAdminPushRelaySettings = factory.createHandlers(
 export const testAdminPushRelaySettings = factory.createHandlers(
   vValidator("json", TestPushRelaySettingsSchema),
   async (c) => {
-    const passwordError = await verifyAdminPassword(
-      c,
-      c.req.valid("json").masterPasswordHash,
-    );
+    const { masterPasswordHash, storedOnly } = c.req.valid("json");
+    const passwordError = await verifyAdminPassword(c, masterPasswordHash);
     if (passwordError) return passwordError;
     try {
-      await testPushRelayConnection(c.get("db"), c.env);
+      await testPushRelayConnection(c.get("db"), c.env, { storedOnly });
     } catch (error) {
       return errorResponse(
         error instanceof Error ? error.message : "Push relay test failed",

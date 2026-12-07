@@ -1,3 +1,4 @@
+import { matchesAccountCiphertextFormat } from "../utils/user-decryption";
 import { vValidator } from "@hono/valibot-validator";
 import type { Context } from "hono";
 import { type Selectable, sql } from "kysely";
@@ -6,10 +7,11 @@ import { factory } from "../http/factory";
 import { BulkIdsSchema } from "../schemas/ciphers";
 import { FolderSchema } from "../schemas/folders";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
+import { sessionIdentityQuery } from "../services/auth";
 import {
   conditionalFolderRevisionQuery,
-  executeBatch,
-  folderRevisionQuery,
+  isRevisionGuardFailure,
+  revisionQuery,
 } from "../services/db/batch";
 import * as foldersDb from "../services/db/folders";
 import { textColumnInJson } from "../services/db/json-array";
@@ -24,6 +26,22 @@ function folderToResponse(folder: Selectable<Folders>) {
     revisionDate: toIso(folder.updated_at),
     object: "folder",
   };
+}
+
+function activeFolderSession(c: Context<HonoEnv>) {
+  const session = sessionIdentityQuery(c.get("db"), c.get("payload")).select(
+    "id",
+  );
+  return sql<boolean>`EXISTS ${session}`;
+}
+
+function handleFolderBatchFailure(error: unknown) {
+  if (isRevisionGuardFailure(error)) return null;
+  throw error;
+}
+
+function invalidFolderSession() {
+  return errorResponse("Invalid or expired session", 401);
 }
 
 export const listFolders = factory.createHandlers(async (c) => {
@@ -42,16 +60,25 @@ export const createFolder = factory.createHandlers(
   vValidator("json", FolderSchema),
   async (c) => {
     const { name } = c.req.valid("json");
-    const userId = c.get("user").id;
+    const user = c.get("user");
+    if (!matchesAccountCiphertextFormat(user, name))
+      return errorResponse("Invalid folder encryption format", 422);
+    const userId = user.id;
     const db = c.get("db");
     const id = crypto.randomUUID();
     const ts = now();
-    await executeBatch(c.get("dbDialect"), [
-      db
-        .insertInto("folders")
-        .values({ id, user_id: userId, name, created_at: ts, updated_at: ts }),
-      folderRevisionQuery(db, userId, [id], ts),
+    const mutation = c.get("dbDialect").batch([
+      revisionQuery(db, userId, ts, activeFolderSession(c)),
+      db.insertInto("folders").values({
+        id,
+        user_id: userId,
+        name,
+        created_at: ts,
+        updated_at: ts,
+      }),
     ]);
+    if (!(await mutation.catch(handleFolderBatchFailure)))
+      return invalidFolderSession();
     const folder = await foldersDb.getFolderById(db, id, userId);
     if (!folder) return errorResponse("Failed to create folder", 500);
     return c.json(folderToResponse(folder), 200);
@@ -66,13 +93,16 @@ export const updateFolder = factory.createHandlers(
   vValidator("json", FolderSchema),
   async (c) => {
     const { name } = c.req.valid("json");
-    const userId = c.get("user").id;
+    const user = c.get("user");
+    if (!matchesAccountCiphertextFormat(user, name))
+      return errorResponse("Invalid folder encryption format", 422);
+    const userId = user.id;
     const db = c.get("db");
     const existing = c.get("folder");
     const id = existing.id;
     const ts = Math.max(now(), existing.updated_at + 1);
     const mutationToken = crypto.randomUUID();
-    const [updatedResult] = await c
+    const mutation = c
       .get("dbDialect")
       .batch([
         db
@@ -81,8 +111,17 @@ export const updateFolder = factory.createHandlers(
           .where("id", "=", id)
           .where("user_id", "=", userId)
           .where(sql<boolean>`mutation_token IS ${existing.mutation_token}`),
-        conditionalFolderRevisionQuery(db, userId, mutationToken, ts),
+        conditionalFolderRevisionQuery(
+          db,
+          userId,
+          mutationToken,
+          ts,
+          activeFolderSession(c),
+        ),
       ]);
+    const result = await mutation.catch(handleFolderBatchFailure);
+    if (!result) return invalidFolderSession();
+    const [updatedResult] = result;
     if (updatedResult.numAffectedRows !== 1n)
       return errorResponse("Folder changed during update", 409);
     const folder = await foldersDb.getFolderById(db, id, userId);
@@ -98,20 +137,25 @@ export const deleteFolder = factory.createHandlers(async (c) => {
   const id = folder.id;
   const ts = now();
   const mutationToken = crypto.randomUUID();
-  await c.get("dbDialect").batch([
+  const mutation = c.get("dbDialect").batch([
     db
       .updateTable("folders")
       .set({ mutation_token: mutationToken })
       .where("id", "=", id)
       .where("user_id", "=", userId)
       .where(sql<boolean>`mutation_token IS ${folder.mutation_token}`),
-    conditionalFolderRevisionQuery(db, userId, mutationToken, ts),
+    conditionalFolderRevisionQuery(
+      db,
+      userId,
+      mutationToken,
+      ts,
+      activeFolderSession(c),
+    ),
+    // Folder-delete notifications remove the folder reference in clients
+    // without reloading their ciphers. Keep the ciphertext revision stable.
     db
       .updateTable("ciphers")
-      .set({
-        folder_id: null,
-        updated_at: sql<number>`MAX(updated_at + 1, ${ts})`,
-      })
+      .set({ folder_id: null })
       .where("folder_id", "=", id)
       .where("user_id", "=", userId)
       .where((eb) =>
@@ -161,6 +205,8 @@ export const deleteFolder = factory.createHandlers(async (c) => {
       .where("user_id", "=", userId)
       .where("mutation_token", "=", mutationToken),
   ]);
+  if (!(await mutation.catch(handleFolderBatchFailure)))
+    return invalidFolderSession();
   return new Response(null, { status: 200 });
 });
 
@@ -178,7 +224,7 @@ async function deleteOwnedFolders(c: Context<HonoEnv>, requestedIds: string[]) {
   const ts = now();
   const mutationToken = crypto.randomUUID();
   const expectedState = JSON.stringify(ownedFolders);
-  await c.get("dbDialect").batch([
+  const mutation = c.get("dbDialect").batch([
     db
       .updateTable("folders")
       .set({ mutation_token: mutationToken })
@@ -188,13 +234,16 @@ async function deleteOwnedFolders(c: Context<HonoEnv>, requestedIds: string[]) {
 					WHERE json_extract(expected.value, '$.id') = folders.id
 					  AND folders.mutation_token IS json_extract(expected.value, '$.mutation_token')
 				)`),
-    conditionalFolderRevisionQuery(db, userId, mutationToken, ts),
+    conditionalFolderRevisionQuery(
+      db,
+      userId,
+      mutationToken,
+      ts,
+      activeFolderSession(c),
+    ),
     db
       .updateTable("ciphers")
-      .set({
-        folder_id: null,
-        updated_at: sql<number>`MAX(updated_at + 1, ${ts})`,
-      })
+      .set({ folder_id: null })
       .where("user_id", "=", userId)
       .where((eb) =>
         eb(
@@ -243,6 +292,8 @@ async function deleteOwnedFolders(c: Context<HonoEnv>, requestedIds: string[]) {
       .where("user_id", "=", userId)
       .where("mutation_token", "=", mutationToken),
   ]);
+  if (!(await mutation.catch(handleFolderBatchFailure)))
+    return invalidFolderSession();
   return new Response(null, { status: 204 });
 }
 

@@ -2,10 +2,12 @@ import {
   generateAuthenticationOptions,
   verifyAuthenticationResponse,
 } from "@simplewebauthn/server";
+import type { Expression } from "kysely";
 import type { D1Dialect } from "./db/d1-dialect";
 import {
   createAccountPasskeyToken,
   getAccountPasskeyRpConfig,
+  matchesPasskeyManagementAuthorization,
   normalizeAuthenticationResponse,
   toSimpleWebAuthnCredential,
   userHandleToUserId,
@@ -14,26 +16,8 @@ import {
 import { bytesToBase64Url } from "../utils/passkey";
 import { jsonResponse } from "../utils/response";
 import { now } from "../utils/time";
-import { verifyPassword } from "./auth";
 import * as usersDb from "./db/users";
 import * as webauthnDb from "./db/webauthn";
-
-export async function verifyUserSecret(
-  user: any,
-  body: Record<string, any>,
-): Promise<boolean> {
-  const secret = String(
-    body.masterPasswordHash ||
-      body.master_password_hash ||
-      body.secret ||
-      body.password ||
-      "",
-  ).trim();
-  if (!secret) return false;
-  const storedHash = String(user.master_password_hash || "").trim();
-  if (!storedHash) return false;
-  return verifyPassword(secret, storedHash, user.email);
-}
 
 // Public endpoint handler helper
 export async function handleGetAccountPasskeyAssertionOptions(
@@ -92,6 +76,7 @@ export async function assertAccountPasskeyCredential(
     deviceResponse: unknown;
     scope: "Authentication" | "UpdateKeySet";
     expectedUserId?: string | null;
+    requires?: Expression<boolean>;
   },
 ): Promise<{ user: any; credential: any }> {
   const payload = await verifyAccountPasskeyToken(
@@ -114,6 +99,8 @@ export async function assertAccountPasskeyCredential(
   if (!response) {
     throw new Error("Invalid passkey assertion response");
   }
+  if (payload.credentialId && response.rawId !== payload.credentialId)
+    throw new Error("Passkey challenge does not match this credential");
 
   const challengeBytes = new TextEncoder().encode(payload.challenge);
   const challengeHashBuf = await crypto.subtle.digest(
@@ -142,8 +129,18 @@ export async function assertAccountPasskeyCredential(
   }
 
   const user = await usersDb.getUserById(db, resolvedUserId);
-  if (!user || user.status !== "active") {
+  if (
+    !user ||
+    user.status !== "active" ||
+    user.deletion_requested_at !== null
+  ) {
     throw new Error("Passkey user is not available");
+  }
+  if (
+    input.scope === "UpdateKeySet" &&
+    !matchesPasskeyManagementAuthorization(payload, user)
+  ) {
+    throw new Error("Passkey challenge token is invalid or expired");
   }
 
   const { origins } = getAccountPasskeyRpConfig(request, env);
@@ -171,6 +168,7 @@ export async function assertAccountPasskeyCredential(
       credentialId: credential.credential_id,
       expectedCounter: credential.counter,
       newCounter: verification.authenticationInfo.newCounter,
+      requires: input.requires,
     },
   );
   if (!assertionClaimToken)

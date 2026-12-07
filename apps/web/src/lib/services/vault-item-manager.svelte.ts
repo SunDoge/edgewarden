@@ -7,11 +7,11 @@ import {
   hardDeleteCipherApi,
   restoreCipherApi,
   unarchiveCipherApi,
+  updateCipherPartialApi,
 } from "./api-vault";
 import {
   cloneVaultCipherToPersonal,
   saveVaultCipher,
-  updateEncryptedVaultCipher,
   type CipherOwnerKeyResolver,
 } from "./vault-cipher-actions";
 import {
@@ -24,6 +24,7 @@ import { errorDetail } from "./error-message";
 import {
   applyVaultResourceUpdate,
   getOrganizationKey,
+  getVaultOwnerKey,
   syncVaultData,
   vault,
 } from "#lib/stores/vault.svelte.ts";
@@ -48,6 +49,7 @@ interface VaultItemManagerState {
   editor: VaultEditorForm;
   deleteDialogOpen: boolean;
   busy: boolean;
+  saving: boolean;
 }
 
 export function createVaultItemManager(options: {
@@ -62,6 +64,7 @@ export function createVaultItemManager(options: {
     editor: createVaultEditorForm(),
     deleteDialogOpen: false,
     busy: false,
+    saving: false,
   });
 
   const resolveOwnerKey: CipherOwnerKeyResolver = (organizationId) =>
@@ -102,26 +105,40 @@ export function createVaultItemManager(options: {
   }
 
   async function save() {
+    if (state.saving) return;
+    const editor = state.editor;
+    const selected = state.selected;
+    const upgrading =
+      selected &&
+      selected.organizationId !== editor.organizationId &&
+      selected.attachments?.some(({ key }) => key === null);
+    state.saving = true;
     let saved: Awaited<ReturnType<typeof saveVaultCipher>>;
     try {
       saved = await saveVaultCipher({
-        editor: state.editor,
-        selectedItem: state.selected,
+        editor,
+        selectedItem: selected,
         isCreating: state.isCreating,
         isEditing: state.isEditing,
         resolveOwnerKey,
+        resolveVaultOwnerKey: getVaultOwnerKey,
       });
     } catch (caught) {
       toast.error(m.ui_unable_to_save_value({ value0: errorDetail(caught) }));
+      if (upgrading) await refreshCipher(selected.id, "upsert").catch(() => {});
       return;
+    } finally {
+      state.saving = false;
     }
 
     toast.success(
       m.vault_saved_to_server({ time: formatTime(saved.revisionDate) }),
     );
-    state.isCreating = false;
-    state.isEditing = false;
-    state.selected = null;
+    if (state.editor === editor) {
+      state.isCreating = false;
+      state.isEditing = false;
+      state.selected = null;
+    }
     try {
       await refreshCipher(saved.id, "upsert");
     } catch {
@@ -181,19 +198,14 @@ export function createVaultItemManager(options: {
   }
 
   async function toggleArchive() {
-    if (!state.selected || state.selected.deletedDate) return;
-    if (state.selected.readOnly) {
-      toast.error(m.ui_this_organization_item_is_read_only());
-      return;
-    }
+    const item = state.selected;
+    if (!item || item.deletedDate || state.busy) return;
     state.busy = true;
     try {
-      const id = state.selected.id;
-      if (state.selected.archivedDate)
-        await unarchiveCipherApi(state.selected.id);
-      else await archiveCipherApi(state.selected.id);
-      state.selected = null;
-      await refreshCipher(id, "upsert");
+      if (item.archivedDate) await unarchiveCipherApi(item.id);
+      else await archiveCipherApi(item.id);
+      if (state.selected?.id === item.id) state.selected = null;
+      await refreshCipher(item.id, "upsert");
     } catch (caught) {
       toast.error(
         m.ui_unable_to_change_archive_state_value({
@@ -207,17 +219,18 @@ export function createVaultItemManager(options: {
 
   async function toggleFavorite() {
     const item = state.selected;
-    if (!item) return;
+    if (!item || item.deletedDate || state.busy) return;
     state.busy = true;
     try {
-      await updateEncryptedVaultCipher(
-        item,
-        { favorite: !item.favorite },
-        resolveOwnerKey,
+      await updateCipherPartialApi(
+        item.id,
+        item.folderId ?? null,
+        !item.favorite,
       );
       await refreshCipher(item.id, "upsert");
-      state.selected =
-        vault.ciphers.find((cipher) => cipher.id === item.id) ?? null;
+      if (state.selected?.id === item.id)
+        state.selected =
+          vault.ciphers.find((cipher) => cipher.id === item.id) ?? null;
     } catch (caught) {
       toast.error(
         m.ui_unable_to_change_favorite_state_value({
@@ -232,7 +245,11 @@ export function createVaultItemManager(options: {
   async function cloneToPersonal() {
     const item = state.selected;
     if (!item?.organizationId || item.hidePasswords) return;
-    const personalKeys = resolveOwnerKey(null);
+    const key = getVaultOwnerKey();
+    const personalKeys =
+      key?.algorithm === "legacy"
+        ? { encKey: key.encKey, macKey: key.macKey }
+        : key;
     if (!personalKeys) {
       toast.error(
         m.ui_personal_vault_key_is_unavailable_unlock_your_vault_again(),
@@ -262,7 +279,6 @@ export function createVaultItemManager(options: {
   return {
     state,
     select,
-    resolveOwnerKey,
     startCreate,
     startEdit,
     cancelEdit,

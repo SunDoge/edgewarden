@@ -1,6 +1,30 @@
 import { Hono } from "hono";
 import type { HonoEnv } from "../env";
+import {
+  disableEmailTwoFactor,
+  enableEmailTwoFactor,
+  getEmailTwoFactor,
+  sendEmailTwoFactorSetup,
+} from "../handlers/login-email";
 import { deleteAccount } from "../handlers/account-deletion";
+import {
+  requestAccountActionOtp,
+  verifyAccountActionOtp,
+} from "../handlers/account-action-otp";
+import { deauthorizeSessions } from "../handlers/account-sessions";
+import {
+  changeAccountEmail,
+  sendChangeEmailToken,
+  sendEmailVerification,
+} from "../handlers/account-email";
+import { regenerateAccountKeyPair } from "../handlers/account-key-regeneration";
+import {
+  getAccountKeyRotation,
+  getKeyRotationData,
+  rotateAccountKey,
+  rotateOfficialAccountKey,
+  rotateOfficialPasswordKey,
+} from "../handlers/account-key-rotation";
 import {
   createAccountPasskey,
   deleteAccountPasskey,
@@ -10,17 +34,18 @@ import {
   updateAccountPasskeyEncryption,
 } from "../handlers/account-passkeys";
 import {
+  changeKdf,
   changePassword,
   getApiKey,
   getKeys,
   getProfile,
   getRevisionDate,
   listAccountOrganizations,
-  requestPasswordHint,
   rotateApiKey,
   setKeys,
   setUserKeyId,
   setVerifyDevices,
+  updateAvatar,
   updateProfile,
   verifyAccountPassword,
 } from "../handlers/accounts";
@@ -31,6 +56,7 @@ import {
   deleteAdminUser,
   getAdminPushRelaySettings,
   getAdminRegistrationPolicy,
+  getAdminV2AutoUpgrade,
   getAdminEmailSettings,
   getAuditSettings,
   listAdminInvites,
@@ -38,6 +64,7 @@ import {
   listAuditLogs,
   setAdminUserStatus,
   updateAdminRegistrationPolicy,
+  updateAdminV2AutoUpgrade,
   updateAdminEmailSettings,
   testAdminEmailSettings,
   testAdminPushRelaySettings,
@@ -72,6 +99,7 @@ import {
   deleteDevices,
   getDevice,
   getKnownDevice,
+  getProtectedDevice,
   listDevices,
   reportLostDeviceTrust,
   untrustDevices,
@@ -100,6 +128,10 @@ import {
   viewEmergencyAccess,
 } from "../handlers/emergency-access";
 import {
+  acceptEmergencyInvitation,
+  resendEmergencyInvitation,
+} from "../handlers/emergency-access-invitations";
+import {
   createFolder,
   deleteAllFolders,
   deleteFolder,
@@ -110,6 +142,7 @@ import {
 } from "../handlers/folders";
 import {
   getUserPublicKey,
+  getUserPublicKeys,
   listUserCollections,
 } from "../handlers/organizations";
 import { createRealtimeConnectionTicket } from "../handlers/realtime";
@@ -173,20 +206,47 @@ import {
 const accountRoutes = new Hono<HonoEnv>()
   .get("/api/accounts/organizations", ...listAccountOrganizations)
   .get("/api/users/:userId/public-key", ...getUserPublicKey)
+  .get("/api/users/:userId/keys", ...getUserPublicKeys)
   .get("/api/accounts/profile", ...getProfile)
   .put("/api/accounts/profile", ...updateProfile)
+  .put("/api/accounts/avatar", ...updateAvatar)
   .get("/api/accounts/keys", ...getKeys)
   .post("/api/accounts/keys", ...setKeys)
   .post("/api/accounts/key-management/user-key-id", ...setUserKeyId)
+  .post(
+    "/api/accounts/key-management/regenerate-keys",
+    ...regenerateAccountKeyPair,
+  )
+  .get("/api/accounts/key-management/key-rotation-data", ...getKeyRotationData)
+  .post(
+    "/api/accounts/key-management/rotate-user-account-keys",
+    ...rotateOfficialPasswordKey,
+  )
+  .post(
+    "/api/accounts/key-management/rotate-user-keys",
+    ...rotateOfficialAccountKey,
+  )
+  .get("/api/edgewarden/accounts/key-rotation", ...getAccountKeyRotation)
+  .post("/api/edgewarden/accounts/key-rotation", ...rotateAccountKey)
   .post("/api/accounts/password", ...changePassword)
+  .post("/api/accounts/kdf", ...changeKdf)
+  .post("/api/accounts/email-token", ...sendChangeEmailToken)
+  .post("/api/accounts/email", ...changeAccountEmail)
+  .post("/api/accounts/verify-email", ...sendEmailVerification)
   .post("/api/accounts/verify-password", ...verifyAccountPassword)
+  .post("/api/accounts/request-otp", ...requestAccountActionOtp)
+  .post("/api/accounts/verify-otp", ...verifyAccountActionOtp)
+  .post("/api/accounts/security-stamp", ...deauthorizeSessions)
   .put("/api/accounts/verify-devices", ...setVerifyDevices)
   .get("/api/accounts/revision-date", ...getRevisionDate)
-  .post("/api/accounts/password-hint", ...requestPasswordHint)
   .post("/api/accounts/api-key", ...getApiKey)
   .post("/api/accounts/rotate-api-key", ...rotateApiKey)
   .delete("/api/accounts", ...deleteAccount)
   .get("/api/two-factor", ...listTwoFactor)
+  .post("/api/two-factor/get-email", ...getEmailTwoFactor)
+  .post("/api/two-factor/send-email", ...sendEmailTwoFactorSetup)
+  .put("/api/two-factor/email", ...enableEmailTwoFactor)
+  .delete("/api/two-factor/email", ...disableEmailTwoFactor)
   .post("/api/two-factor/get-authenticator", ...getAuthenticator)
   .put("/api/two-factor/authenticator", ...enableAuthenticator)
   .delete("/api/two-factor/authenticator", ...disableAuthenticator)
@@ -245,11 +305,17 @@ const folderAndDeviceRoutes = new Hono<HonoEnv>()
     ...clearDevicePushToken,
   )
   .delete("/api/devices/:id", requireDevice, ...deleteDevice)
+  .post("/api/devices/:id/deactivate", requireDevice, ...deleteDevice)
   .put("/api/edgewarden/devices/:id/name", requireDevice, ...updateDeviceName)
   .put(
     "/api/devices/:identifier/keys",
     requireDeviceByIdentifier,
     ...updateDeviceKeys,
+  )
+  .post(
+    "/api/devices/:identifier/retrieve-keys",
+    requireDeviceByIdentifier,
+    ...getProtectedDevice,
   )
   .post("/api/devices/update-trust", ...updateDevicesTrust)
   .post("/api/devices/untrust", ...untrustDevices)
@@ -270,6 +336,8 @@ const emergencyAccessRoutes = new Hono<HonoEnv>()
   .get("/api/emergency-access/trusted", ...listTrustedEmergencyContacts)
   .get("/api/emergency-access/granted", ...listGrantedEmergencyAccess)
   .post("/api/emergency-access/invite", ...inviteEmergencyContact)
+  .post("/api/emergency-access/:id/accept", ...acceptEmergencyInvitation)
+  .post("/api/emergency-access/:id/reinvite", ...resendEmergencyInvitation)
   .get("/api/emergency-access/:id", ...getEmergencyAccess)
   .put("/api/emergency-access/:id", ...updateEmergencyContact)
   .post("/api/emergency-access/:id/confirm", ...confirmEmergencyContact)
@@ -307,9 +375,11 @@ const adminRoutes = new Hono<HonoEnv>()
   .use("/api/admin/*", requireAdmin)
   .get("/api/admin/users", ...listAdminUsers)
   .get("/api/admin/registration", ...getAdminRegistrationPolicy)
+  .get("/api/admin/v2-upgrade", ...getAdminV2AutoUpgrade)
   .get("/api/admin/email", ...getAdminEmailSettings)
   .get("/api/admin/push-relay", ...getAdminPushRelaySettings)
   .put("/api/admin/registration", ...updateAdminRegistrationPolicy)
+  .put("/api/admin/v2-upgrade", ...updateAdminV2AutoUpgrade)
   .put("/api/admin/email", ...updateAdminEmailSettings)
   .post("/api/admin/email/test", ...testAdminEmailSettings)
   .put("/api/admin/push-relay", ...updateAdminPushRelaySettings)

@@ -103,6 +103,24 @@ export function validateBackupOrganizationGraph(
         "Invalid backup: personal cipher cannot have organization user settings",
       );
   }
+  for (const row of payload.emergency_access_invitations || []) {
+    const grantorId = requiredId(
+      row,
+      "grantor_id",
+      "emergency_access_invitations",
+    );
+    const recipientId = row.recipient_id;
+    if (
+      !users.has(grantorId) ||
+      (recipientId != null &&
+        (typeof recipientId !== "string" ||
+          !users.has(recipientId) ||
+          recipientId === grantorId))
+    )
+      throw new Error(
+        "Invalid backup: emergency access invitation has invalid accounts",
+      );
+  }
   for (const row of payload.emergency_access || []) {
     const grantorId = requiredId(row, "grantor_id", "emergency_access");
     const granteeId = requiredId(row, "grantee_id", "emergency_access");
@@ -218,13 +236,23 @@ export async function importPreparedBackupRows(
           }
         : {}),
       verify_devices: row.verify_devices ?? 1,
+      email_verified: row.email_verified === 1 ? 1 : 0,
       security_stamp: crypto.randomUUID(),
+      v2_upgrade_token: null,
     })),
     domain_settings: cloneRows(payload.domain_settings || []),
     user_revisions: cloneRows(payload.user_revisions || []),
     organizations: cloneRows(payload.organizations || []),
     org_members: cloneRows(payload.org_members || []),
     emergency_access: cloneRows(payload.emergency_access || []),
+    emergency_access_invitations: cloneRows(
+      payload.emergency_access_invitations || [],
+    ).map((row) => ({
+      ...row,
+      code: String(row.id),
+      expires_at: 0,
+      sent_at: 0,
+    })),
     collections: cloneRows(payload.collections || []),
     collection_members: cloneRows(payload.collection_members || []).map(
       (row) => ({

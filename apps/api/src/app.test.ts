@@ -148,6 +148,9 @@ describe("Edgewarden API", () => {
     masterPasswordHash: MASTER_PASSWORD_HASH,
   });
   registerEmergencyAccessScenarios({
+    get bindings() {
+      return bindings;
+    },
     get database() {
       return testDatabase;
     },
@@ -158,9 +161,14 @@ describe("Edgewarden API", () => {
       return memberAccessToken;
     },
     memberEmail: MEMBER_EMAIL,
+    masterPasswordHash: MASTER_PASSWORD_HASH,
     request,
   });
   registerSendScenarios({
+    email: EMAIL,
+    get bindings() {
+      return bindings;
+    },
     get database() {
       return testDatabase;
     },
@@ -246,6 +254,9 @@ describe("Edgewarden API", () => {
     get bindings() {
       return bindings;
     },
+    get accessToken() {
+      return accessToken;
+    },
     get memberAccessToken() {
       return memberAccessToken;
     },
@@ -257,6 +268,7 @@ describe("Edgewarden API", () => {
     memberEmail: MEMBER_EMAIL,
     masterPasswordHash: MASTER_PASSWORD_HASH,
     dataEncryptionSecret: DATA_ENCRYPTION_SECRET,
+    adminPassword: ADMIN_PASSWORD,
   });
 
   test("restores attachment bytes atomically and cleans failed staging", async () => {
@@ -896,6 +908,11 @@ describe("Edgewarden API", () => {
     assert.ok(restored.result.imported.organizations > 0);
     assert.ok(restored.result.imported.organizationMembers > 0);
     assert.ok(restored.result.imported.cipherCollections > 0);
+    const restoredUser = await testDatabase
+      .prepare("SELECT avatar_color FROM users WHERE id = ?")
+      .bind(fixture.userId)
+      .first<{ avatar_color: string | null }>();
+    assert.equal(restoredUser?.avatar_color, "#3A7FCD");
     assert.ok(
       await testDatabase
         .prepare("SELECT id FROM organizations WHERE id = ?")

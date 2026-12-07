@@ -6,6 +6,7 @@
   import { page } from "$app/state";
   import {
     deleteAccountApi,
+    deauthorizeSessionsApi,
     disableTwoFactorApi,
     enableAuthenticatorApi,
     changeMasterPasswordApi,
@@ -18,6 +19,7 @@
     rotateApiKeyApi,
     updateProfileApi,
   } from "#lib/services/api-account.ts";
+  import { rotateAccountVaultKey } from "#lib/services/account-key-rotation.ts";
   import { deriveMasterKey, deriveMasterPasswordHash } from "#lib/services/crypto.ts";
   import { vault, syncVaultData, logout } from "#lib/stores/vault.svelte.ts";
   import { Button } from "#lib/components/ui/button/index.js";
@@ -25,6 +27,8 @@
   import AccountSecurityDialogs from "#lib/components/settings/AccountSecurityDialogs.svelte";
   import VaultPageShell from "#lib/components/vault/VaultPageShell.svelte";
   import DeviceManager from "#lib/components/settings/DeviceManager.svelte";
+  import AccountEmailSettings from "#lib/components/settings/AccountEmailSettings.svelte";
+  import CloudflareConfiguration from "#lib/components/settings/CloudflareConfiguration.svelte";
   import SettingsGeneralPanel from "#lib/components/settings/SettingsGeneralPanel.svelte";
   import SettingsSecurityPanel from "#lib/components/settings/SettingsSecurityPanel.svelte";
   import * as Alert from "#lib/components/ui/alert/index.js";
@@ -60,7 +64,8 @@
   let totpVerificationToken = $state("");
   let verificationOpen = $state(false);
   let verificationPassword = $state("");
-  let verificationAction = $state<"totp" | "recovery" | "api-key-reveal" | "api-key-rotate">(
+  let verificationError = $state("");
+  let verificationAction = $state<"totp" | "recovery" | "api-key-reveal" | "api-key-rotate" | "deauthorize-sessions">(
     "totp",
   );
   let disableOpen = $state(false);
@@ -72,10 +77,18 @@
   let currentPassword = $state("");
   let newPassword = $state("");
   let confirmPassword = $state("");
+  let rotateEncryptionKey = $state(false);
+  let passwordError = $state("");
   let theme = $state<ThemePreference>("system");
   let lockTimeoutMinutes = $state<"0" | "1" | "5" | "15" | "30">("15");
   let sessionTimeoutAction = $state<SessionTimeoutAction>("lock");
   let rotateApiKeyOpen = $state(false);
+  const isAdmin = $derived(vault.profile?.role === "admin");
+  const defaultTab = $derived.by(() => {
+    const tab = page.url.searchParams.get("tab");
+    if (tab === "security" || tab === "danger" || (tab === "cloudflare" && isAdmin)) return tab;
+    return "general";
+  });
 
   function fail(value: unknown) {
     error = value instanceof Error ? value.message : m.ui_action_failed();
@@ -161,10 +174,11 @@
   }
 
   function requestSensitiveAction(
-    action: "totp" | "recovery" | "api-key-reveal" | "api-key-rotate",
+    action: typeof verificationAction,
   ) {
     verificationAction = action;
     verificationPassword = "";
+    verificationError = "";
     verificationOpen = true;
   }
 
@@ -175,28 +189,36 @@
   }
 
   async function verifySensitiveAction() {
-    if (!verificationPassword) return;
+    if (!verificationPassword || busy === "verification") return;
+    const action = verificationAction;
+    verificationError = "";
     busy = "verification";
     try {
       const hash = await passwordHash(verificationPassword);
-      if (verificationAction === "totp") {
+      if (action === "totp") {
         const result = await getAuthenticatorApi(hash);
         totpKey = result.authenticator.key;
         totpVerificationToken = result.userVerificationToken;
         totpToken = "";
         totpOpen = true;
-      } else if (verificationAction === "recovery") {
+      } else if (action === "recovery") {
         recoveryCode = (await fetchRecoveryCodeApi(hash)).code ?? "";
-      } else if (verificationAction === "api-key-reveal") {
+      } else if (action === "api-key-reveal") {
         apiKey = (await fetchApiKeyApi(hash)).apiKey;
-      } else {
+      } else if (action === "api-key-rotate") {
         apiKey = (await rotateApiKeyApi(hash)).apiKey;
         message = m.ui_api_key_rotated();
+      } else {
+        await deauthorizeSessionsApi(hash);
       }
       verificationOpen = false;
       verificationPassword = "";
+      if (action === "deauthorize-sessions") {
+        await logout();
+        await goto("/login");
+      }
     } catch (e) {
-      fail(e);
+      verificationError = e instanceof Error ? e.message : m.ui_action_failed();
     } finally {
       busy = "";
     }
@@ -236,7 +258,11 @@
     if (!profile || !masterPassword) return;
     busy = "totp-disable";
     try {
-      const key = await deriveMasterKey(masterPassword, profile.email, profile.kdfIterations);
+      const key = await deriveMasterKey(
+        masterPassword,
+        profile.masterPasswordSalt ?? profile.email,
+        profile,
+      );
       const hash = await deriveMasterPasswordHash(key, masterPassword);
       await disableTwoFactorApi(hash);
       totpEnabled = false;
@@ -256,31 +282,48 @@
 
   async function passwordHash(password: string): Promise<string> {
     if (!profile) throw new Error(m.ui_account_details_have_not_loaded_yet());
-    const key = await deriveMasterKey(password, profile.email, profile.kdfIterations);
+    const key = await deriveMasterKey(
+      password,
+      profile.masterPasswordSalt ?? profile.email,
+      profile,
+    );
     return deriveMasterPasswordHash(key, password);
   }
 
   async function changeMasterPassword() {
-    if (!profile) return fail(new Error(m.ui_account_details_have_not_loaded_yet()));
-    if (newPassword.length < 12)
-      return fail(new Error(m.ui_your_new_master_password_must_contain_at_least_12_characters()));
-    if (newPassword !== confirmPassword)
-      return fail(new Error(m.ui_the_new_passwords_do_not_match()));
-    busy = "password";
+    passwordError = "";
     try {
-      await changeMasterPasswordApi({
-        email: profile.email,
-        currentPassword,
-        newPassword,
-        iterations: profile.kdfIterations,
-        profileKey: profile.key,
-        masterPasswordHint: hint.trim() || null,
-      });
+      if (!profile) throw new Error(m.ui_account_details_have_not_loaded_yet());
+      if (newPassword.length < 12)
+        throw new Error(m.ui_your_new_master_password_must_contain_at_least_12_characters());
+      if (newPassword !== confirmPassword)
+        throw new Error(m.ui_the_new_passwords_do_not_match());
+      busy = "password";
+      if (rotateEncryptionKey) {
+        await rotateAccountVaultKey(
+          currentPassword,
+          newPassword,
+          hint.trim() || null,
+          m.ui_rotation_upload_pending(),
+        );
+      } else {
+        await changeMasterPasswordApi({
+          profile,
+          currentPassword,
+          newPassword,
+          masterPasswordHint: hint.trim() || null,
+        });
+      }
+      currentPassword = "";
+      newPassword = "";
+      confirmPassword = "";
+      rotateEncryptionKey = false;
       passwordOpen = false;
       await logout();
       await goto("/login?passwordChanged=1");
     } catch (e) {
-      fail(e);
+      if (!passwordOpen) fail(e);
+      else passwordError = e instanceof Error ? e.message : m.ui_action_failed();
     } finally {
       busy = "";
     }
@@ -311,19 +354,20 @@
     </div>
   {:else if profile}
     <Tabs.Root
-      value={page.url.searchParams.get("tab") === "security" ? "security" : "general"}
+      value={defaultTab}
       class="flex flex-col gap-6"
     >
-      <Tabs.List class="grid h-auto w-full grid-cols-2 sm:grid-cols-4"
-        ><Tabs.Trigger value="general">{m.ui_general()}</Tabs.Trigger><Tabs.Trigger value="security"
-          >{m.ui_security()}</Tabs.Trigger
-        ><Tabs.Trigger value="devices">{m.ui_devices()}</Tabs.Trigger><Tabs.Trigger value="danger"
-          >{m.ui_danger_zone()}</Tabs.Trigger
-        ></Tabs.List
-      >
-      <Tabs.Content value="general"
-        ><SettingsGeneralPanel
-          email={profile.email}
+      <Tabs.List class={["grid h-auto w-full grid-cols-2", isAdmin ? "sm:grid-cols-5" : "sm:grid-cols-4"]}>
+        <Tabs.Trigger value="general">{m.ui_general()}</Tabs.Trigger>
+        <Tabs.Trigger value="security">{m.ui_security()}</Tabs.Trigger>
+        <Tabs.Trigger value="devices">{m.ui_devices()}</Tabs.Trigger>
+        {#if isAdmin}
+          <Tabs.Trigger value="cloudflare">Cloudflare</Tabs.Trigger>
+        {/if}
+        <Tabs.Trigger value="danger">{m.ui_danger_zone()}</Tabs.Trigger>
+      </Tabs.List>
+      <Tabs.Content value="general">
+        <SettingsGeneralPanel
           bind:theme
           bind:lockTimeoutMinutes
           bind:sessionTimeoutAction
@@ -336,18 +380,31 @@
           onCopy={copy}
           onRevealApiKey={() => requestSensitiveAction("api-key-reveal")}
           onRotateApiKey={() => (rotateApiKeyOpen = true)}
-        /></Tabs.Content
-      >
-      <Tabs.Content value="security"
-        ><SettingsSecurityPanel
+        />
+        <div class="mt-6">
+          <AccountEmailSettings
+            {profile}
+            onChanged={async () => {
+              await logout();
+              await goto("/login?reason=email-changed");
+            }}
+          />
+        </div>
+      </Tabs.Content>
+      <Tabs.Content value="security">
+        <SettingsSecurityPanel
           {profile}
           {totpEnabled}
           twoFactorEnabled={totpEnabled || otherTwoFactorEnabled}
-          isAdmin={vault.profile?.role === "admin"}
+          {isAdmin}
           {recoveryCode}
           {busy}
           onCopy={copy}
-          onChangePassword={() => (passwordOpen = true)}
+          onChangePassword={() => {
+            rotateEncryptionKey = false;
+            passwordError = "";
+            passwordOpen = true;
+          }}
           onShowRecoveryCode={() => requestSensitiveAction("recovery")}
           onDisableTwoFactor={() => (disableOpen = true)}
           onBeginTotp={() => requestSensitiveAction("totp")}
@@ -360,8 +417,8 @@
             await logout();
             await goto(`/login?reason=${reason}`);
           }}
-        /></Tabs.Content
-      >
+        />
+      </Tabs.Content>
       <Tabs.Content value="devices"
         ><DeviceManager
           bind:devices
@@ -377,8 +434,24 @@
           }}
         /></Tabs.Content
       >
-      <Tabs.Content value="danger"
-        ><Card.Root class="border-destructive/40"
+      {#if isAdmin}
+        <Tabs.Content value="cloudflare">
+          <CloudflareConfiguration showAdminLink />
+        </Tabs.Content>
+      {/if}
+      <Tabs.Content value="danger" class="flex flex-col gap-6">
+        <Card.Root>
+          <Card.Header>
+            <Card.Title>{m.ui_deauthorize_sessions()}</Card.Title>
+            <Card.Description>{m.ui_deauthorize_sessions_description()}</Card.Description>
+          </Card.Header>
+          <Card.Content>
+            <Button variant="outline" onclick={() => requestSensitiveAction("deauthorize-sessions")}>
+              {m.ui_deauthorize_sessions()}
+            </Button>
+          </Card.Content>
+        </Card.Root>
+        <Card.Root class="border-destructive/40"
           ><Card.Header
             ><Card.Title>{m.ui_delete_account()}</Card.Title><Card.Description
               >{m.ui_permanently_delete_your_personal_vault_sends_devices_passkeys_and_account_detail()}</Card.Description
@@ -403,6 +476,7 @@
   bind:verificationOpen
   bind:verificationPassword
   {verificationAction}
+  {verificationError}
   bind:recoveryOpen
   {recoveryCode}
   bind:recoveryConfirmed
@@ -412,6 +486,9 @@
   bind:currentPassword
   bind:newPassword
   bind:confirmPassword
+  bind:rotateEncryptionKey
+  canRotateEncryptionKey={!!profile}
+  {passwordError}
   {busy}
   onCopy={copy}
   onDeleteAccount={removeAccount}

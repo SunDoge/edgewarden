@@ -51,7 +51,10 @@
   "dependencies": {
     "@edgewarden/api": "workspace:*",
     "@edgewarden/shared": "workspace:*",
+    "@noble/ciphers": "^2.4.0",
+    "@noble/post-quantum": "^0.7.1",
     "@wordlist/english-eff": "1.0.1",
+    "cbor2": "^2.4.2",
     "dexie": "^4.4.7",
     "hash-wasm": "^4.13.0",
     "hono": "^4.13.22",

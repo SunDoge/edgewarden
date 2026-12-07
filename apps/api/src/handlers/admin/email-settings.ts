@@ -9,6 +9,7 @@ import {
 import { verifyAdminPassword } from "../../services/admin-auth";
 import { safeWriteAuditEvent } from "../../services/audit";
 import {
+  applyEmailEnvironment,
   loadStoredEmailSettings,
   resolveEmailSettings,
   saveStoredEmailSettings,
@@ -26,6 +27,7 @@ async function response(c: Context<HonoEnv>) {
     from: settings.from,
     replyTo: settings.replyTo,
     privacyMode: settings.privacyMode,
+    newDeviceVerification: settings.newDeviceVerification,
     resendApiKeyConfigured: Boolean(settings.resendApiKey),
     environmentOverrides: settings.environmentOverrides,
     object: "emailSettings" as const,
@@ -59,6 +61,8 @@ export const updateAdminEmailSettings = factory.createHandlers(
       from,
       replyTo,
       privacyMode: body.privacyMode,
+      newDeviceVerification:
+        body.newDeviceVerification ?? existing.newDeviceVerification,
       resendApiKey: body.clearResendApiKey
         ? null
         : body.resendApiKey?.trim() || existing.resendApiKey,
@@ -69,6 +73,14 @@ export const updateAdminEmailSettings = factory.createHandlers(
       !settings.resendApiKey
     )
       return errorResponse("A Resend API key is required", 400);
+    if (
+      settings.newDeviceVerification &&
+      !applyEmailEnvironment(settings, c.env).activeProvider
+    )
+      return errorResponse(
+        "Configure email delivery before enabling new-device verification",
+        400,
+      );
     await saveStoredEmailSettings(
       c.get("db"),
       c.env.DATA_ENCRYPTION_SECRET,
@@ -84,6 +96,7 @@ export const updateAdminEmailSettings = factory.createHandlers(
         enabled: settings.enabled,
         provider: settings.provider,
         privacyMode: settings.privacyMode,
+        newDeviceVerification: settings.newDeviceVerification,
       },
     });
     return c.json(await response(c));
@@ -93,14 +106,17 @@ export const updateAdminEmailSettings = factory.createHandlers(
 export const testAdminEmailSettings = factory.createHandlers(
   vValidator("json", TestEmailSettingsSchema),
   async (c) => {
-    const passwordError = await verifyAdminPassword(
-      c,
-      c.req.valid("json").masterPasswordHash,
-    );
+    const { masterPasswordHash, storedOnly } = c.req.valid("json");
+    const passwordError = await verifyAdminPassword(c, masterPasswordHash);
     if (passwordError) return passwordError;
-    const settings = await resolveEmailSettings(c.get("db"), c.env);
+    const settings = await resolveEmailSettings(c.get("db"), c.env, storedOnly);
     if (!settings.activeProvider)
-      return errorResponse("Email is disabled or incomplete", 409);
+      return errorResponse(
+        storedOnly
+          ? "Save a complete email configuration in Edgewarden before testing it."
+          : "Email is disabled or incomplete",
+        409,
+      );
     const result = await sendTransactionalEmail(c.env, settings, {
       to: c.get("user").email,
       subject: "Edgewarden test email",

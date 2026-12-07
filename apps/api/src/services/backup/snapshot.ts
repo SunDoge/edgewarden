@@ -8,6 +8,7 @@ export interface BackupDatabaseSnapshot {
   organizationRows: BackupSnapshotRow[];
   orgMemberRows: BackupSnapshotRow[];
   emergencyAccessRows: BackupSnapshotRow[];
+  emergencyInvitationRows: BackupSnapshotRow[];
   collectionRows: BackupSnapshotRow[];
   collectionMemberRows: BackupSnapshotRow[];
   folderRows: BackupSnapshotRow[];
@@ -53,6 +54,9 @@ export async function readBackupDatabaseSnapshot(
     db.prepare("SELECT * FROM webauthn_credentials ORDER BY created_at ASC"),
     db.prepare("SELECT * FROM audit_logs ORDER BY created_at ASC, id ASC"),
     db.prepare("SELECT * FROM sends ORDER BY created_at ASC"),
+    db.prepare(
+      "SELECT * FROM emergency_access_invitations ORDER BY created_at ASC",
+    ),
   ]);
 
   return {
@@ -73,5 +77,6 @@ export async function readBackupDatabaseSnapshot(
     webauthnRows: rows(results[14]),
     auditRows: rows(results[15]),
     sendsRows: rows(results[16]),
+    emergencyInvitationRows: rows(results[17]),
   };
 }

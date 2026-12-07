@@ -15,12 +15,15 @@ export class ApiError extends Error {
 
 let accessTokenInMemory: string | null = null;
 let refreshInFlight: Promise<string | null> | null = null;
+let sessionGeneration = 0;
 
 export function getMemoryAccessToken(): string | null {
   return accessTokenInMemory;
 }
 export function setMemoryAccessToken(token: string | null): void {
+  sessionGeneration += 1;
   accessTokenInMemory = token;
+  refreshInFlight = null;
 }
 
 async function refreshWebAccessToken(
@@ -29,7 +32,8 @@ async function refreshWebAccessToken(
 ): Promise<string | null> {
   if (typeof window === "undefined") return null;
   if (!refreshInFlight) {
-    refreshInFlight = (async () => {
+    const generation = sessionGeneration;
+    const pending = (async () => {
       const response = await fetchImpl(
         new URL("/identity/connect/token", requestUrl),
         {
@@ -43,15 +47,17 @@ async function refreshWebAccessToken(
         },
       );
       if (!response.ok) {
-        accessTokenInMemory = null;
+        if (generation === sessionGeneration) accessTokenInMemory = null;
         return null;
       }
       const body = (await response.json()) as { access_token?: string };
+      if (generation !== sessionGeneration) return null;
       accessTokenInMemory = body.access_token ?? null;
       return accessTokenInMemory;
     })().finally(() => {
-      refreshInFlight = null;
+      if (refreshInFlight === pending) refreshInFlight = null;
     });
+    refreshInFlight = pending;
   }
   return refreshInFlight;
 }
@@ -97,6 +103,7 @@ async function authenticatedFetch(
   fetchImpl: typeof fetch,
   accessToken: () => string | null,
 ): Promise<Response> {
+  const generation = sessionGeneration;
   const headers = new Headers(init?.headers);
   const token = accessToken();
   if (token && !headers.has("authorization")) {
@@ -121,6 +128,7 @@ async function authenticatedFetch(
   );
   if (
     response.status === 401 &&
+    generation === sessionGeneration &&
     !requestUrl.pathname.endsWith("/identity/connect/token")
   ) {
     const refreshed = await refreshWebAccessToken(fetchImpl, requestUrl);

@@ -1,4 +1,5 @@
 import * as v from "valibot";
+import { AccountActionVerificationSchema } from "./accounts";
 
 const nonEmptyString = v.pipe(v.string(), v.trim(), v.minLength(1));
 const deviceType = v.pipe(
@@ -92,33 +93,34 @@ const deviceTrustKeys = v.pipe(
   ),
 );
 
-export const UpdateDevicesTrustSchema = v.pipe(
-  v.looseObject({
-    masterPasswordHash: nonEmptyString,
-    currentDevice: deviceTrustKeys,
-    otherDevices: v.optional(
-      v.array(
-        v.pipe(
-          v.intersect([
-            deviceTrustKeys,
-            v.looseObject({
-              deviceId: v.optional(v.string()),
-              DeviceId: v.optional(v.string()),
-            }),
-          ]),
-          v.transform((device) => ({
-            ...device,
-            deviceId: device.deviceId ?? device.DeviceId ?? "",
-          })),
-          v.check(
-            (device) => device.deviceId.length > 0,
-            "Device id is required",
-          ),
+const deviceTrustUpdateFields = v.object({
+  currentDevice: deviceTrustKeys,
+  otherDevices: v.nullish(
+    v.array(
+      v.pipe(
+        v.intersect([
+          deviceTrustKeys,
+          v.looseObject({
+            deviceId: v.optional(v.string()),
+            DeviceId: v.optional(v.string()),
+          }),
+        ]),
+        v.transform((device) => ({
+          ...device,
+          deviceId: device.deviceId ?? device.DeviceId ?? "",
+        })),
+        v.check(
+          (device) => device.deviceId.length > 0,
+          "Device id is required",
         ),
       ),
-      [],
     ),
-  }),
+    [],
+  ),
+});
+
+export const UpdateDevicesTrustSchema = v.pipe(
+  v.intersect([AccountActionVerificationSchema, deviceTrustUpdateFields]),
   v.check(
     (body) =>
       new Set(body.otherDevices.map((device) => device.deviceId)).size ===
@@ -221,13 +223,13 @@ const excludedGlobalDomains = v.array(
 );
 
 export const DomainSettingsSchema = v.looseObject({
-  equivalentDomains: v.optional(equivalentDomains),
-  EquivalentDomains: v.optional(equivalentDomains),
-  customEquivalentDomains: v.optional(customEquivalentDomains),
-  CustomEquivalentDomain: v.optional(customEquivalentDomains),
-  CustomEquivalentDomains: v.optional(customEquivalentDomains),
-  excludedGlobalEquivalentDomains: v.optional(excludedGlobalDomains),
-  ExcludedGlobalEquivalentDomains: v.optional(excludedGlobalDomains),
-  globalEquivalentDomains: v.optional(excludedGlobalDomains),
-  GlobalEquivalentDomains: v.optional(excludedGlobalDomains),
+  equivalentDomains: v.nullish(equivalentDomains),
+  EquivalentDomains: v.nullish(equivalentDomains),
+  customEquivalentDomains: v.nullish(customEquivalentDomains),
+  CustomEquivalentDomain: v.nullish(customEquivalentDomains),
+  CustomEquivalentDomains: v.nullish(customEquivalentDomains),
+  excludedGlobalEquivalentDomains: v.nullish(excludedGlobalDomains),
+  ExcludedGlobalEquivalentDomains: v.nullish(excludedGlobalDomains),
+  globalEquivalentDomains: v.nullish(excludedGlobalDomains),
+  GlobalEquivalentDomains: v.nullish(excludedGlobalDomains),
 });

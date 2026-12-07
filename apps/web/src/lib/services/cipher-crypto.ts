@@ -1,5 +1,11 @@
-import type { CipherInput, CipherResponse } from "@edgewarden/shared";
+import * as m from "#lib/paraglide/messages.js";
+import {
+  CipherType,
+  type CipherInput,
+  type CipherResponse,
+} from "@edgewarden/shared";
 import type { VaultCipher } from "./vault-types";
+import { decryptAttachmentWithItemKey } from "./attachment-crypto";
 import {
   bytesToBase64,
   decryptBw,
@@ -7,6 +13,7 @@ import {
   encryptBw,
   looksLikeCipherString,
 } from "./crypto";
+import type { VaultSymmetricKey } from "./vault-v2-crypto";
 
 // ── Cipher Encryption & Decryption ──────────────────────────────────────────
 
@@ -84,6 +91,14 @@ export async function decryptCipher(
   userEncKey: Uint8Array,
   userMacKey: Uint8Array,
 ): Promise<VaultCipher> {
+  if (cipher.data != null)
+    return decryptSealedCipher(cipher, {
+      algorithm: "legacy",
+      encKey: userEncKey,
+      macKey: userMacKey,
+    });
+  if (cipher.name === null)
+    throw new Error(m.ui_v2_requires_bitwarden_client());
   let encKey = userEncKey;
   let macKey = userMacKey;
 
@@ -136,25 +151,15 @@ export async function decryptCipher(
   if (cipher.passport)
     decrypted.passport = await decryptObject(cipher.passport, encKey, macKey);
   if (cipher.attachments?.length) {
-    const attachments = [];
-    for (const attachment of cipher.attachments) {
-      if (!attachment.key) throw new Error("Attachment key missing");
-      const rawAttachmentKey = await decryptBw(attachment.key, encKey, macKey);
-      if (rawAttachmentKey.length !== 64)
-        throw new Error("Invalid attachment key");
-      const attachmentEncKey = rawAttachmentKey.slice(0, 32);
-      const attachmentMacKey = rawAttachmentKey.slice(32, 64);
-      attachments.push({
-        ...attachment,
-        fileName: await decryptStr(
-          attachment.fileName,
-          attachmentEncKey,
-          attachmentMacKey,
+    decrypted.attachments = await Promise.all(
+      cipher.attachments.map((attachment) =>
+        decryptAttachmentWithItemKey(
+          attachment,
+          { enc: encKey, mac: macKey },
+          { enc: userEncKey, mac: userMacKey },
         ),
-        _keys: { enc: attachmentEncKey, mac: attachmentMacKey },
-      });
-    }
-    decrypted.attachments = attachments;
+      ),
+    );
   }
   if (cipher.fields) {
     decrypted.fields = await decryptObject(cipher.fields, encKey, macKey);
@@ -170,11 +175,164 @@ export async function decryptCipher(
   return decrypted as unknown as VaultCipher;
 }
 
+const sealedCipherTypes = {
+  login: CipherType.Login,
+  secureNote: CipherType.SecureNote,
+  card: CipherType.Card,
+  identity: CipherType.Identity,
+  sshKey: CipherType.SshKey,
+  bankAccount: CipherType.BankAccount,
+  driversLicense: CipherType.DriversLicense,
+  passport: CipherType.Passport,
+};
+
+export async function encryptSealedCipher(
+  cipher: PlainCipherInput,
+  owner: VaultSymmetricKey,
+  existing?: { cipher: VaultCipher; owner: VaultSymmetricKey },
+): Promise<CipherInput> {
+  const { sealVaultItem, vaultCoseKeyId } = await import("./vault-v2-crypto");
+  const entry = Object.entries(sealedCipherTypes).find(
+    ([, type]) => type === cipher.type,
+  );
+  if (!entry) throw new Error("Unsupported sealed vault item type");
+  const type = entry[0] as keyof typeof sealedCipherTypes;
+  const typeData: Record<string, unknown> = { ...cipher[type], type };
+  if (type === "secureNote")
+    typeData.secureNoteType = cipher.secureNote?.type ?? 0;
+  if (
+    type === "login" &&
+    (!Array.isArray(typeData.uris) || !typeData.uris.length) &&
+    typeof typeData.uri === "string"
+  )
+    typeData.uris = [{ uri: typeData.uri, match: null }];
+  if (type === "login" && !typeData.httpAuthenticationEnabled)
+    typeData.httpAuthenticationEnabled = false;
+  if (type === "sshKey") {
+    for (const field of ["privateKey", "publicKey", "fingerprint"]) {
+      typeData[field] ??= "";
+      if (typeof typeData[field] !== "string")
+        throw new Error(m.ui_type_specific_data_must_be_valid_json());
+    }
+  }
+  const fields = cipher.fields?.map((field) => {
+    const previous = existing?.cipher.fields?.find(
+      (candidate) =>
+        candidate.name === field.name && candidate.type === field.type,
+    );
+    return { ...previous, ...field };
+  });
+  const sealed = await sealVaultItem(
+    {
+      name: cipher.name,
+      notes: cipher.notes ?? null,
+      typeData,
+      fields: fields ?? [],
+      passwordHistory:
+        cipher.passwordHistory ?? existing?.cipher.passwordHistory ?? [],
+    },
+    owner,
+    existing?.cipher.key
+      ? { wrappedKey: existing.cipher.key, owner: existing.owner }
+      : undefined,
+  );
+  // Send only unencrypted routing metadata beside the authenticated envelope.
+  return {
+    ...sealed,
+    name: "",
+    type: cipher.type,
+    folderId: cipher.folderId ?? null,
+    organizationId: cipher.organizationId ?? null,
+    collectionIds: cipher.collectionIds ?? [],
+    favorite: cipher.favorite,
+    reprompt: cipher.reprompt ?? existing?.cipher.reprompt,
+    lastKnownRevisionDate: existing?.cipher.revisionDate,
+    ...(owner.algorithm === "legacy" || cipher.organizationId
+      ? {}
+      : {
+          encryptedByKeyId: vaultCoseKeyId(owner),
+        }),
+  };
+}
+
+export async function decryptSealedCipher(
+  cipher: CipherResponse,
+  accountKey: VaultSymmetricKey,
+): Promise<VaultCipher> {
+  if (!cipher.key || !cipher.data) throw new Error("Missing sealed vault item");
+  const { decryptSealedVaultItem, unwrapVaultKey } = await import(
+    "./vault-v2-crypto"
+  );
+  const itemKey = await unwrapVaultKey(cipher.key, accountKey);
+  const value = await decryptSealedVaultItem(cipher.data, itemKey);
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !("version" in value) ||
+    value.version !== "1" ||
+    !("content" in value)
+  )
+    throw new Error("Unsupported vault item format");
+  const content = value.content as {
+    name?: unknown;
+    notes?: unknown;
+    typeData?: Record<string, unknown>;
+    fields?: VaultCipher["fields"];
+    passwordHistory?: VaultCipher["passwordHistory"];
+  } | null;
+  const type = content?.typeData?.type;
+  if (
+    !content ||
+    typeof content.name !== "string" ||
+    (content.notes != null && typeof content.notes !== "string") ||
+    typeof type !== "string" ||
+    !Object.hasOwn(sealedCipherTypes, type) ||
+    sealedCipherTypes[type as keyof typeof sealedCipherTypes] !== cipher.type ||
+    (content.fields !== undefined && !Array.isArray(content.fields)) ||
+    (content.passwordHistory !== undefined &&
+      !Array.isArray(content.passwordHistory))
+  )
+    throw new Error("Invalid sealed vault item data");
+
+  const { type: _type, ...specific } = content.typeData!;
+  if (type === "secureNote") specific.type = specific.secureNoteType;
+  if (itemKey.algorithm !== "legacy" && cipher.attachments?.length)
+    throw new Error("Unsupported vault attachment key");
+  const attachments =
+    itemKey.algorithm === "legacy" && cipher.attachments
+      ? await Promise.all(
+          cipher.attachments.map((attachment) =>
+            decryptAttachmentWithItemKey(
+              attachment,
+              { enc: itemKey.encKey, mac: itemKey.macKey },
+              accountKey.algorithm === "legacy"
+                ? { enc: accountKey.encKey, mac: accountKey.macKey }
+                : undefined,
+            ),
+          ),
+        )
+      : null;
+  return {
+    ...cipher,
+    type: cipher.type as VaultCipher["type"],
+    name: content.name,
+    notes: content.notes ?? null,
+    fields: content.fields ?? null,
+    passwordHistory: content.passwordHistory ?? null,
+    login: null,
+    card: null,
+    identity: null,
+    [type]: specific,
+    attachments,
+  };
+}
+
 export interface PlainCipherInput extends Record<string, unknown> {
   type: number;
   name: string;
   notes?: string | null;
   favorite?: boolean;
+  reprompt?: number;
   folderId?: string | null;
   organizationId?: string | null;
   collectionIds?: string[];
@@ -207,6 +365,7 @@ export async function encryptCipher<T extends PlainCipherInput>(
   fields: T,
   userEncKey: Uint8Array,
   userMacKey: Uint8Array,
+  { preserveUnkeyed = false }: { preserveUnkeyed?: boolean } = {},
 ): Promise<T & CipherInput> {
   let encKey = userEncKey;
   let macKey = userMacKey;
@@ -219,7 +378,7 @@ export async function encryptCipher<T extends PlainCipherInput>(
     macKey = rawKey.slice(32, 64);
   }
 
-  if (!wrappedKey) {
+  if (!wrappedKey && !preserveUnkeyed) {
     const itemRawKey = crypto.getRandomValues(new Uint8Array(64));
     encKey = itemRawKey.slice(0, 32);
     macKey = itemRawKey.slice(32, 64);
@@ -241,6 +400,7 @@ export async function encryptCipher<T extends PlainCipherInput>(
     name: nameCipher,
     notes: notesCipher,
     favorite: fields.favorite,
+    reprompt: fields.reprompt,
     folderId: fields.folderId,
     organizationId: fields.organizationId ?? null,
     collectionIds: fields.collectionIds ?? [],

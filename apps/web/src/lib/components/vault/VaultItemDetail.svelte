@@ -43,48 +43,46 @@
 
   let {
     item,
-    folders,
-    totp,
-    attachmentBusy,
-    cloneBusy,
-    onFavorite,
-    onArchive,
-    onRestore,
-    onEdit,
-    onShare,
-    onCloneToPersonal,
-    canShare,
-    onDelete,
-    onAttachmentUpload,
+    folders = [],
+    totp = null,
+    attachmentBusy = null,
+    showSiteIcon = true,
+    actions,
     onAttachmentDownload,
-    onAttachmentDelete,
   }: {
     item: VaultCipher;
-    folders: VaultFolder[];
-    totp: VaultTotp | null;
-    attachmentBusy: string | null;
-    cloneBusy: boolean;
-    onFavorite: () => void;
-    onArchive: () => void;
-    onRestore: () => void;
-    onEdit: () => void;
-    onShare: () => void;
-    onCloneToPersonal: () => void;
-    canShare: boolean;
-    onDelete: () => void;
-    onAttachmentUpload: (event: Event) => void;
+    folders?: VaultFolder[];
+    totp?: VaultTotp | null;
+    attachmentBusy?: string | null;
+    showSiteIcon?: boolean;
+    actions?: {
+      cloneBusy: boolean;
+      canShare: boolean;
+      onFavorite: () => void;
+      onArchive: () => void;
+      onRestore: () => void;
+      onEdit: () => void;
+      onShare: () => void;
+      onCloneToPersonal: () => void;
+      onDelete: () => void;
+      onAttachmentUpload: (event: Event) => void;
+      onAttachmentUpgrade: (attachment: VaultAttachment) => void;
+      onAttachmentDelete: (attachment: VaultAttachment) => void;
+    };
     onAttachmentDownload: (attachment: VaultAttachment) => void;
-    onAttachmentDelete: (attachment: VaultAttachment) => void;
   } = $props();
 
   let copiedField = $state<string | null>(null);
   let hiddenFieldsMap = $state<Record<number, boolean>>({});
+  let visibleHistory = $state<number | null>(null);
   let attachmentInput = $state<HTMLInputElement | null>(null);
   let IconComp = $derived(getItemIcon(item.type));
+  let editable = $derived(item.readOnly ? undefined : actions);
 
   $effect(() => {
     item.id;
     hiddenFieldsMap = {};
+    visibleHistory = null;
   });
 
   function copyToClipboard(text: string, fieldName: string) {
@@ -102,7 +100,7 @@
       <div
         class="relative flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-2xl border bg-muted text-muted-foreground"
       >
-        {#if getDomain(item)}
+        {#if showSiteIcon && getDomain(item)}
           <img
             src="/icons/{encodeURIComponent(getDomain(item) ?? '')}/icon.png"
             alt=""
@@ -148,48 +146,50 @@
       </div>
     </div>
     <div class="flex gap-1.5 shrink-0">
-      {#if !item.deletedDate && !item.readOnly}<Button
+      {#if !item.deletedDate && actions}<Button
           variant="ghost"
           size="icon"
-          onclick={() => onFavorite()}
+          onclick={actions.onFavorite}
           class="size-8.5 rounded-lg"
+          aria-label={item.favorite ? m.ui_remove_from_favorites() : m.ui_add_to_favorites()}
           title={item.favorite ? m.ui_remove_from_favorites() : m.ui_add_to_favorites()}
           ><Star class="size-4 {item.favorite ? 'fill-current text-amber-400' : ''}" /></Button
         >{/if}
-      {#if !item.deletedDate && !item.readOnly}<Button
+      {#if !item.deletedDate && actions}<Button
           variant="ghost"
           size="icon"
-          onclick={onArchive}
+          onclick={actions.onArchive}
           class="size-8.5 rounded-lg"
+          aria-label={item.archivedDate ? m.ui_unarchive() : m.ui_archive()}
           title={item.archivedDate ? m.ui_unarchive() : m.ui_archive()}
           >{#if item.archivedDate}<ArchiveRestore class="size-4" />{:else}<Archive
               class="size-4"
             />{/if}</Button
         >{/if}
-      {#if item.deletedDate && !item.readOnly}
+      {#if item.deletedDate && editable}
         <Button
           variant="ghost"
           size="icon"
-          onclick={onRestore}
+          onclick={editable.onRestore}
           class="size-8.5 rounded-lg"
           title={m.ui_restore()}><RotateCcw class="size-4" /></Button
         >
-      {:else if !item.readOnly}
-        {#if !item.organizationId && canShare}
+      {:else if editable}
+        {#if !item.organizationId && editable.canShare}
           <Button
             variant="ghost"
             size="icon-sm"
-            onclick={onShare}
+            onclick={editable.onShare}
             title={m.ui_share_with_organization()}><Share2 /></Button
           >
         {/if}
-        <Button variant="ghost" size="icon-sm" onclick={onEdit} title={m.ui_edit()}><Edit /></Button
+        <Button variant="ghost" size="icon-sm" onclick={editable.onEdit} title={m.ui_edit()}><Edit /></Button
         >
       {/if}
-      {#if !item.readOnly}<Button
+      {#if editable}<Button
           variant="ghost"
           size="icon-sm"
-          onclick={onDelete}
+          onclick={editable.onDelete}
           class="text-destructive hover:text-destructive"
           title={m.ui_delete()}
         >
@@ -200,9 +200,9 @@
 
   <Separator />
 
-  {#if item.organizationId && !item.hidePasswords}
-    <Button variant="outline" class="w-full" onclick={onCloneToPersonal} disabled={cloneBusy}
-      >{#if cloneBusy}<Spinner />{:else}<CopyPlus />{/if}{m.ui_save_to_personal_vault()}</Button
+  {#if actions && item.organizationId && !item.hidePasswords}
+    <Button variant="outline" class="w-full" onclick={actions.onCloneToPersonal} disabled={actions.cloneBusy}
+      >{#if actions.cloneBusy}<Spinner />{:else}<CopyPlus />{/if}{m.ui_save_to_personal_vault()}</Button
     >
   {/if}
 
@@ -216,7 +216,7 @@
   {/if}
 
   {#if item.type === CipherType.Card}<CardCipherDetail
-      card={item.card}
+      card={item.hidePasswords && item.card ? { ...item.card, number: undefined, code: undefined } : item.card}
       {copiedField}
       onCopy={copyToClipboard}
     />{/if}
@@ -225,7 +225,7 @@
       {copiedField}
       onCopy={copyToClipboard}
     />{/if}
-  {#if getExtraData(item)}
+  {#if !item.hidePasswords && getExtraData(item)}
     <div class="flex flex-col gap-3">
       {#each Object.entries(getExtraData(item) ?? {}) as [key, value]}
         <div class="flex flex-col gap-1.5">
@@ -275,31 +275,33 @@
           {:else if field.type === 1 || field.type === "1"}
             <div class="flex items-center justify-between rounded-lg border bg-background p-2">
               <span class="text-sm font-mono truncate pr-2 select-all">
-                {#if hiddenFieldsMap[idx]}{field.value}{:else}••••••••••••{/if}
+                {#if !item.hidePasswords && hiddenFieldsMap[idx]}{field.value}{:else}••••••••••••{/if}
               </span>
-              <div class="flex items-center gap-1 shrink-0">
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  class="size-8"
-                  onclick={() => (hiddenFieldsMap[idx] = !hiddenFieldsMap[idx])}
-                >
-                  {#if hiddenFieldsMap[idx]}
-                    <EyeOff />
-                  {:else}
-                    <Eye />
-                  {/if}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  class="size-8"
-                  onclick={() => copyToClipboard(String(field.value ?? ""), `field-${idx}`)}
-                >
-                  {#if copiedField === `field-${idx}`}<Check class="text-primary" />{:else}<Copy
-                    />{/if}
-                </Button>
-              </div>
+              {#if !item.hidePasswords}
+                <div class="flex items-center gap-1 shrink-0">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    class="size-8"
+                    onclick={() => (hiddenFieldsMap[idx] = !hiddenFieldsMap[idx])}
+                  >
+                    {#if hiddenFieldsMap[idx]}
+                      <EyeOff />
+                    {:else}
+                      <Eye />
+                    {/if}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    class="size-8"
+                    onclick={() => copyToClipboard(String(field.value ?? ""), `field-${idx}`)}
+                  >
+                    {#if copiedField === `field-${idx}`}<Check class="text-primary" />{:else}<Copy
+                      />{/if}
+                  </Button>
+                </div>
+              {/if}
             </div>
           {:else}
             <div class="flex items-center justify-between rounded-lg border bg-background p-2">
@@ -321,7 +323,7 @@
   {/if}
 
   <!-- Attachments are encrypted in the browser before upload. -->
-  {#if !item.deletedDate}
+  {#if !item.deletedDate || (!actions && item.attachments?.length)}
     <div class="border-t pt-4">
       <div class="mb-3 flex items-center justify-between gap-2">
         <h4
@@ -329,14 +331,15 @@
         >
           <Paperclip class="size-3.5" />{m.ui_attachments()}
         </h4>
-        <input
-          bind:this={attachmentInput}
-          type="file"
-          class="sr-only"
-          onchange={onAttachmentUpload}
-          aria-label={m.ui_choose_an_attachment_to_upload()}
-        />
-        {#if !item.readOnly}<Button
+        {#if editable && !item.deletedDate}
+          <input
+            bind:this={attachmentInput}
+            type="file"
+            class="sr-only"
+            onchange={editable.onAttachmentUpload}
+            aria-label={m.ui_choose_an_attachment_to_upload()}
+          />
+          <Button
             type="button"
             size="xs"
             variant="outline"
@@ -355,6 +358,22 @@
                 <p class="truncate text-sm font-medium">{attachment.fileName}</p>
                 <p class="text-xs text-muted-foreground">{attachment.sizeName}</p>
               </div>
+              {#if editable && !item.deletedDate && attachment.key === null}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={attachmentBusy !== null}
+                  aria-busy={attachmentBusy === `upgrade:${attachment.id}`}
+                  aria-label={m.ui_upgrade_attachment_encryption_value({ value0: attachment.fileName })}
+                  onclick={() => editable?.onAttachmentUpgrade(attachment)}
+                >
+                  {#if attachmentBusy === `upgrade:${attachment.id}`}
+                    <Spinner data-icon="inline-start" />
+                  {/if}
+                  {m.ui_upgrade_attachment_encryption()}
+                </Button>
+              {/if}
               <Button
                 type="button"
                 variant="ghost"
@@ -364,12 +383,12 @@
                 aria-label={m.ui_download_value({ value0: attachment.fileName })}
                 ><Download /></Button
               >
-              {#if !item.readOnly}<Button
+              {#if editable}<Button
                   type="button"
                   variant="ghost"
                   size="icon-sm"
                   disabled={attachmentBusy !== null}
-                  onclick={() => onAttachmentDelete(attachment)}
+                  onclick={() => editable?.onAttachmentDelete(attachment)}
                   aria-label={m.ui_delete_value({ value0: attachment.fileName })}
                   class="text-red-500"><Trash2 /></Button
                 >{/if}
@@ -385,6 +404,34 @@
   {/if}
 
   <!-- Item History Meta -->
+  {#if !item.hidePasswords && item.passwordHistory?.length}
+    <details class="rounded-lg border p-3">
+      <summary class="cursor-pointer text-sm font-medium">{m.ui_password_history()}</summary>
+      <ul class="mt-3 flex flex-col gap-2">
+        {#each item.passwordHistory as entry, index}
+          {#if entry.password}
+            <li class="flex items-center gap-2 rounded-lg border p-2">
+              <div class="min-w-0 flex-1">
+                <p class="break-all font-mono text-sm">
+                  {visibleHistory === index ? entry.password : "••••••••"}
+                </p>
+                {#if entry.lastUsedDate}<p class="text-xs text-muted-foreground">{formatDateTime(entry.lastUsedDate)}</p>{/if}
+              </div>
+              <Button size="icon-sm" variant="ghost"
+                aria-label={visibleHistory === index ? m.login_hide_password() : m.login_show_password()}
+                onclick={() => (visibleHistory = visibleHistory === index ? null : index)}>
+                {#if visibleHistory === index}<EyeOff />{:else}<Eye />{/if}
+              </Button>
+              <Button size="icon-sm" variant="ghost" aria-label={m.ui_copy_password()}
+                onclick={() => copyToClipboard(entry.password ?? "", `history-${index}`)}>
+                {#if copiedField === `history-${index}`}<Check class="text-primary" />{:else}<Copy />{/if}
+              </Button>
+            </li>
+          {/if}
+        {/each}
+      </ul>
+    </details>
+  {/if}
   <div
     class="mt-6 flex flex-col gap-1 rounded-lg border-t bg-muted/50 p-3 pt-4 text-xs text-muted-foreground"
   >

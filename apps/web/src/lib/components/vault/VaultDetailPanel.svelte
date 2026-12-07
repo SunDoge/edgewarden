@@ -23,6 +23,7 @@
     visible,
     isCreating,
     isEditing,
+    saving,
     editor = $bindable(),
     selectedItem,
     folders,
@@ -43,11 +44,13 @@
     onCloneToPersonal,
     onAttachmentUpload,
     onAttachmentDownload,
+    onAttachmentUpgrade,
     onAttachmentDelete,
   }: {
     visible: boolean;
     isCreating: boolean;
     isEditing: boolean;
+    saving: boolean;
     editor: VaultEditorDraft;
     selectedItem: VaultCipher | null;
     folders: VaultFolder[];
@@ -68,6 +71,7 @@
     onCloneToPersonal: () => void;
     onAttachmentUpload: (event: Event) => void;
     onAttachmentDownload: (attachment: VaultAttachment) => void;
+    onAttachmentUpgrade: (attachment: VaultAttachment) => void;
     onAttachmentDelete: (attachment: VaultAttachment) => void;
   } = $props();
 </script>
@@ -78,7 +82,7 @@
     : 'hidden'} absolute inset-0 z-10 w-full flex-col overflow-y-auto border-l bg-background p-4 md:static md:flex md:w-96 md:shrink-0 md:p-6"
 >
   <div class="mb-4 md:hidden">
-    <Button variant="ghost" size="sm" onclick={onBack}><ArrowLeft />{m.ui_back_to_list()}</Button>
+    <Button variant="ghost" size="sm" onclick={onBack} disabled={saving}><ArrowLeft />{m.ui_back_to_list()}</Button>
   </div>
   {#key isCreating ? "create" : isEditing ? `edit-${selectedItem?.id ?? "new"}` : (selectedItem?.id ?? (isSyncing ? "syncing" : "empty"))}
     <div class="min-h-0 flex-1" transition:fade={{ duration: 140 }}>
@@ -87,6 +91,8 @@
           bind:form={editor}
           {isCreating}
           {isEditing}
+          {saving}
+          restrictFields={Boolean(isEditing && selectedItem?.hidePasswords)}
           {folders}
           {organizations}
           {collections}
@@ -98,20 +104,23 @@
         <VaultItemDetail
           item={selectedItem}
           {folders}
-          canShare={organizations.length > 0}
           {totp}
           {attachmentBusy}
-          {cloneBusy}
-          {onFavorite}
-          {onArchive}
-          {onRestore}
-          {onEdit}
-          {onCloneToPersonal}
-          onShare={onEdit}
-          {onDelete}
-          {onAttachmentUpload}
           {onAttachmentDownload}
-          {onAttachmentDelete}
+          actions={{
+            canShare: organizations.length > 0,
+            cloneBusy,
+            onFavorite,
+            onArchive,
+            onRestore,
+            onEdit,
+            onCloneToPersonal,
+            onShare: onEdit,
+            onDelete,
+            onAttachmentUpload,
+            onAttachmentUpgrade,
+            onAttachmentDelete,
+          }}
         />
       {:else if isSyncing}
         <div class="flex flex-col gap-6" aria-label={m.ui_loading_item_details()}>

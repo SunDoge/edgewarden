@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { bytesToBase64 } from "./crypto";
+import vector from "./vault-v2-crypto.fixture.json";
+import { unlockPasswordWrappedVaultKey } from "./vault-v2-crypto";
 import {
   buildAccountPasskeyPrfKeySetFromPrfKey,
   unlockVaultKeyWithAccountPasskeyPrf,
@@ -11,19 +12,20 @@ describe("account passkey PRF key wrapping", () => {
     const enc = crypto.getRandomValues(new Uint8Array(32));
     const mac = crypto.getRandomValues(new Uint8Array(32));
     const keySet = await buildAccountPasskeyPrfKeySetFromPrfKey(prfKey, {
-      symEncKey: bytesToBase64(enc),
-      symMacKey: bytesToBase64(mac),
+      algorithm: "legacy",
+      encKey: enc,
+      macKey: mac,
     });
     const unlocked = await unlockVaultKeyWithAccountPasskeyPrf(prfKey, keySet);
-    expect(unlocked.symEncKey).toBe(bytesToBase64(enc));
-    expect(unlocked.symMacKey).toBe(bytesToBase64(mac));
+    expect(unlocked).toEqual({ algorithm: "legacy", encKey: enc, macKey: mac });
   });
 
   it("rejects a different PRF output", async () => {
     const prfKey = crypto.getRandomValues(new Uint8Array(64));
     const keySet = await buildAccountPasskeyPrfKeySetFromPrfKey(prfKey, {
-      symEncKey: bytesToBase64(crypto.getRandomValues(new Uint8Array(32))),
-      symMacKey: bytesToBase64(crypto.getRandomValues(new Uint8Array(32))),
+      algorithm: "legacy",
+      encKey: crypto.getRandomValues(new Uint8Array(32)),
+      macKey: crypto.getRandomValues(new Uint8Array(32)),
     });
     await expect(
       unlockVaultKeyWithAccountPasskeyPrf(
@@ -31,5 +33,20 @@ describe("account passkey PRF key wrapping", () => {
         keySet,
       ),
     ).rejects.toThrow();
+  });
+
+  it("enrolls a PRF credential for a V2 vault without truncating the account key", async () => {
+    const prfKey = crypto.getRandomValues(new Uint8Array(64));
+    const key = await unlockPasswordWrappedVaultKey(
+      vector.wrappedV2Key,
+      Uint8Array.from(vector.masterKeyBytes).buffer,
+    );
+    const keySet = await buildAccountPasskeyPrfKeySetFromPrfKey(prfKey, key);
+    expect(keySet.encryptedUserKey).toMatch(/^4\./);
+    expect(keySet.encryptedPublicKey).toMatch(/^7\./);
+    expect(keySet.encryptedPrivateKey).toMatch(/^2\./);
+    await expect(
+      unlockVaultKeyWithAccountPasskeyPrf(prfKey, keySet),
+    ).resolves.toEqual(key);
   });
 });

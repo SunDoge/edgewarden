@@ -947,7 +947,7 @@ export function registerDatabaseMaintenanceScenarios(
     const { db } = await createDatabase(context.database);
     const user = await db
       .selectFrom("users")
-      .select(["id", "api_key_hash", "api_key_encrypted"])
+      .select(["id", "api_key_hash", "api_key_encrypted", "security_stamp"])
       .where("email", "=", EMAIL)
       .executeTakeFirstOrThrow();
     try {
@@ -958,6 +958,7 @@ export function registerDatabaseMaintenanceScenarios(
             user.id,
             user.api_key_encrypted,
             context.bindings.DATA_ENCRYPTION_SECRET,
+            user.security_stamp,
           ),
         ),
       );
@@ -1847,24 +1848,23 @@ export function registerDatabaseMaintenanceScenarios(
     );
   });
 
-  test("publishes one Send file version per storage snapshot", async () => {
-    const { db } = await createDatabase(context.database);
+  test("publishes only one competing upload for a file Send", async () => {
+    const { db, dialect } = await createDatabase(context.database);
     const timestamp = Math.floor(Date.now() / 1000);
     const user = await db
       .selectFrom("users")
-      .select("id")
+      .select(["id", "security_stamp"])
       .where("email", "=", EMAIL)
       .executeTakeFirstOrThrow();
     const sendId = crypto.randomUUID();
     const fileId = crypto.randomUUID();
     const initialKey = `sends/${sendId}/${fileId}`;
-    const firstKey = `${initialKey}.first.bin`;
-    const secondKey = `${initialKey}.second.bin`;
     const competingKeys = [
       `${initialKey}.competing-a.bin`,
       `${initialKey}.competing-b.bin`,
     ];
     const blockedKey = `${initialKey}.blocked.bin`;
+    const session = { sub: user.id, sstamp: user.security_stamp };
     try {
       await db
         .insertInto("sends")
@@ -1896,42 +1896,30 @@ export function registerDatabaseMaintenanceScenarios(
         .execute();
       assert.equal(
         await publishSendFileObject(
-          context.database,
+          db,
+          dialect,
           {
             sendId,
-            userId: user.id,
+            session: { ...session, sstamp: "revoked-session-stamp" },
             fileId,
-            storageKey: firstKey,
+            storageKey: blockedKey,
             expectedStorageKey: initialKey,
-          },
-          timestamp + 1,
-        ),
-        "published",
-      );
-      assert.equal(
-        await publishSendFileObject(
-          context.database,
-          {
-            sendId,
-            userId: user.id,
-            fileId,
-            storageKey: secondKey,
-            expectedStorageKey: firstKey,
           },
           timestamp + 2,
         ),
-        "published",
+        "unauthorized",
       );
       const competingPublications = await Promise.all(
         competingKeys.map((storageKey, index) =>
           publishSendFileObject(
-            context.database,
+            db,
+            dialect,
             {
               sendId,
-              userId: user.id,
+              session,
               fileId,
               storageKey,
-              expectedStorageKey: secondKey,
+              expectedStorageKey: initialKey,
             },
             timestamp + 3 + index,
           ),
@@ -1947,6 +1935,21 @@ export function registerDatabaseMaintenanceScenarios(
       assert.ok(
         publishedCompetingKey && competingKeys.includes(publishedCompetingKey),
       );
+      assert.equal(
+        await publishSendFileObject(
+          db,
+          dialect,
+          {
+            sendId,
+            session,
+            fileId,
+            storageKey: blockedKey,
+            expectedStorageKey: publishedCompetingKey,
+          },
+          timestamp + 5,
+        ),
+        "conflict",
+      );
       const revisionBeforeClaimedPublish = await db
         .selectFrom("user_revisions")
         .select("revision_date")
@@ -1960,15 +1963,16 @@ export function registerDatabaseMaintenanceScenarios(
         .execute();
       assert.equal(
         await publishSendFileObject(
-          context.database,
+          db,
+          dialect,
           {
             sendId,
-            userId: user.id,
+            session,
             fileId,
             storageKey: blockedKey,
             expectedStorageKey: publishedCompetingKey,
           },
-          timestamp + 5,
+          timestamp + 6,
         ),
         "missing",
       );
@@ -2004,11 +2008,11 @@ export function registerDatabaseMaintenanceScenarios(
             await db
               .selectFrom("blob_gc_queue")
               .select("object_key")
-              .where("object_key", "in", [initialKey, firstKey, secondKey])
+              .where("object_key", "in", [initialKey, ...competingKeys, blockedKey])
               .execute()
           ).map((row) => row.object_key),
         ),
-        new Set([initialKey, firstKey, secondKey]),
+        new Set([initialKey]),
       );
     } finally {
       await db.deleteFrom("sends").where("id", "=", sendId).execute();
@@ -2016,8 +2020,6 @@ export function registerDatabaseMaintenanceScenarios(
         .deleteFrom("blob_gc_queue")
         .where("object_key", "in", [
           initialKey,
-          firstKey,
-          secondKey,
           ...competingKeys,
           blockedKey,
         ])
@@ -2027,7 +2029,7 @@ export function registerDatabaseMaintenanceScenarios(
   });
 
   test("consumes a Send access limit atomically", async () => {
-    const { db } = await createDatabase(context.database);
+    const { db, dialect } = await createDatabase(context.database);
     const user = await db
       .selectFrom("users")
       .select("id")
@@ -2064,10 +2066,10 @@ export function registerDatabaseMaintenanceScenarios(
         })
         .execute();
       const outcomes = await Promise.all([
-        sendsDb.consumeAccess(db, sendId, timestamp + 1),
-        sendsDb.consumeAccess(db, sendId, timestamp + 1),
+        sendsDb.consumeAccess(db, dialect, sendId, timestamp + 1),
+        sendsDb.consumeAccess(db, dialect, sendId, timestamp + 1),
       ]);
-      assert.deepEqual(outcomes.sort(), [false, true]);
+      assert.deepEqual(outcomes.map(Boolean).sort(), [false, true]);
       assert.equal(
         await db
           .selectFrom("sends")

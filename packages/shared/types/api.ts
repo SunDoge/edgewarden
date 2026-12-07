@@ -76,6 +76,7 @@ export interface TokenResponse {
 /** Cipher item in sync response */
 export interface AttachmentResponse {
   id: string;
+  url?: string;
   fileName: string;
   size: number;
   sizeName: string;
@@ -88,10 +89,10 @@ export interface CipherResponse {
   organizationId: string | null;
   folderId: string | null;
   type: number;
-  name: string;
+  name: string | null;
   notes: string | null;
   fields: unknown[] | null;
-  data: null;
+  data: string | null;
   login: Record<string, unknown> | null;
   secureNote: Record<string, unknown> | null;
   card: Record<string, unknown> | null;
@@ -105,6 +106,9 @@ export interface CipherResponse {
   key: string | null;
   attachments: AttachmentResponse[] | null;
   collectionIds: string[];
+  /** Effective organization item permissions reported by the server. */
+  edit?: boolean;
+  viewPassword?: boolean;
   revisionDate: string;
   creationDate: string;
   deletedDate: string | null;
@@ -153,6 +157,7 @@ export interface SyncResponse {
     name: string | null;
     email: string;
     emailVerified: boolean;
+    masterPasswordSalt?: string;
     premium: boolean;
     key: string;
     privateKey: string | null;
@@ -171,6 +176,10 @@ export interface SyncResponse {
   collections: CollectionResponse[];
   sends: unknown[];
   policies: unknown[];
+  userDecryption?: {
+    userKeyId?: string | null;
+    v2UpgradeToken?: { wrappedUserKey1: string; wrappedUserKey2: string };
+  };
   object: "sync";
 }
 

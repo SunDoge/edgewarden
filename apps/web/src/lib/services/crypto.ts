@@ -51,6 +51,16 @@ export async function sha256Base64(value: string): Promise<string> {
   return bytesToBase64(new Uint8Array(hash));
 }
 
+export async function deriveLegacyUserKeyId(key: Uint8Array): Promise<string> {
+  if (key.length !== 64) throw new Error("Invalid account key length");
+  // RFC 9679 canonical CBOR for {1: 4, -1: h'<64-byte key>'}.
+  const coseKey = concatBytes(Uint8Array.of(0xa2, 1, 4, 0x20, 0x58, 64), key);
+  const hash = await crypto.subtle.digest("SHA-256", toBufferSource(coseKey));
+  return Array.from(new Uint8Array(hash, 0, 16), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 const hmacSha256KeyCache = new WeakMap<Uint8Array, Promise<CryptoKey>>();
 const aesCbcEncryptKeyCache = new WeakMap<Uint8Array, Promise<CryptoKey>>();
 const aesCbcDecryptKeyCache = new WeakMap<Uint8Array, Promise<CryptoKey>>();
@@ -106,7 +116,7 @@ function getAesCbcDecryptKey(keyBytes: Uint8Array): Promise<CryptoKey> {
   );
 }
 
-function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i += 1) {
@@ -339,13 +349,58 @@ export async function encryptStr(
 
 // ── Compatibility Helpers ───────────────────────────────────────────────────
 
+export interface MasterPasswordKdf {
+  kdf: number;
+  kdfIterations: number;
+  kdfMemory?: number | null;
+  kdfParallelism?: number | null;
+}
+
 export async function deriveMasterKey(
   password: string,
-  email: string,
-  iterations = 100000,
+  salt: string,
+  settings: number | MasterPasswordKdf = 100_000,
 ): Promise<ArrayBuffer> {
-  const result = await pbkdf2(password, email, iterations, 32);
-  return toBufferSource(result);
+  const iterations =
+    typeof settings === "number" ? settings : settings.kdfIterations;
+  if (typeof settings === "number" || settings.kdf === 0) {
+    return toBufferSource(await pbkdf2(password, salt, iterations, 32));
+  }
+
+  const memory = settings.kdfMemory ?? 0;
+  const parallelism = settings.kdfParallelism ?? 0;
+  if (
+    settings.kdf !== 1 ||
+    !Number.isInteger(iterations) ||
+    iterations < 2 ||
+    iterations > 10 ||
+    !Number.isInteger(memory) ||
+    memory < 8 ||
+    memory > 1024 ||
+    !Number.isInteger(parallelism) ||
+    parallelism < 1 ||
+    parallelism > 16
+  ) {
+    throw new Error("Invalid account key derivation parameters.");
+  }
+  // Account Argon2id uses the SHA-256 digest of the salt. Password-protected
+  // exports use their own salt format.
+  const { argon2id } = await import("hash-wasm");
+  const hashedSalt = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(salt),
+  );
+  return toBufferSource(
+    await argon2id({
+      password,
+      salt: new Uint8Array(hashedSalt),
+      iterations,
+      parallelism,
+      memorySize: memory * 1024,
+      hashLength: 32,
+      outputType: "binary",
+    }),
+  );
 }
 
 export async function deriveMasterPasswordHash(
@@ -360,59 +415,62 @@ export async function rewrapUserKeyForMasterPassword(args: {
   email: string;
   currentPassword: string;
   newPassword: string;
-  iterations: number;
+  kdf: number | MasterPasswordKdf;
+  nextKdf?: MasterPasswordKdf;
+  nextSalt?: string;
   profileKey: string;
 }): Promise<{
   currentMasterPasswordHash: string;
   newMasterPasswordHash: string;
   protectedUserKey: string;
-  nextMasterKey: ArrayBuffer;
+  containedKeyId: string | null;
 }> {
+  const {
+    unlockPasswordWrappedVaultKey,
+    vaultCoseKeyId,
+    wrapVaultKeyForPassword,
+  } = await import("./vault-v2-crypto");
   const currentMasterKey = await deriveMasterKey(
     args.currentPassword,
     args.email,
-    args.iterations,
+    args.kdf,
   );
-  const currentMasterPasswordHash = await deriveMasterPasswordHash(
-    currentMasterKey,
-    args.currentPassword,
-  );
-  const oldEncKey = await hkdfExpand(
-    new Uint8Array(currentMasterKey),
-    "enc",
-    32,
-  );
-  const oldMacKey = await hkdfExpand(
-    new Uint8Array(currentMasterKey),
-    "mac",
-    32,
-  );
-  const userKey = await decryptBw(args.profileKey, oldEncKey, oldMacKey);
-  if (userKey.length !== 64) {
-    // Keep the shared crypto primitives importable by Node compatibility
-    // scripts. Paraglide 3 message modules use a Vite-only virtual import.
-    const m = await import("../paraglide/messages.js");
-    throw new Error(m.ui_invalid_vault_key());
+  try {
+    const currentMasterPasswordHash = await deriveMasterPasswordHash(
+      currentMasterKey,
+      args.currentPassword,
+    );
+    const userKey = await unlockPasswordWrappedVaultKey(
+      args.profileKey,
+      currentMasterKey,
+      { allowLegacyEnvelope: true },
+    );
+    const nextMasterKey = await deriveMasterKey(
+      args.newPassword,
+      args.nextSalt ?? args.email,
+      args.nextKdf ?? args.kdf,
+    );
+    try {
+      return {
+        currentMasterPasswordHash,
+        newMasterPasswordHash: await deriveMasterPasswordHash(
+          nextMasterKey,
+          args.newPassword,
+        ),
+        protectedUserKey: await wrapVaultKeyForPassword(userKey, nextMasterKey),
+        containedKeyId:
+          userKey.algorithm === "legacy" ? null : vaultCoseKeyId(userKey),
+      };
+    } finally {
+      new Uint8Array(nextMasterKey).fill(0);
+      if (userKey.algorithm === "legacy") {
+        userKey.encKey.fill(0);
+        userKey.macKey.fill(0);
+      } else userKey.bytes.fill(0);
+    }
+  } finally {
+    new Uint8Array(currentMasterKey).fill(0);
   }
-
-  const nextMasterKey = await deriveMasterKey(
-    args.newPassword,
-    args.email,
-    args.iterations,
-  );
-  const newMasterPasswordHash = await deriveMasterPasswordHash(
-    nextMasterKey,
-    args.newPassword,
-  );
-  const nextEncKey = await hkdfExpand(new Uint8Array(nextMasterKey), "enc", 32);
-  const nextMacKey = await hkdfExpand(new Uint8Array(nextMasterKey), "mac", 32);
-  const protectedUserKey = await encryptBw(userKey, nextEncKey, nextMacKey);
-  return {
-    currentMasterPasswordHash,
-    newMasterPasswordHash,
-    protectedUserKey,
-    nextMasterKey,
-  };
 }
 
 export async function generateProtectedKey(

@@ -17,19 +17,23 @@
     saveYubicoConfigApi,
     saveYubikeysApi,
   } from "#lib/services/api-two-factor.ts";
-  import { deriveMasterKey, deriveMasterPasswordHash } from "#lib/services/crypto.ts";
+  import {
+    deriveMasterKey,
+    deriveMasterPasswordHash,
+    type MasterPasswordKdf,
+  } from "#lib/services/crypto.ts";
   import type { YubikeySettingsResult } from "#lib/services/two-factor-types.ts";
 
   let {
     email,
-    kdfIterations,
+    kdf,
     isAdmin,
     onMessage,
     onError,
     onSessionRevoked,
   }: {
     email: string;
-    kdfIterations: number;
+    kdf: MasterPasswordKdf;
     isAdmin: boolean;
     onMessage: (message: string) => void;
     onError: (error: unknown) => void;
@@ -54,7 +58,7 @@
   }
 
   async function passwordHash(): Promise<string> {
-    const key = await deriveMasterKey(password, email, kdfIterations);
+    const key = await deriveMasterKey(password, email, kdf);
     return deriveMasterPasswordHash(key, password);
   }
 

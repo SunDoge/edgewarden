@@ -9,6 +9,7 @@ import {
   decryptBw,
   decryptStr,
   deriveMasterKey,
+  deriveMasterPasswordHash,
   encryptBw,
   encryptStr,
   hkdfExpand,
@@ -156,16 +157,17 @@ describe("frontend crypto utils", () => {
       email,
       currentPassword: oldPassword,
       newPassword,
-      iterations,
+      kdf: iterations,
       profileKey,
     });
+    const nextMasterKey = await deriveMasterKey(newPassword, email, iterations);
     const nextEnc = await hkdfExpand(
-      new Uint8Array(wrapped.nextMasterKey),
+      new Uint8Array(nextMasterKey),
       "enc",
       32,
     );
     const nextMac = await hkdfExpand(
-      new Uint8Array(wrapped.nextMasterKey),
+      new Uint8Array(nextMasterKey),
       "mac",
       32,
     );
@@ -197,10 +199,52 @@ describe("frontend crypto utils", () => {
         email,
         currentPassword: "wrong-password",
         newPassword: "replacement-password",
-        iterations,
+        kdf: iterations,
         profileKey,
       }),
     ).rejects.toThrow("MAC mismatch");
+  });
+
+  it("preserves an account key when deriving the wrap from a new login email", async () => {
+    const email = "former@example.com";
+    const nextSalt = "new@example.com";
+    const password = "same-master-password";
+    const kdf = 10_000;
+    const originalKey = await deriveMasterKey(password, email, kdf);
+    const userKey = crypto.getRandomValues(new Uint8Array(64));
+    const enc = await hkdfExpand(new Uint8Array(originalKey), "enc", 32);
+    const mac = await hkdfExpand(new Uint8Array(originalKey), "mac", 32);
+    const wrapped = await rewrapUserKeyForMasterPassword({
+      email,
+      nextSalt,
+      currentPassword: password,
+      newPassword: password,
+      kdf,
+      profileKey: await encryptBw(userKey, enc, mac),
+    });
+    const nextKey = await deriveMasterKey(password, nextSalt, kdf);
+    expect(wrapped.newMasterPasswordHash).toBe(
+      await deriveMasterPasswordHash(nextKey, password),
+    );
+    expect(
+      await decryptBw(
+        wrapped.protectedUserKey,
+        await hkdfExpand(new Uint8Array(nextKey), "enc", 32),
+        await hkdfExpand(new Uint8Array(nextKey), "mac", 32),
+      ),
+    ).toEqual(userKey);
+  });
+
+  it("matches the Bitwarden SDK account Argon2id test vector", async () => {
+    const key = await deriveMasterKey("67t9b5g67$%Dh89n", "test_key", {
+      kdf: 1,
+      kdfIterations: 4,
+      kdfMemory: 32,
+      kdfParallelism: 2,
+    });
+    expect(Buffer.from(key).toString("hex")).toBe(
+      "cff0e1b1a213a34c626ab3afe00911f01493ed2ff6968db83ee183f23335e1f2",
+    );
   });
 
   it("matches the RFC 6238 SHA-1 test vector", async () => {

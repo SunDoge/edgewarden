@@ -1,18 +1,21 @@
-import type { CipherInput } from "@edgewarden/shared";
+import { type CipherInput, isSealedCipherData } from "@edgewarden/shared";
 import { vValidator } from "@hono/valibot-validator";
 import type { Context } from "hono";
-import { sql } from "kysely";
+import { type RawBuilder, sql } from "kysely";
 import type { HonoEnv } from "../../env";
 import { factory } from "../../http/factory";
 import { redactedValidationHook } from "../../middleware/validation";
 import { CipherSchema, CipherShareSchema } from "../../schemas/ciphers";
+import { sessionIdentityQuery } from "../../services/auth";
 import {
+  cipherWriteGuard,
   conditionalCipherRevisionQuery,
   getCipherPermissions,
   getVisibleCipherCollectionIds,
   organizationCipherViewStateQuery,
   validateOrganizationCollections,
 } from "../../services/ciphers/access";
+import { matchesAccountEncryptionKey } from "../../services/ciphers/encryption-context";
 import {
   buildCipherData,
   cipherToResponse,
@@ -22,8 +25,8 @@ import * as ciphersDb from "../../services/db/ciphers";
 import type { EdgewardenBatchQuery } from "../../services/db/d1-dialect";
 import * as foldersDb from "../../services/db/folders";
 import { errorResponse } from "../../utils/response";
-import { now } from "../../utils/time";
-import { prepareCipherAttachmentMutation } from "../../services/ciphers/attachment-mutation";
+import { now, optionalIsoToUnix } from "../../utils/time";
+import { prepareCipherAttachmentMutations } from "../../services/ciphers/attachment-mutation";
 import { loadCipherResponse } from "./response";
 
 // Mutation tokens bind follow-up collection and revision statements to the exact cipher update that committed.
@@ -52,12 +55,36 @@ export const getCipher = factory.createHandlers(async (c) => {
   );
 });
 
+export const getCipherAdmin = factory.createHandlers(async (c) => {
+  const response = await loadCipherResponse(
+    c,
+    c.get("cipher").id,
+    undefined,
+    "cipherMiniDetails",
+  );
+  return response ? c.json(response) : errorResponse("Not found", 404);
+});
+
 // PUT /api/ciphers/:id
 const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
   const user = c.get("user");
   const db = c.get("db");
   const cipher = c.get("cipher");
+  const adminGuard = c.get("organizationCipherAdminGuard");
+  if (adminGuard && body.encryptedFor && body.encryptedFor !== user.id)
+    return errorResponse("Cipher was not encrypted for the current user", 400);
   const requestedOrganizationId = body.organizationId ?? null;
+  const archivedAt = optionalIsoToUnix(body.archivedDate);
+  if (
+    isSealedCipherData(JSON.parse(cipher.data).data) &&
+    !isSealedCipherData(body.data)
+  )
+    return errorResponse(
+      "This item requires a client that supports sealed items.",
+      422,
+    );
+  if (!requestedOrganizationId && !matchesAccountEncryptionKey(body, user))
+    return errorResponse("Invalid key cipher", 422);
   const sharingPersonalCipher =
     cipher.org_id === null && requestedOrganizationId !== null;
   if (
@@ -65,19 +92,21 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
     !sharingPersonalCipher
   )
     return errorResponse("Cipher ownership cannot be changed", 400);
-  const collectionIds = body.collectionIds ?? [];
+  const collectionIds = [...new Set(body.collectionIds ?? [])];
   if (!requestedOrganizationId && collectionIds.length)
     return errorResponse("Personal ciphers cannot use collections", 400);
   if (
+    !adminGuard &&
     body.folderId &&
     !(await foldersDb.getFolderById(db, body.folderId, user.id))
   ) {
     return errorResponse("Folder not found", 400);
   }
+  let destinationGuard: RawBuilder<boolean> | undefined;
   if (sharingPersonalCipher) {
     const access = await validateOrganizationCollections(
       db,
-      user.id,
+      user,
       requestedOrganizationId,
       collectionIds,
     );
@@ -86,6 +115,7 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
         access.error,
         access.error.includes("not found") ? 404 : 403,
       );
+    destinationGuard = access.writeGuard;
   }
   if (body.lastKnownRevisionDate) {
     const expectedRevision = Math.floor(
@@ -102,10 +132,10 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
   // Keep revisions monotonic even when two writes happen in the same second.
   const ts = Math.max(now(), cipher.updated_at + 1);
   const mutationToken = crypto.randomUUID();
-  const attachmentMutation = await prepareCipherAttachmentMutation(
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+  const attachmentMutation = await prepareCipherAttachmentMutations(
     db,
-    cipher,
-    body,
+    [{ cipher, body }],
     mutationToken,
     sharingPersonalCipher,
   );
@@ -121,6 +151,7 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
       name: body.name,
       notes: body.notes ?? null,
       favorite: requestedOrganizationId ? 0 : body.favorite ? 1 : 0,
+      archived_at: requestedOrganizationId ? null : archivedAt,
       reprompt: body.reprompt ?? 0,
       key: body.key ?? null,
       data: buildCipherData(body),
@@ -132,8 +163,10 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
       mutation_token: mutationToken,
     })
     .where("id", "=", cipher.id)
+    .where(({ exists }) => exists(session))
     .where(sql<boolean>`mutation_token IS ${cipher.mutation_token}`)
     .where(attachmentMutation.guard)
+    .where(adminGuard ?? destinationGuard ?? cipherWriteGuard(db, user, cipher))
     .$if(Boolean(body.lastKnownRevisionDate), (query) =>
       query.where("updated_at", "=", cipher.updated_at),
     );
@@ -144,14 +177,17 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
     .where("mutation_token", "=", mutationToken);
   const followupQueries: EdgewardenBatchQuery[] = [
     ...attachmentMutation.queries,
-    ...(requestedOrganizationId
+    ...(requestedOrganizationId && !adminGuard
       ? [
           organizationCipherViewStateQuery(db, {
             cipherId: cipher.id,
             userId: user.id,
             folderId: body.folderId ?? null,
             favorite: body.favorite ? 1 : 0,
-            archivedAt: cipher.archived_at,
+            archivedAt:
+              sharingPersonalCipher && archivedAt === undefined
+                ? cipher.archived_at
+                : archivedAt,
             updatedAt: ts,
             committedMutationToken: mutationToken,
           }),
@@ -176,9 +212,11 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
     ),
     conditionalCipherRevisionQuery(db, cipher.id, mutationToken, ts),
   ];
-  const [updateResult] = await c
+  const [updateResult, active] = await c
     .get("dbDialect")
-    .batch([updateQuery, ...followupQueries]);
+    .batch([updateQuery, session, ...followupQueries]);
+  if (!active.rows.length)
+    return errorResponse("Invalid or expired session", 401);
   if (updateResult.numAffectedRows === 0n) {
     return errorResponse(
       "Cipher has been modified since it was last retrieved",

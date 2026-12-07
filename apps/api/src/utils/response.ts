@@ -30,12 +30,13 @@ export function identityErrorResponse(
   message: string,
   error = "invalid_grant",
   status = 400,
+  clientMessage = message,
 ): Response {
   return jsonResponse(
     {
       error,
       error_description: message,
-      ErrorModel: { Message: message, Object: "error" },
+      ErrorModel: { Message: clientMessage, Object: "error" },
     },
     status,
   );

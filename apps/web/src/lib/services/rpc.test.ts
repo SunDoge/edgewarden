@@ -2,11 +2,33 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createRpcClient,
   getMemoryAccessToken,
+  restoreWebSession,
   rpcVoid,
   setMemoryAccessToken,
 } from "./rpc";
 
 describe("Hono RPC client", () => {
+  it("does not restore a token from an in-flight refresh after logout", async () => {
+    vi.stubGlobal("window", {
+      location: { origin: "https://vault.example.test" },
+    });
+    vi.stubGlobal("localStorage", { removeItem: vi.fn() });
+    const pending = Promise.withResolvers<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => pending.promise),
+    );
+    try {
+      setMemoryAccessToken(null);
+      const refreshing = restoreWebSession();
+      setMemoryAccessToken(null);
+      pending.resolve(Response.json({ access_token: "revoked-token" }));
+      await expect(refreshing).resolves.toBe(false);
+      expect(getMemoryAccessToken()).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it("builds typed path parameters and JSON requests", async () => {
     const fetchMock = vi.fn(
       async (_input: RequestInfo | URL, _init?: RequestInit) =>

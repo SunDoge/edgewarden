@@ -5,7 +5,10 @@ interface OrganizationAdminRow {
   private_key: string | null;
 }
 
-export function organizationAdminToResponse(org: OrganizationAdminRow) {
+export function organizationAdminToResponse(
+  org: OrganizationAdminRow,
+  accessAll: boolean,
+) {
   return {
     id: org.id,
     name: org.name,
@@ -77,7 +80,7 @@ export function organizationAdminToResponse(org: OrganizationAdminRow) {
     limitCollectionCreation: false,
     limitCollectionDeletion: true,
     limitItemDeletion: false,
-    allowAdminAccessToAllCollectionItems: true,
+    allowAdminAccessToAllCollectionItems: accessAll,
     useRiskInsights: false,
     useOrganizationDomains: false,
     useAdminSponsoredFamilies: false,

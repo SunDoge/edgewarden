@@ -1,24 +1,21 @@
 import * as m from "#lib/paraglide/messages.js";
 import { toast } from "svelte-sonner";
+import { moveCiphersApi } from "./api-vault";
 import {
   applyVaultBulkAction,
-  updateEncryptedVaultCipher,
-  type CipherOwnerKeyResolver,
   type VaultBulkAction,
 } from "./vault-cipher-actions";
 import {
   findRedundantDuplicateCipherIds,
   type DuplicateMode,
 } from "./vault-filter";
-import type { VaultCipher } from "./vault-types";
 import { errorDetail } from "./error-message";
-import { syncVaultData, vault } from "#lib/stores/vault.svelte.ts";
+import { reconcileVaultData, vault } from "#lib/stores/vault.svelte.ts";
 
 export function createVaultBulkManager(options: {
   duplicateMode(): DuplicateMode;
   clearSelectedItem(): void;
   confirm(action: VaultBulkAction): void;
-  resolveOwnerKey: CipherOwnerKeyResolver;
 }) {
   let selectedIds = $state<Record<string, boolean>>({});
   let moveDialogOpen = $state(false);
@@ -33,15 +30,14 @@ export function createVaultBulkManager(options: {
   }
 
   async function execute(action: VaultBulkAction) {
-    const items = selectedIdList
-      .map((id) => vault.ciphers.find((cipher) => cipher.id === id))
-      .filter((item): item is VaultCipher => item !== undefined);
+    if (busy) return;
+    const items = vault.ciphers.filter(({ id }) => selectedIds[id]);
     busy = true;
     try {
       await applyVaultBulkAction(action, items);
       clear();
       options.clearSelectedItem();
-      await syncVaultData();
+      await reconcileVaultData();
     } catch (caught) {
       toast.error(
         m.ui_bulk_action_failed_value({ value0: errorDetail(caught) }),
@@ -104,24 +100,16 @@ export function createVaultBulkManager(options: {
       moveDialogOpen = true;
     },
     async move() {
+      if (busy) return;
+      const ids = vault.ciphers
+        .filter((item) => selectedIds[item.id] && !item.deletedDate)
+        .map(({ id }) => id);
       busy = true;
       try {
-        for (const id of selectedIdList) {
-          const item = vault.ciphers.find((cipher) => cipher.id === id);
-          if (item?.organizationId)
-            throw new Error(
-              m.ui_organization_items_use_collections_and_cannot_be_moved_to_personal_folders(),
-            );
-          if (item && !item.deletedDate)
-            await updateEncryptedVaultCipher(
-              item,
-              { folderId: moveFolderId },
-              options.resolveOwnerKey,
-            );
-        }
+        await moveCiphersApi(ids, moveFolderId);
         moveDialogOpen = false;
         clear();
-        await syncVaultData();
+        await reconcileVaultData();
       } catch (caught) {
         toast.error(
           m.ui_unable_to_move_items_value({ value0: errorDetail(caught) }),

@@ -1,6 +1,25 @@
 import { Hono } from "hono";
 import type { HonoEnv } from "../../env";
 import {
+  acceptOrganizationInvitation,
+  confirmOrganizationInvitation,
+  confirmOrganizationInvitations,
+  inviteOrganizationMemberByEmail,
+  inviteOrganizationMembers,
+  organizationMemberPublicKeys,
+  previewOrganizationInvitation,
+  resendOrganizationInvitation,
+  resendOrganizationInvitations,
+} from "../../handlers/organization-invitations";
+import {
+  bulkCollectionAccess,
+  bulkDeleteCollections,
+  getCollection,
+  getCollectionDetails,
+  listCollectionDetails,
+  listCollectionUsers,
+} from "../../handlers/organization-collections";
+import {
   createCollection,
   createOrganization,
   deleteCollection,
@@ -18,6 +37,19 @@ import {
   updateOrganizationMember,
 } from "../../handlers/organizations";
 import {
+  bulkRemoveOrganizationMembers,
+  bulkRestoreOrganizationMembers,
+  bulkRevokeOrganizationMembers,
+  getNativeOrganizationMember,
+  leaveOrganization,
+  listNativeOrganizationMemberSummaries,
+  listNativeOrganizationMembers,
+  restoreOrganizationMember,
+  revokeOrganizationMember,
+  updateNativeOrganizationMember,
+} from "../../handlers/organization-members";
+import { exportOrganizationVault } from "../../handlers/organization-transfer";
+import {
   requireCollection,
   requireOrgCollectionManager,
   requireOrgMemberManager,
@@ -29,6 +61,12 @@ export const organizationBaseRoutes = new Hono<HonoEnv>()
   .get("/api/organizations", ...listOrganizations)
   .get("/api/organizations/:orgId/public-key", ...getOrganizationPublicKey)
   .post("/api/organizations", ...createOrganization)
+  .get("/api/organizations/:orgId/export", ...exportOrganizationVault)
+  .post(
+    "/api/organizations/:orgId/leave",
+    requireOrgMember,
+    ...leaveOrganization,
+  )
   .get("/api/organizations/:orgId", requireOrgMember, ...getOrganization)
   .put(
     "/api/organizations/:orgId",
@@ -44,6 +82,115 @@ export const organizationBaseRoutes = new Hono<HonoEnv>()
   );
 
 export const organizationMemberRoutes = new Hono<HonoEnv>()
+  .get(
+    "/api/organizations/:orgId/users",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...listNativeOrganizationMembers,
+  )
+  .get(
+    "/api/organizations/:orgId/users/mini-details",
+    requireOrgMember,
+    ...listNativeOrganizationMemberSummaries,
+  )
+  .get(
+    "/api/organizations/:orgId/users/:memberId",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...getNativeOrganizationMember,
+  )
+  .delete(
+    "/api/organizations/:orgId/users",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...bulkRemoveOrganizationMembers,
+  )
+  .delete(
+    "/api/organizations/:orgId/users/:memberId",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...removeOrganizationMember,
+  )
+  .put(
+    "/api/organizations/:orgId/users/revoke",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...bulkRevokeOrganizationMembers,
+  )
+  .put(
+    "/api/organizations/:orgId/users/restore",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...bulkRestoreOrganizationMembers,
+  )
+  .put(
+    "/api/organizations/:orgId/users/:memberId/revoke",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...revokeOrganizationMember,
+  )
+  .put(
+    "/api/organizations/:orgId/users/:memberId/restore/vnext",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...restoreOrganizationMember,
+  )
+  .put(
+    "/api/organizations/:orgId/users/:memberId",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...updateNativeOrganizationMember,
+  )
+  .post(
+    "/api/organizations/:orgId/users/invite",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...inviteOrganizationMembers,
+  )
+  .post(
+    "/api/organizations/:orgId/users/reinvite",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...resendOrganizationInvitations,
+  )
+  .post(
+    "/api/organizations/:orgId/users/:memberId/reinvite",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...resendOrganizationInvitation,
+  )
+  .post(
+    "/api/organizations/:orgId/users/:memberId/accept",
+    ...acceptOrganizationInvitation,
+  )
+  .post(
+    "/api/organizations/:orgId/users/:memberId/confirm",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...confirmOrganizationInvitation,
+  )
+  .post(
+    "/api/organizations/:orgId/users/confirm",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...confirmOrganizationInvitations,
+  )
+  .post(
+    "/api/organizations/:orgId/users/public-keys",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...organizationMemberPublicKeys,
+  )
+  .post(
+    "/api/edgewarden/organization-invitations/preview",
+    ...previewOrganizationInvitation,
+  )
+  .post(
+    "/api/edgewarden/organizations/:orgId/invitations",
+    requireOrgMember,
+    requireOrgMemberManager,
+    ...inviteOrganizationMemberByEmail,
+  )
   .get(
     "/api/edgewarden/organizations/:orgId/invitee",
     requireOrgMember,
@@ -81,11 +228,37 @@ export const organizationCollectionRoutes = new Hono<HonoEnv>()
     requireOrgMember,
     ...listCollections,
   )
+  .get(
+    "/api/organizations/:orgId/collections/details",
+    requireOrgMember,
+    ...listCollectionDetails,
+  )
+  .get(
+    "/api/organizations/:orgId/collections/:collectionId",
+    requireOrgMember,
+    ...getCollection,
+  )
+  .get(
+    "/api/organizations/:orgId/collections/:collectionId/details",
+    requireOrgMember,
+    ...getCollectionDetails,
+  )
+  .get(
+    "/api/organizations/:orgId/collections/:collectionId/users",
+    requireOrgMember,
+    ...listCollectionUsers,
+  )
   .post(
     "/api/organizations/:orgId/collections",
     requireOrgMember,
     requireOrgCollectionManager,
     ...createCollection,
+  )
+  .post(
+    "/api/organizations/:orgId/collections/bulk-access",
+    requireOrgMember,
+    requireOrgCollectionManager,
+    ...bulkCollectionAccess,
   )
   .put(
     "/api/organizations/:orgId/collections/:collectionId",
@@ -93,6 +266,12 @@ export const organizationCollectionRoutes = new Hono<HonoEnv>()
     requireOrgCollectionManager,
     requireCollection,
     ...updateCollection,
+  )
+  .delete(
+    "/api/organizations/:orgId/collections",
+    requireOrgMember,
+    requireOrgCollectionManager,
+    ...bulkDeleteCollections,
   )
   .delete(
     "/api/organizations/:orgId/collections/:collectionId",

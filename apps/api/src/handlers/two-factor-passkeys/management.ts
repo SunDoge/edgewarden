@@ -5,20 +5,21 @@ import {
   verifyRegistrationResponse,
 } from "@simplewebauthn/server";
 import { sql } from "kysely";
-import { factory } from "../../http/factory";
 import type { HonoEnv } from "../../env";
+import { factory } from "../../http/factory";
+import { AccountActionVerificationSchema } from "../../schemas/accounts";
 import {
   TwoFactorPasskeyChallengeSchema,
   TwoFactorPasskeyDeleteAllSchema,
   TwoFactorPasskeyDeleteSchema,
   TwoFactorPasskeyRegistrationSchema,
 } from "../../schemas/passkeys";
-import { SecretVerificationSchema } from "../../schemas/two-factor";
+import { verifyAccountActionSecret } from "../../services/account-action-verification";
 import {
   auditEventInsertQuery,
   auditRequestMetadata,
 } from "../../services/audit";
-import { invalidateUserCache } from "../../services/auth";
+import { invalidateUserCache, sessionIdentityQuery } from "../../services/auth";
 import { encryptCredential } from "../../services/credential-protection";
 import {
   webAuthnDetails,
@@ -26,7 +27,7 @@ import {
   webAuthnReadResponse,
 } from "../../services/two-factor-presentation";
 import {
-  conditionalRefreshTokenDeletionQuery,
+  conditionalTwoFactorSessionCleanupQueries,
   conditionalTwoFactorCredentialDeletionQuery,
   conditionalTwoFactorPasskeyClaimQuery,
   conditionalUserRevisionQuery,
@@ -53,12 +54,7 @@ import { bytesToBase64Url } from "../../utils/passkey";
 import { errorResponse, jsonResponse } from "../../utils/response";
 import { now } from "../../utils/time";
 
-import {
-  challengeHash,
-  MAX_TWO_FACTOR_PASSKEYS,
-  recoveryCode,
-  verifySecret,
-} from "./shared";
+import { challengeHash, MAX_TWO_FACTOR_PASSKEYS, recoveryCode } from "./shared";
 
 const WEBAUTHN_PROVIDER = 7;
 
@@ -78,10 +74,10 @@ async function hasValidUserVerificationToken(
 
 // Registration and deletion bind credential changes, recovery material, revision writes, and audit records in guarded D1 batches.
 export const getTwoFactorPasskeys = factory.createHandlers(
-  vValidator("json", SecretVerificationSchema),
+  vValidator("json", AccountActionVerificationSchema),
   async (c) => {
-    if (!(await verifySecret(c.get("user"), c.req.valid("json"))))
-      return errorResponse("Master password verification failed", 400);
+    if (!(await verifyAccountActionSecret(c, c.req.valid("json"))))
+      return errorResponse("User verification failed.", 400);
     const user = c.get("user");
     return jsonResponse(
       webAuthnReadResponse(
@@ -264,6 +260,7 @@ export const createTwoFactorPasskey = factory.createHandlers(
         "totp-recovery",
       ));
     const securityStamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const [claimed, inserted, consumed] = await c.get("dbDialect").batch([
       conditionalTwoFactorPasskeyClaimQuery(
         db,
@@ -275,6 +272,7 @@ export const createTwoFactorPasskey = factory.createHandlers(
         MAX_TWO_FACTOR_PASSKEYS,
         ts,
         { hash: registrationChallengeHash, scope: "register" },
+        sql<boolean>`EXISTS ${session}`,
       ),
       conditionalWebauthnCredentialInsertQuery(db, credential, securityStamp),
       conditionalWebauthnChallengeConsumptionQuery(db, {
@@ -285,7 +283,7 @@ export const createTwoFactorPasskey = factory.createHandlers(
         mutationToken: credential.mutation_token,
         timestamp: ts,
       }),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(
         db,
@@ -357,6 +355,7 @@ export const deleteTwoFactorPasskey = factory.createHandlers(
       );
     const ts = now();
     const securityStamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const [claimed, deleted] = await c.get("dbDialect").batch([
       conditionalWebauthnCredentialDeletionClaimQuery(
         db,
@@ -366,6 +365,7 @@ export const deleteTwoFactorPasskey = factory.createHandlers(
         user.security_stamp,
         securityStamp,
         ts,
+        sql<boolean>`EXISTS ${session}`,
       ),
       conditionalWebauthnCredentialDeletionQuery(
         db,
@@ -374,7 +374,7 @@ export const deleteTwoFactorPasskey = factory.createHandlers(
         "twoFactor",
         securityStamp,
       ),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(
         db,
@@ -427,14 +427,15 @@ export const deleteAllTwoFactorPasskeys = factory.createHandlers(
     const db = c.get("db");
     const ts = now();
     const securityStamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const [claimed] = await c.get("dbDialect").batch([
       db
         .updateTable("users")
         .set({ security_stamp: securityStamp, updated_at: ts })
         .where("id", "=", user.id)
-        .where("security_stamp", "=", user.security_stamp),
+        .where(({ exists }) => exists(session)),
       conditionalTwoFactorCredentialDeletionQuery(db, user.id, securityStamp),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(
         db,

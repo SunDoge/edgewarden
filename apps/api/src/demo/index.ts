@@ -62,7 +62,8 @@ export async function demoFetch(
   // Assets bypass the API, not the allowlist. Never pass unknown API paths to SPA.
   const api =
     /^\/(?:api|identity|notifications)(?:\/|$)/.test(path) ||
-    path === "/config";
+    path === "/config" ||
+    path === "/alive";
   if (!api) {
     if (request.method !== "GET" && request.method !== "HEAD") return denied();
     return env.ASSETS.fetch(request);

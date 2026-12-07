@@ -15,6 +15,7 @@
   import { Separator } from "#lib/components/ui/separator/index.js";
   import { Spinner } from "#lib/components/ui/spinner/index.js";
   import VaultPageShell from "#lib/components/vault/VaultPageShell.svelte";
+  import OrganizationTransferCard from "#lib/components/organizations/OrganizationTransferCard.svelte";
   import { importCiphersApi, importCiphersWithIdsApi } from "#lib/services/api-folders.ts";
   import { errorDetail } from "#lib/services/error-message.ts";
   import {
@@ -29,7 +30,7 @@
     parseVaultImportFile,
     type TransferDocument,
   } from "#lib/services/vault-transfer.ts";
-  import { syncVaultData, vault } from "#lib/stores/vault.svelte.ts";
+  import { getVaultOwnerKey, syncVaultData, vault } from "#lib/stores/vault.svelte.ts";
   import { encryptPasswordProtectedExport } from "#lib/services/bitwarden-encrypted-export.ts";
   import { exportVaultZip, readVaultZip } from "#lib/services/vault-transfer-zip.ts";
   import { uploadVaultAttachment } from "#lib/services/vault-attachments.ts";
@@ -68,7 +69,8 @@
     exporting = true;
 
     try {
-      const exportData = buildPlainExportDocument(vault.folders, vault.ciphers);
+      const personalCiphers = vault.ciphers.filter((cipher) => !cipher.organizationId);
+      const exportData = buildPlainExportDocument(vault.folders, personalCiphers);
       const plainJson = buildBitwardenJson(exportData);
       const content =
         exportFormat === "csv"
@@ -76,7 +78,7 @@
           : exportFormat === "encrypted_json"
             ? await encryptPasswordProtectedExport(plainJson, exportPassword)
             : exportFormat === "zip"
-              ? await exportVaultZip(vault.folders, vault.ciphers)
+              ? await exportVaultZip(vault.folders, personalCiphers)
               : plainJson;
       const blob = new Blob([content], {
         type: {
@@ -171,15 +173,17 @@
   }
 
   async function uploadRemainingAttachments() {
-    const encKey = vault.symEncKey;
-    const macKey = vault.symMacKey;
-    if (!encKey || !macKey)
+    const ownerKey = getVaultOwnerKey();
+    if (!ownerKey)
       throw new Error(m.ui_encryption_keys_are_not_ready_unlock_your_vault_again());
+    const attachmentOwner = ownerKey.algorithm === "legacy"
+      ? { encKey: ownerKey.encKey, macKey: ownerKey.macKey }
+      : ownerKey;
     importProgress = 92;
     importProgressLabel = m.ui_zip_uploading_attachments();
     while (attachmentUploads.length) {
       const [next, ...remaining] = attachmentUploads;
-      await uploadVaultAttachment(next, next.file, { encKey, macKey });
+      await uploadVaultAttachment(next, next.file, attachmentOwner);
       attachmentUploads = remaining;
     }
   }
@@ -215,7 +219,8 @@
         throw new Error(m.ui_no_folders_or_items_were_found_in_the_import_file());
       }
 
-      if (!vault.symEncKey || !vault.symMacKey) {
+      const ownerKey = getVaultOwnerKey();
+      if (!ownerKey) {
         throw new Error(m.ui_encryption_keys_are_not_ready_unlock_your_vault_again());
       }
 
@@ -251,8 +256,7 @@
       importProgressLabel = m.ui_encrypting_imported_data();
       const encryptedPayload = await encryptTransferDocument(
         documentToImport,
-        vault.symEncKey,
-        vault.symMacKey,
+        ownerKey,
         ({ processed, total, kind }) => {
           importProgress = total ? 15 + Math.round((processed / total) * 70) : 85;
           importProgressLabel = m.ui_encrypting_value_value_value({
@@ -596,6 +600,7 @@
       </Card.Content>
     </Card.Root>
   </div>
+  <OrganizationTransferCard />
 </VaultPageShell>
 
 <AlertDialog.Root bind:open={exportConfirmOpen}>

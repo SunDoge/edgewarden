@@ -1,39 +1,72 @@
 import { createMiddleware } from "hono/factory";
 import type { HonoEnv } from "../env";
+import { notifyOrganizationCipherChange } from "../services/ciphers/notifications";
 import { getAuthRequestById } from "../services/db/auth-requests";
 import { getDevice } from "../services/db/devices";
 import { getRevisionValue } from "../services/db/revisions";
+import { notifyOrganizationVaultChange } from "../services/organizations/notifications";
 import {
   logPushRelayFailure,
   publishPushAuthRequestResponse,
   publishPushVaultChange,
 } from "../services/push-relay";
 import {
-  publishMutationVaultChange,
+  publishAccountSettingsChange,
+  publishAuthRequestApproval,
+  publishVaultChange,
   type VaultResourceAction,
   type VaultResourceKind,
+  type VaultResourceMessage,
 } from "../services/realtime";
+import { accountRevisionMillis } from "../utils/time";
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const SYNC_STATE_PATH =
-  /^\/api\/(?:accounts(?:$|\/(?:profile|keys|password))|ciphers(?:\/|$)|folders(?:\/|$)|sends(?:\/|$)|settings\/domains(?:\/|$)|organizations(?:\/|$)|two-factor(?:\/|$)|webauthn(?:\/|$)|yubico-enrollment(?:\/|$))/;
+  /^\/api\/(?:accounts(?:$|\/(?:profile|avatar|keys))|ciphers(?:\/|$)|folders(?:\/|$)|sends(?:\/|$)|edgewarden\/sends\/delete$|settings\/domains(?:\/|$)|organizations(?:\/|$)|two-factor(?:\/|$)|webauthn(?:\/|$)|yubico-enrollment(?:\/|$))/;
+const SYNC_SETTINGS_PATH =
+  /^\/api\/(?:accounts\/(?:profile|avatar)|settings\/domains)$/;
 const AUTH_REQUEST_PATH = /^\/api\/auth-requests(?:\/|$)/;
+const CIPHER_COLLECTIONS_PATH =
+  /^\/api\/ciphers\/([^/]+)\/collections(?:_v2|-admin)?$/;
+const PERSONAL_CIPHER_VIEW_PATH =
+  /^\/api\/ciphers\/[^/]+\/(?:partial|archive|unarchive)$/;
+const BULK_CIPHER_PATHS = new Set([
+  "archive",
+  "admin",
+  "bulk-collections",
+  "create",
+  "delete",
+  "delete-admin",
+  "import",
+  "import-organization",
+  "move",
+  "purge",
+  "restore",
+  "restore-admin",
+  "share",
+  "unarchive",
+]);
 
 interface ResourceChange {
   resource: VaultResourceKind;
   action: VaultResourceAction;
   id: string;
   organizationId?: string | null;
+  operation: NonNullable<VaultResourceMessage["operation"]>;
+  resourceRevisionDate?: string;
 }
 
-async function responseObject(
-  response: Response,
-): Promise<Record<string, unknown> | null> {
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object"
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+async function responseObject(response: Response) {
+  if (!response.headers.get("Content-Type")?.includes("application/json"))
+    return null;
   try {
-    const value = await response.clone().json<unknown>();
-    return value && typeof value === "object"
-      ? (value as Record<string, unknown>)
-      : null;
+    return asRecord(await response.clone().json<unknown>());
   } catch {
     return null;
   }
@@ -44,83 +77,50 @@ export async function classifyResourceChange(
   path: string,
   response: Response,
 ): Promise<ResourceChange | null> {
-  const cipher = path.match(/^\/api\/ciphers\/([^/]+)(?:\/.*)?$/);
-  if (
-    cipher &&
-    ![
-      "delete",
-      "restore",
-      "move",
-      "archive",
-      "unarchive",
-      "share",
-      "purge",
-      "bulk-collections",
-      "import",
-      "create",
-    ].includes(cipher[1])
-  ) {
-    return {
-      resource: "cipher",
-      action:
-        method === "DELETE" && path === `/api/ciphers/${cipher[1]}`
-          ? "delete"
-          : "upsert",
-      id: cipher[1],
-    };
-  }
-  if (
+  const match = path.match(
+    /^\/api\/(cipher|folder|send)s(?:\/([^/]+))?(\/.*)?$/,
+  );
+  if (!match) return null;
+  const [, kind, pathId, suffix] = match;
+  const resource = kind as VaultResourceKind;
+  const createsResource =
     method === "POST" &&
-    (path === "/api/ciphers" || path === "/api/ciphers/create")
-  ) {
-    const body = await responseObject(response);
-    const id = typeof body?.id === "string" ? body.id : null;
-    if (id)
-      return {
-        resource: "cipher",
-        action: "upsert",
-        id,
-        organizationId:
-          typeof body?.organizationId === "string" ? body.organizationId : null,
-      };
-  }
-
-  const folder = path.match(/^\/api\/folders\/([^/]+)$/);
-  if (folder && method === "PUT")
-    return { resource: "folder", action: "upsert", id: folder[1] };
-  if (method === "POST" && path === "/api/folders") {
-    const body = await responseObject(response);
-    const id = typeof body?.id === "string" ? body.id : null;
-    if (id) return { resource: "folder", action: "upsert", id };
-  }
-
-  const send = path.match(/^\/api\/sends\/([^/]+)(?:\/.*)?$/);
-  if (send && send[1] !== "file") {
-    return {
-      resource: "send",
-      action:
-        method === "DELETE" && path === `/api/sends/${send[1]}`
-          ? "delete"
-          : "upsert",
-      id: send[1],
-    };
-  }
+    (!pathId ||
+      path === "/api/ciphers/create" ||
+      path === "/api/ciphers/admin" ||
+      path === "/api/sends/file/v2");
   if (
-    method === "POST" &&
-    (path === "/api/sends" || path === "/api/sends/file/v2")
-  ) {
-    const body = await responseObject(response);
-    const candidate = path.endsWith("/file/v2") ? body?.sendResponse : body;
-    const id =
-      candidate &&
-      typeof candidate === "object" &&
-      "id" in candidate &&
-      typeof candidate.id === "string"
-        ? candidate.id
-        : null;
-    if (id) return { resource: "send", action: "upsert", id };
-  }
-  return null;
+    !createsResource &&
+    (!pathId ||
+      (resource === "cipher" && BULK_CIPHER_PATHS.has(pathId)) ||
+      (resource === "folder" && pathId === "all") ||
+      (resource === "send" && pathId === "file"))
+  )
+    return null;
+
+  const responseBody = await responseObject(response);
+  const body =
+    path === "/api/sends/file/v2"
+      ? asRecord(responseBody?.sendResponse)
+      : CIPHER_COLLECTIONS_PATH.test(path)
+        ? (asRecord(responseBody?.cipher) ?? responseBody)
+        : responseBody;
+  const id = createsResource ? body?.id : pathId;
+  if (typeof id !== "string") return null;
+  const deleted = method === "DELETE" && (!suffix || suffix === "/admin");
+  return {
+    resource,
+    action: deleted ? "delete" : "upsert",
+    operation: createsResource ? "create" : deleted ? "delete" : "update",
+    id,
+    ...(body?.organizationId === null ||
+    typeof body?.organizationId === "string"
+      ? { organizationId: body.organizationId }
+      : {}),
+    ...(typeof body?.revisionDate === "string"
+      ? { resourceRevisionDate: body.revisionDate }
+      : {}),
+  };
 }
 
 export const realtimeMutationMiddleware = createMiddleware<HonoEnv>(
@@ -155,9 +155,55 @@ export const realtimeMutationMiddleware = createMiddleware<HonoEnv>(
     const organizationId =
       resourceChange?.organizationId ??
       c.get("cipher")?.org_id ??
+      c.get("organizationVaultMutation") ??
       c.req.param("orgId") ??
       null;
     const revisionDate = revisionAfter ?? Math.floor(Date.now() / 1000);
+    const contextId =
+      c.get("payload").did ?? c.req.header("X-Device-Identifier") ?? null;
+    const organizationMutation =
+      c.get("organizationVaultMutationIds") ?? organizationId;
+    const previousRecipients = c.get("previousCipherRecipients");
+    if (
+      organizationId &&
+      resourceChange?.resource === "cipher" &&
+      previousRecipients !== null
+    ) {
+      c.executionCtx.waitUntil(
+        notifyOrganizationCipherChange(c.env, {
+          actorId: userId,
+          organizationId,
+          revision: revisionDate,
+          change: {
+            resource: resourceChange.resource,
+            id: resourceChange.id,
+            action: resourceChange.action,
+            operation: resourceChange.operation,
+            resourceRevisionDate: resourceChange.resourceRevisionDate,
+            contextId,
+          },
+          actorOnly: PERSONAL_CIPHER_VIEW_PATH.test(c.req.path),
+          previousRecipients,
+        }).catch((error) =>
+          logPushRelayFailure("organization.cipher.realtime.failed", error),
+        ),
+      );
+      return;
+    }
+    if (organizationMutation) {
+      c.executionCtx.waitUntil(
+        notifyOrganizationVaultChange(
+          c.env,
+          userId,
+          organizationMutation,
+          revisionDate,
+          contextId,
+        ).catch((error) =>
+          logPushRelayFailure("organization.vault.realtime.failed", error),
+        ),
+      );
+      return;
+    }
     const originalAuthRequest = AUTH_REQUEST_PATH.test(c.req.path)
       ? c.get("authRequest")
       : null;
@@ -173,6 +219,7 @@ export const realtimeMutationMiddleware = createMiddleware<HonoEnv>(
       : null;
     // A rejection is intentionally silent so a forged request cannot discover
     // that the account owner acted on it. Requesting clients can still poll.
+    const syncSettings = SYNC_SETTINGS_PATH.test(c.req.path) ? true : undefined;
     const push =
       decidedAuthRequest?.approved === 1
         ? publishPushAuthRequestResponse(
@@ -187,35 +234,46 @@ export const realtimeMutationMiddleware = createMiddleware<HonoEnv>(
           : publishPushVaultChange(
               c.env,
               userId,
-              organizationId,
-              c.req.header("X-Device-Identifier") ?? null,
+              null,
+              syncSettings ? null : contextId,
               revisionDate,
+              { resource: resourceChange, syncSettings },
             );
-    c.executionCtx.waitUntil(
-      Promise.all([
-        publishMutationVaultChange(
+    const broadcast = syncSettings
+      ? publishAccountSettingsChange(c.env, userId, revisionDate)
+      : publishVaultChange(
           c.env,
-          userId,
-          organizationId,
+          [userId],
+          revisionDate,
           resourceChange
             ? {
                 resource: resourceChange.resource,
                 action: resourceChange.action,
                 id: resourceChange.id,
-                // Organization fanout can target accounts with different revisions.
+                operation: resourceChange.operation,
+                resourceRevisionDate: resourceChange.resourceRevisionDate,
+                contextId,
                 accountRevision:
-                  !organizationId && revisionAfter !== null
-                    ? revisionAfter * 1000
+                  revisionAfter !== null
+                    ? accountRevisionMillis(revisionAfter)
                     : undefined,
               }
             : undefined,
-          revisionDate,
-        ).catch((error) =>
+        );
+    c.executionCtx.waitUntil(
+      Promise.all([
+        broadcast.catch((error) =>
           logPushRelayFailure("realtime.publish.failed", error),
         ),
         push.catch((error) =>
           logPushRelayFailure("push.publish.failed", error),
         ),
+        decidedAuthRequest?.approved === 1
+          ? publishAuthRequestApproval(c.env, decidedAuthRequest.id).catch(
+              (error) =>
+                logPushRelayFailure("realtime.auth-response.failed", error),
+            )
+          : undefined,
       ]),
     );
   },

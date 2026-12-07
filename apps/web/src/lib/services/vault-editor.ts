@@ -6,6 +6,7 @@ export interface VaultEditorForm {
   name: string;
   notes: string;
   favorite: boolean;
+  reprompt: boolean;
   folderId: string | null;
   organizationId: string | null;
   collectionIds: string[];
@@ -28,9 +29,11 @@ interface VaultEditorCipher {
   name?: string | null;
   notes?: string | null;
   favorite?: boolean;
+  reprompt?: number;
   folderId?: string | null;
   organizationId?: string | null;
   collectionIds?: string[];
+  hidePasswords?: boolean;
   fields?: unknown[] | null;
   login?: Record<string, unknown> | null;
   card?: Record<string, unknown> | null;
@@ -59,6 +62,7 @@ export function createVaultEditorForm(
     name: "",
     notes: "",
     favorite: false,
+    reprompt: false,
     folderId,
     organizationId: null,
     collectionIds: [],
@@ -96,8 +100,10 @@ export function vaultCipherToEditorForm(
   form.name = cipher.name ?? "";
   form.notes = cipher.notes ?? "";
   form.favorite = Boolean(cipher.favorite);
+  form.reprompt = Boolean(cipher.reprompt);
   form.organizationId = cipher.organizationId ?? null;
   form.collectionIds = [...(cipher.collectionIds ?? [])];
+  if (cipher.hidePasswords) return form;
   form.customFields = Array.isArray(cipher.fields)
     ? cipher.fields.map((value) => {
         const field = recordValue(value);

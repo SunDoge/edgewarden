@@ -7,6 +7,7 @@ import { generateAccessToken } from "./auth";
 import { AUTH_REQUEST_TTL_SECONDS } from "./db/auth-requests";
 import type { D1Dialect } from "./db/d1-dialect";
 import * as devicesDb from "./db/devices";
+import { liveRememberedDeviceQuery } from "./remembered-two-factor";
 
 export interface LoginDeviceInfo {
   identifier: string;
@@ -24,6 +25,7 @@ export interface IssuedIdentitySession {
   accessToken: string;
   refreshToken: string;
   deviceSession: LoginDeviceSession | null;
+  registeredDevice: boolean;
 }
 
 export interface AuthRequestConsumption {
@@ -63,30 +65,58 @@ function userEligibility(userId: string, expectedSecurityStamp: string) {
 	`;
 }
 
+function rememberedDeviceEligibility(
+  db: Kysely<DB>,
+  userId: string,
+  deviceIdentifier: string | undefined,
+  proof: string | undefined,
+  timestamp: number,
+) {
+  if (!proof) return sql<boolean>`TRUE`;
+  if (!deviceIdentifier) return sql<boolean>`FALSE`;
+  return sql<boolean>`EXISTS ${liveRememberedDeviceQuery(db, userId, deviceIdentifier, proof, timestamp)}`;
+}
+
+function loginPasskeyEligibility(userId: string, passkeyId?: string) {
+  return passkeyId
+    ? sql<boolean>`EXISTS (
+        SELECT 1 FROM webauthn_credentials
+        WHERE id = ${passkeyId} AND user_id = ${userId} AND purpose = 'login'
+      )`
+    : sql<boolean>`TRUE`;
+}
+
 export function loginDeviceUpsertQuery(
   db: Kysely<DB>,
   args: {
     userId: string;
     expectedSecurityStamp: string;
+    newDeviceId: string;
     device: LoginDeviceInfo;
     deviceSession: LoginDeviceSession;
     sessionTime: number;
     authRequest?: AuthRequestConsumption | null;
+    rememberedDeviceProof?: string;
+    apiKeyHash?: string;
+    loginPasskeyId?: string;
   },
 ) {
-  return sql`
+  return sql<{ id: string; session_stamp: string; banned: number }>`
 		INSERT INTO devices (
 			id, user_id, device_identifier, name, type, session_stamp,
 			push_token, push_uuid, created_at, updated_at
 		)
 		SELECT
-			${crypto.randomUUID()}, current_user.id, ${args.device.identifier}, ${args.device.name},
+			${args.newDeviceId}, current_user.id, ${args.device.identifier}, ${args.device.name},
 			${args.device.type}, ${args.deviceSession.sessionStamp},
 			${args.device.pushToken ?? null},
 			${args.device.pushToken ? crypto.randomUUID() : null},
 			${args.sessionTime}, ${args.sessionTime}
 		FROM users current_user
 		WHERE ${userEligibility(args.userId, args.expectedSecurityStamp)}
+		  ${args.apiKeyHash ? sql`AND current_user.api_key_hash = ${args.apiKeyHash}` : sql``}
+		  AND ${rememberedDeviceEligibility(db, args.userId, args.device.identifier, args.rememberedDeviceProof, args.sessionTime)}
+		  AND ${loginPasskeyEligibility(args.userId, args.loginPasskeyId)}
 		  AND ${
         args.authRequest
           ? sql<boolean>`EXISTS (
@@ -108,6 +138,7 @@ export function loginDeviceUpsertQuery(
 			session_stamp = COALESCE(devices.session_stamp, excluded.session_stamp),
 			last_seen_at = excluded.updated_at,
 			updated_at = excluded.updated_at
+		RETURNING id, session_stamp, banned
 	`.compile(db);
 }
 
@@ -120,6 +151,8 @@ export function identitySessionInsertQuery(
     deviceSession: LoginDeviceSession | null;
     sessionTime: number;
     authRequest?: AuthRequestConsumption | null;
+    rememberedDeviceProof?: string;
+    loginPasskeyId?: string;
   },
 ) {
   return sql`
@@ -137,6 +170,8 @@ export function identitySessionInsertQuery(
       args.expectedSecurityStamp,
       args.deviceSession,
     )}
+		  AND ${rememberedDeviceEligibility(db, args.userId, args.deviceSession?.identifier, args.rememberedDeviceProof, args.sessionTime)}
+		  AND ${loginPasskeyEligibility(args.userId, args.loginPasskeyId)}
 		  AND ${
         args.authRequest
           ? sql<boolean>`EXISTS (
@@ -195,6 +230,7 @@ export function authRequestConsumptionClaimQuery(
     expectedSecurityStamp: string;
     deviceSession: LoginDeviceSession | null;
     timestamp: number;
+    rememberedDeviceProof?: string;
   },
 ) {
   return sql`
@@ -209,6 +245,7 @@ export function authRequestConsumptionClaimQuery(
 		  AND authentication_date IS NULL
 		  AND consumption_token IS NULL
 		  AND creation_date >= ${args.timestamp - AUTH_REQUEST_TTL_SECONDS}
+		  AND ${rememberedDeviceEligibility(db, args.userId, args.deviceSession?.identifier, args.rememberedDeviceProof, args.timestamp)}
 		  AND EXISTS (
 		    SELECT 1 FROM users current_user
 		    WHERE ${userEligibility(args.userId, args.expectedSecurityStamp)}
@@ -257,8 +294,12 @@ export async function issueIdentitySession(
     user: Selectable<Users>;
     device: LoginDeviceInfo;
     jwtSecret: string;
+    clientId?: string;
     loginFailureIdentifierHash?: string | null;
     authRequest?: AuthRequestConsumption | null;
+    rememberedDeviceProof?: string;
+    newRememberedDeviceProof?: string;
+    loginPasskeyId?: string;
   },
   deviceConflictRetries = 1,
 ): Promise<IssuedIdentitySession | null> {
@@ -271,111 +312,103 @@ export async function issueIdentitySession(
     args.user,
     deviceSession,
     args.jwtSecret,
+    args.clientId,
   );
   const refreshToken = createRefreshToken();
   const sessionTime = now();
   const refreshTokenHash = await hashRefreshToken(refreshToken);
-  if (args.authRequest) {
-    const consumption = args.authRequest;
-    const queries = [
-      authRequestConsumptionClaimQuery(args.db, {
-        request: consumption,
-        userId: args.user.id,
-        expectedSecurityStamp: args.user.security_stamp,
-        deviceSession,
-        timestamp: sessionTime,
-      }),
-      ...(deviceSession
-        ? [
-            loginDeviceUpsertQuery(args.db, {
-              userId: args.user.id,
-              expectedSecurityStamp: args.user.security_stamp,
-              device: args.device,
-              deviceSession,
-              sessionTime,
-              authRequest: consumption,
-            }),
-          ]
-        : []),
-      identitySessionInsertQuery(args.db, {
-        refreshTokenHash,
-        userId: args.user.id,
-        expectedSecurityStamp: args.user.security_stamp,
-        deviceSession,
-        sessionTime,
-        authRequest: consumption,
-      }),
-      refreshTokenRevisionQuery(
-        args.db,
-        args.user.id,
-        refreshTokenHash,
-        sessionTime,
-      ),
-      ...(args.loginFailureIdentifierHash
-        ? [
-            successfulLoginFailureClearQuery(args.db, {
-              identifierHash: args.loginFailureIdentifierHash,
-              refreshTokenHash,
-              userId: args.user.id,
-            }),
-          ]
-        : []),
-    ];
-    const results = await args.dialect.batch(queries);
-    const consumed = results[0];
-    const inserted = results[deviceSession ? 2 : 1];
-    if (consumed.numAffectedRows !== 1n || inserted.numAffectedRows !== 1n)
-      return retryAfterDeviceConflict(
-        args,
-        deviceSession,
-        deviceConflictRetries,
-      );
-  } else {
-    const queries = [
-      ...(deviceSession
-        ? [
-            loginDeviceUpsertQuery(args.db, {
-              userId: args.user.id,
-              expectedSecurityStamp: args.user.security_stamp,
-              device: args.device,
-              deviceSession,
-              sessionTime,
-            }),
-          ]
-        : []),
-      identitySessionInsertQuery(args.db, {
-        refreshTokenHash,
-        userId: args.user.id,
-        expectedSecurityStamp: args.user.security_stamp,
-        deviceSession,
-        sessionTime,
-      }),
-      refreshTokenRevisionQuery(
-        args.db,
-        args.user.id,
-        refreshTokenHash,
-        sessionTime,
-      ),
-      ...(args.loginFailureIdentifierHash
-        ? [
-            successfulLoginFailureClearQuery(args.db, {
-              identifierHash: args.loginFailureIdentifierHash,
-              refreshTokenHash,
-              userId: args.user.id,
-            }),
-          ]
-        : []),
-    ];
-    const results = await args.dialect.batch(queries);
-    const inserted = results[deviceSession ? 1 : 0];
-    if (inserted.numAffectedRows !== 1n)
-      return retryAfterDeviceConflict(
-        args,
-        deviceSession,
-        deviceConflictRetries,
-      );
+  const session = {
+    userId: args.user.id,
+    expectedSecurityStamp: args.user.security_stamp,
+    sessionTime,
+    authRequest: args.authRequest,
+    rememberedDeviceProof: args.rememberedDeviceProof,
+    loginPasskeyId: args.loginPasskeyId,
+  };
+  const claims = args.authRequest
+    ? [
+        authRequestConsumptionClaimQuery(args.db, {
+          ...session,
+          request: args.authRequest,
+          deviceSession,
+          timestamp: sessionTime,
+        }),
+      ]
+    : [];
+  const newDeviceId = deviceSession ? crypto.randomUUID() : null;
+  const devices =
+    deviceSession && newDeviceId
+      ? [
+          loginDeviceUpsertQuery(args.db, {
+            ...session,
+            newDeviceId,
+            device: args.device,
+            deviceSession,
+          }),
+        ]
+      : [];
+  const queries = [
+    ...claims,
+    ...devices,
+    identitySessionInsertQuery(args.db, {
+      ...session,
+      refreshTokenHash,
+      deviceSession,
+    }),
+    refreshTokenRevisionQuery(
+      args.db,
+      args.user.id,
+      refreshTokenHash,
+      sessionTime,
+    ),
+    ...(args.loginFailureIdentifierHash
+      ? [
+          successfulLoginFailureClearQuery(args.db, {
+            identifierHash: args.loginFailureIdentifierHash,
+            refreshTokenHash,
+            userId: args.user.id,
+          }),
+        ]
+      : []),
+  ];
+  if (deviceSession && args.newRememberedDeviceProof) {
+    const issuedSession = args.db
+      .selectFrom("refresh_tokens")
+      .select("token")
+      .where("token", "=", refreshTokenHash)
+      .where("user_id", "=", args.user.id)
+      .where("device_identifier", "=", deviceSession.identifier);
+    queries.push(
+      args.db
+        .deleteFrom("device_trust_tokens")
+        .where("user_id", "=", args.user.id)
+        .where("device_identifier", "=", deviceSession.identifier)
+        .where((eb) => eb.exists(issuedSession))
+        .compile(),
+      sql`
+        INSERT INTO device_trust_tokens (token, user_id, device_identifier, expires_at)
+        SELECT ${args.newRememberedDeviceProof}, ${args.user.id}, ${deviceSession.identifier},
+          ${sessionTime + LIMITS.auth.twoFactorRememberTtlSeconds}
+        WHERE EXISTS ${issuedSession}
+      `.compile(args.db),
+    );
   }
-  return { accessToken, refreshToken, deviceSession };
+  const results = await args.dialect.batch(queries);
+  const inserted = results[claims.length + devices.length];
+  if (
+    inserted.numAffectedRows !== 1n ||
+    (args.authRequest && results[0].numAffectedRows !== 1n)
+  )
+    return retryAfterDeviceConflict(args, deviceSession, deviceConflictRetries);
+  // An upsert on a known device returns its existing ID. Only the login
+  // that inserted the row can return the newly generated ID.
+  const deviceRow = devices.length ? results[claims.length].rows[0] : null;
+  const registeredDevice =
+    !!deviceRow &&
+    typeof deviceRow === "object" &&
+    "id" in deviceRow &&
+    deviceRow.id === newDeviceId;
+  return { accessToken, refreshToken, deviceSession, registeredDevice };
 }
 
 async function retryAfterDeviceConflict(

@@ -43,6 +43,5 @@ export const LIMITS = {
   },
   performance: {
     importItemLimit: 5000,
-    bulkMoveChunkSize: 100,
   },
 } as const;

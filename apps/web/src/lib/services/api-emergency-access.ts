@@ -1,13 +1,16 @@
+import type { CipherResponse } from "@edgewarden/shared";
+import { downloadAttachmentBytes } from "./api-vault";
+import type { prepareEmergencyAccessPassword } from "./emergency-access-crypto";
 import { rpc, rpcJson, rpcVoid } from "./rpc";
 
 export interface EmergencyAccessEntry {
   id: string;
-  status: 1 | 2 | 3 | 4;
+  status: 0 | 1 | 2 | 3 | 4;
   type: 0 | 1;
   waitTimeDays: number;
   recoveryInitiatedDate: string | null;
   grantorId?: string;
-  granteeId?: string;
+  granteeId?: string | null;
   email: string;
   name: string | null;
 }
@@ -44,6 +47,31 @@ export async function confirmEmergencyContactApi(id: string, key: string) {
     }),
   );
 }
+export async function updateEmergencyContactApi(
+  id: string,
+  type: 0 | 1,
+  waitTimeDays: number,
+) {
+  rpcVoid(
+    await rpc.api["emergency-access"][":id"].$put({
+      param: { id },
+      json: { type, waitTimeDays },
+    }),
+  );
+}
+export async function acceptEmergencyInvitationApi(id: string, token: string) {
+  rpcVoid(
+    await rpc.api["emergency-access"][":id"].accept.$post({
+      param: { id },
+      json: { token },
+    }),
+  );
+}
+export async function resendEmergencyInvitationApi(id: string) {
+  rpcVoid(
+    await rpc.api["emergency-access"][":id"].reinvite.$post({ param: { id } }),
+  );
+}
 export async function initiateEmergencyAccessApi(id: string) {
   return rpcJson(
     await rpc.api["emergency-access"][":id"].initiate.$post({ param: { id } }),
@@ -71,29 +99,42 @@ export async function viewEmergencyAccessApi(id: string) {
   return rpcJson(
     await rpc.api["emergency-access"][":id"].view.$post({ param: { id } }),
   ) as Promise<{
-    ciphers: Array<Record<string, unknown>>;
+    ciphers: CipherResponse[];
     keyEncrypted: string;
   }>;
+}
+
+export async function downloadEmergencyAttachmentApi(
+  id: string,
+  cipherId: string,
+  attachmentId: string,
+) {
+  return downloadAttachmentBytes(
+    await rpc.api["emergency-access"][":id"][":cipherId"].attachment[
+      ":attachmentId"
+    ].$get({ param: { id, cipherId, attachmentId } }),
+  );
 }
 export async function takeoverEmergencyAccessApi(id: string) {
   return rpcJson(
     await rpc.api["emergency-access"][":id"].takeover.$post({ param: { id } }),
   ) as Promise<{
-    kdf: number;
+    kdf: 0 | 1;
     kdfIterations: number;
+    kdfMemory: number | null;
+    kdfParallelism: number | null;
     keyEncrypted: string;
     salt: string;
   }>;
 }
 export async function setEmergencyAccessPasswordApi(
   id: string,
-  newMasterPasswordHash: string,
-  key: string,
+  passwordData: Awaited<ReturnType<typeof prepareEmergencyAccessPassword>>,
 ) {
   rpcVoid(
     await rpc.api["emergency-access"][":id"].password.$post({
       param: { id },
-      json: { newMasterPasswordHash, key },
+      json: passwordData,
     }),
   );
 }

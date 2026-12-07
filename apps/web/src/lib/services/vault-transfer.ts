@@ -11,10 +11,11 @@ import {
   decryptPasswordProtectedExport,
   isPasswordProtectedExport,
 } from "./bitwarden-encrypted-export";
-import { encryptCipher } from "./cipher-crypto";
+import { encryptCipher, encryptSealedCipher } from "./cipher-crypto";
 import { encryptStr } from "./crypto";
 import { cipherContentFingerprint } from "./vault-deduplication";
 import { parseBitwardenCsv } from "./vault-transfer-csv";
+import type { VaultSymmetricKey } from "./vault-v2-crypto";
 
 export { buildBitwardenCsv } from "./vault-transfer-csv";
 
@@ -35,6 +36,7 @@ export interface TransferItem extends Record<string, unknown> {
   notes?: string | null;
   favorite?: boolean;
   reprompt?: number;
+  archivedDate?: string | null;
   fields?: Array<Record<string, unknown>> | null;
   login?: TransferLogin | null;
   sshKey?: Record<string, unknown> | null;
@@ -102,30 +104,46 @@ function parseVaultImportSource(text: string) {
 
 /**
  * Compares decrypted vault contents in memory. No plaintext or fingerprint leaves
- * the browser. IDs and timestamps are intentionally ignored, while folder names
- * and all user-visible secret data remain part of the comparison.
+ * the browser. Item IDs and timestamps are ignored. Folder identity and
+ * user-visible secret data remain part of the comparison.
  */
 export function deduplicateTransferDocument(
   incoming: TransferDocument,
   existing: TransferDocument,
 ): ImportDeduplicationResult {
-  const incomingFolderNames = new Map(
-    incoming.folders
-      .filter((folder) => folder.id != null)
-      .map((folder) => [String(folder.id), folder.name]),
+  const existingFolders = existing.folders.flatMap(({ id, name }) =>
+    id == null ? [] : [{ id, name }],
   );
-  const existingFolderNames = new Map(
-    existing.folders
-      .filter((folder) => folder.id != null)
-      .map((folder) => [String(folder.id), folder.name]),
+  const existingById = new Map(
+    existingFolders.map((folder) => [folder.id, folder]),
   );
+  const existingByName = Map.groupBy(existingFolders, ({ name }) => name);
+  const incomingByName = Map.groupBy(incoming.folders, ({ name }) => name);
+  const folderFingerprints = new Map<string, string>();
+  const completeFolders = incoming.folders.map((folder) => {
+    const exact = folder.id == null ? undefined : existingById.get(folder.id);
+    const matches = existingByName.get(folder.name);
+    const existingId =
+      exact?.name === folder.name
+        ? exact.id
+        : matches?.length === 1 && incomingByName.get(folder.name)?.length === 1
+          ? matches[0].id
+          : undefined;
+    if (folder.id != null) {
+      folderFingerprints.set(
+        folder.id,
+        existingId ? `existing:${existingId}` : `import:${folder.id}`,
+      );
+    }
+    return existingId ? { ...folder, existingId } : folder;
+  });
   const fingerprints = new Set(
     existing.items.map((item) =>
       cipherContentFingerprint(
         item,
-        item.folderId == null
-          ? null
-          : existingFolderNames.get(String(item.folderId)),
+        item.folderId != null && existingById.has(String(item.folderId))
+          ? `existing:${item.folderId}`
+          : null,
       ),
     ),
   );
@@ -137,7 +155,7 @@ export function deduplicateTransferDocument(
       item,
       item.folderId == null
         ? null
-        : incomingFolderNames.get(String(item.folderId)),
+        : folderFingerprints.get(String(item.folderId)),
     );
     if (fingerprints.has(fingerprint)) {
       duplicateItems++;
@@ -153,33 +171,13 @@ export function deduplicateTransferDocument(
       .filter((folderId) => folderId != null)
       .map(String),
   );
-  const knownFolderNames = new Set(
-    existing.folders.map((folder) => folder.name),
+  const folders = completeFolders.filter(
+    ({ id, existingId }) =>
+      !existingId || (id != null && referencedFolderIds.has(id)),
   );
-  const existingFolderIdByName = new Map(
-    existing.folders
-      .filter((folder) => folder.id != null)
-      .map((folder) => [folder.name, String(folder.id)]),
-  );
-  const folders = incoming.folders.flatMap((folder) => {
-    const existingId = existingFolderIdByName.get(folder.name);
-    if (folder.id != null && referencedFolderIds.has(String(folder.id))) {
-      return [{ ...folder, existingId }];
-    }
-    if (knownFolderNames.has(folder.name)) return [];
-    knownFolderNames.add(folder.name);
-    return [folder];
-  });
-  const seenFolderNames = new Set(existingFolderIdByName.keys());
-  let duplicateFolders = 0;
-  for (const folder of incoming.folders) {
-    if (seenFolderNames.has(folder.name)) duplicateFolders++;
-    else seenFolderNames.add(folder.name);
-  }
-  const completeFolders = incoming.folders.map((folder) => ({
-    ...folder,
-    existingId: existingFolderIdByName.get(folder.name),
-  }));
+  const duplicateFolders = completeFolders.filter(
+    ({ existingId }) => existingId,
+  ).length;
 
   return {
     document: { folders, items, warnings: incoming.warnings },
@@ -202,6 +200,8 @@ export function buildPlainExportDocument(
     items: ciphers
       .filter((cipher) => !cipher.deletedDate)
       .map((cipher) => {
+        if (typeof cipher.name !== "string")
+          throw new Error(m.ui_transfer_item_not_decrypted());
         const item: TransferItem = {
           id: cipher.id,
           folderId: cipher.folderId,
@@ -210,6 +210,7 @@ export function buildPlainExportDocument(
           notes: cipher.notes,
           favorite: cipher.favorite,
           reprompt: cipher.reprompt,
+          archivedDate: cipher.archivedDate ?? null,
           fields: Array.isArray(cipher.fields)
             ? cipher.fields.filter(isRecord)
             : null,
@@ -326,17 +327,24 @@ export function buildBitwardenJson(document: TransferDocument): string {
 
 export async function encryptTransferDocument(
   document: TransferDocument,
-  encKey: Uint8Array,
-  macKey: Uint8Array,
+  ownerKey: VaultSymmetricKey,
   onProgress?: (progress: TransferEncryptionProgress) => void,
+  folderKey: VaultSymmetricKey = ownerKey,
 ): Promise<EncryptedImportPayload> {
+  const encryptFolder =
+    folderKey.algorithm === "legacy"
+      ? (name: string) => encryptStr(name, folderKey.encKey, folderKey.macKey)
+      : async (name: string) =>
+          (await import("./vault-v2-crypto")).encryptV2VaultText(name, folderKey);
   const total = document.folders.length + document.items.length;
   let processed = 0;
   const folderIndexMap = new Map<string, number>();
-  const folderIndexByName = new Map<string, number>();
+  const folderIndexByDestination = new Map<string, number>();
   const folders: Array<{ id?: string; name: string }> = [];
   for (const folder of document.folders) {
-    const existingIndex = folderIndexByName.get(folder.name);
+    const existingIndex = folder.existingId
+      ? folderIndexByDestination.get(folder.existingId)
+      : undefined;
     if (existingIndex !== undefined) {
       if (folder.id != null)
         folderIndexMap.set(String(folder.id), existingIndex);
@@ -344,11 +352,12 @@ export async function encryptTransferDocument(
       continue;
     }
     const outputIndex = folders.length;
-    folderIndexByName.set(folder.name, outputIndex);
+    if (folder.existingId)
+      folderIndexByDestination.set(folder.existingId, outputIndex);
     if (folder.id != null) folderIndexMap.set(String(folder.id), outputIndex);
     folders.push({
       ...(folder.existingId ? { id: folder.existingId } : {}),
-      name: await encryptStr(folder.name || "Folder", encKey, macKey),
+      name: await encryptFolder(folder.name || "Folder"),
     });
     onProgress?.({ processed: ++processed, total, kind: "folder" });
   }
@@ -361,6 +370,7 @@ export async function encryptTransferDocument(
       folderId,
       key: _key,
       deletedDate: _deletedDate,
+      archivedDate,
       ...payload
     } = item;
     const normalized = {
@@ -375,7 +385,18 @@ export async function encryptTransferDocument(
         ? payload.fields.filter(isRecord)
         : undefined,
     };
-    ciphers.push(await encryptCipher(normalized, encKey, macKey));
+    const cipher =
+      ownerKey.algorithm === "legacy"
+        ? await encryptCipher(normalized, ownerKey.encKey, ownerKey.macKey)
+        : await encryptSealedCipher(normalized, ownerKey);
+    const archivedAt =
+      typeof archivedDate === "string" ? Date.parse(archivedDate) : NaN;
+    ciphers.push({
+      ...cipher,
+      ...(Number.isFinite(archivedAt)
+        ? { archivedDate: new Date(archivedAt).toISOString() }
+        : {}),
+    });
     onProgress?.({ processed: ++processed, total, kind: "item" });
     if (folderId != null) {
       const folderIndex = folderIndexMap.get(String(folderId));

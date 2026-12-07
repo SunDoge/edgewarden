@@ -1,3 +1,5 @@
+import { canManageOrganizationCollections } from "@edgewarden/shared";
+
 export interface ProfileOrganizationRow {
   member_id: string;
   org_id: string;
@@ -19,12 +21,31 @@ export function organizationRoleType(role: string): number {
         : 2;
 }
 
+export function organizationPermissions(role: string, accessAll: boolean) {
+  const manageCollections = role === "manager" && accessAll;
+  return {
+    accessEventLogs: false,
+    accessImportExport: false,
+    accessReports: false,
+    createNewCollections: manageCollections,
+    editAnyCollection: manageCollections,
+    deleteAnyCollection: manageCollections,
+    manageGroups: false,
+    managePolicies: false,
+    manageSso: false,
+    manageUsers: false,
+    manageResetPassword: false,
+    manageScim: false,
+    manageAccessRules: false,
+  };
+}
+
 export function profileOrganizationToResponse(
   row: ProfileOrganizationRow,
   userId: string,
 ) {
   const type = organizationRoleType(row.role);
-  const customManager = type === 4;
+  const accessAll = row.access_all === 1;
   return {
     id: row.org_id,
     userId,
@@ -39,7 +60,7 @@ export function profileOrganizationToResponse(
     type,
     enabled: true,
     productTierType: 0,
-    accessAll: Boolean(row.access_all),
+    accessAll,
     usersGetPremium: true,
     usePolicies: true,
     useSso: false,
@@ -72,10 +93,13 @@ export function profileOrganizationToResponse(
     hasPublicAndPrivateKeys: Boolean(row.public_key && row.private_key),
     ssoBound: false,
     resetPasswordEnrolled: false,
-    limitCollectionCreation: customManager && !row.access_all,
+    limitCollectionCreation: !canManageOrganizationCollections({
+      role: row.role,
+      accessAll,
+    }),
     limitCollectionDeletion: true,
     limitItemDeletion: false,
-    allowAdminAccessToAllCollectionItems: true,
+    allowAdminAccessToAllCollectionItems: accessAll,
     providerId: null,
     providerName: null,
     providerType: null,
@@ -93,21 +117,7 @@ export function profileOrganizationToResponse(
     familySponsorshipValidUntil: null,
     familySponsorshipToDelete: null,
     isAdminInitiated: false,
-    permissions: {
-      accessEventLogs: false,
-      accessImportExport: false,
-      accessReports: false,
-      createNewCollections: customManager && Boolean(row.access_all),
-      editAnyCollection: customManager && Boolean(row.access_all),
-      deleteAnyCollection: customManager && Boolean(row.access_all),
-      manageGroups: false,
-      managePolicies: false,
-      manageSso: false,
-      manageUsers: false,
-      manageResetPassword: false,
-      manageScim: false,
-      manageAccessRules: false,
-    },
+    permissions: organizationPermissions(row.role, accessAll),
     object: "profileOrganization",
   };
 }

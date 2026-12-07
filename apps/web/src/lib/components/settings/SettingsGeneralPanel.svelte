@@ -9,7 +9,6 @@
   import * as Select from "#lib/components/ui/select/index.js";
 
   let {
-    email,
     theme = $bindable(),
     lockTimeoutMinutes = $bindable(),
     sessionTimeoutAction = $bindable(),
@@ -23,7 +22,6 @@
     onRevealApiKey,
     onRotateApiKey,
   }: {
-    email: string;
     theme: "system" | "light" | "dark";
     lockTimeoutMinutes: string;
     sessionTimeoutAction: "lock" | "logout";
@@ -111,10 +109,7 @@
   </Card.Root>
 
   <Card.Root>
-    <Card.Header
-      ><Card.Title>{m.ui_profile()}</Card.Title><Card.Description>{email}</Card.Description
-      ></Card.Header
-    >
+    <Card.Header><Card.Title>{m.ui_profile()}</Card.Title></Card.Header>
     <Card.Content>
       <form
         onsubmit={(event) => {

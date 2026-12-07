@@ -1,4 +1,5 @@
 import type { Kysely } from "kysely";
+import { createDatabase } from "../middleware/db";
 import type { DB } from "../types/db";
 import type { WorkerBindings } from "../worker-bindings";
 import { loadSystemSetting, saveSystemSetting } from "./system-settings";
@@ -11,6 +12,7 @@ export interface StoredEmailSettings {
   from: string;
   replyTo: string | null;
   privacyMode: EmailPrivacyMode;
+  newDeviceVerification: boolean;
   resendApiKey: string | null;
 }
 export interface RuntimeEmailSettings extends StoredEmailSettings {
@@ -36,6 +38,7 @@ export const DEFAULT_EMAIL_SETTINGS: StoredEmailSettings = {
   from: "",
   replyTo: null,
   privacyMode: "minimal",
+  newDeviceVerification: false,
   resendApiKey: null,
 };
 
@@ -48,11 +51,13 @@ function validateSettings(value: unknown): StoredEmailSettings {
     !["auto", "cloudflare", "resend"].includes(String(input.provider)) ||
     typeof input.from !== "string" ||
     !["minimal", "detailed"].includes(String(input.privacyMode)) ||
+    (input.newDeviceVerification !== undefined &&
+      typeof input.newDeviceVerification !== "boolean") ||
     (input.replyTo !== null && typeof input.replyTo !== "string") ||
     (input.resendApiKey !== null && typeof input.resendApiKey !== "string")
   )
     throw new Error("Email settings are invalid");
-  return input as StoredEmailSettings;
+  return { ...DEFAULT_EMAIL_SETTINGS, ...input };
 }
 
 export async function loadStoredEmailSettings(db: Kysely<DB>, secret: string) {
@@ -82,6 +87,7 @@ export async function saveStoredEmailSettings(
 export async function resolveEmailSettings(
   db: Kysely<DB>,
   env: WorkerBindings,
+  storedOnly = false,
 ): Promise<RuntimeEmailSettings> {
   let stored = structuredClone(DEFAULT_EMAIL_SETTINGS);
   try {
@@ -94,6 +100,19 @@ export async function resolveEmailSettings(
       }),
     );
   }
+  return storedOnly
+    ? {
+        ...stored,
+        activeProvider: activeEmailProvider(stored, Boolean(env.EMAIL)),
+        environmentOverrides: [],
+      }
+    : applyEmailEnvironment(stored, env);
+}
+
+export function applyEmailEnvironment(
+  stored: StoredEmailSettings,
+  env: WorkerBindings,
+): RuntimeEmailSettings {
   const environmentOverrides: string[] = [];
   const envValue = (name: string, value: string | undefined) => {
     const normalized = value?.trim();
@@ -124,21 +143,21 @@ export async function resolveEmailSettings(
     privacyMode,
     resendApiKey,
   };
-  const activeProvider =
-    !resolved.enabled || !resolved.from.trim()
-      ? null
-      : provider === "cloudflare"
-        ? "cloudflare"
-        : provider === "resend"
-          ? resendApiKey
-            ? "resend"
-            : null
-          : env.EMAIL
-            ? "cloudflare"
-            : resendApiKey
-              ? "resend"
-              : null;
-  return { ...resolved, activeProvider, environmentOverrides };
+  return {
+    ...resolved,
+    activeProvider: activeEmailProvider(resolved, Boolean(env.EMAIL)),
+    environmentOverrides,
+  };
+}
+
+function activeEmailProvider(
+  settings: StoredEmailSettings,
+  hasCloudflare: boolean,
+): RuntimeEmailSettings["activeProvider"] {
+  if (!settings.enabled || !settings.from.trim()) return null;
+  if (hasCloudflare && settings.provider !== "resend") return "cloudflare";
+  if (settings.resendApiKey && settings.provider !== "cloudflare") return "resend";
+  return null;
 }
 
 async function sendWithResend(
@@ -202,15 +221,20 @@ export async function sendTransactionalEmail(
 
 export function scheduleTransactionalEmail(
   ctx: { waitUntil(promise: Promise<unknown>): void },
-  db: Kysely<DB>,
   env: WorkerBindings,
-  createMessage: (settings: RuntimeEmailSettings) => TransactionalEmail,
+  createMessage: (
+    settings: RuntimeEmailSettings,
+    db: Kysely<DB>,
+  ) => TransactionalEmail | null | Promise<TransactionalEmail | null>,
 ): void {
   ctx.waitUntil(
-    resolveEmailSettings(db, env)
-      .then(async (settings) => {
+    (async () => {
+      const { db } = await createDatabase(env.DB);
+      try {
+        const settings = await resolveEmailSettings(db, env);
         if (!settings.activeProvider) return;
-        const message = createMessage(settings);
+        const message = await createMessage(settings, db);
+        if (!message) return;
         const result = await sendTransactionalEmail(env, settings, message);
         console.log(
           JSON.stringify({
@@ -220,15 +244,17 @@ export function scheduleTransactionalEmail(
             tag: message.tag,
           }),
         );
-      })
-      .catch((error) => {
+      } catch (error) {
         console.error(
           JSON.stringify({
             event: "email.failed",
             error: error instanceof Error ? error.message : String(error),
           }),
         );
-      }),
+      } finally {
+        await db.destroy();
+      }
+    })(),
   );
 }
 

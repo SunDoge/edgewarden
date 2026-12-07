@@ -2,6 +2,14 @@ import { createDatabase } from "../middleware/db";
 import type { Kysely } from "kysely";
 import type { DB } from "../types/db";
 import type { WorkerBindings } from "../worker-bindings";
+import { keyedCredentialHash } from "./credential-protection";
+import type { VaultResourceMessage } from "./realtime";
+import {
+  SIGNALR_SYNC_SETTINGS,
+  SIGNALR_SYNC_VAULT,
+  vaultResourceNotification,
+} from "./signalr";
+import { textColumnInJson } from "./db/json-array";
 import { loadSystemSetting, saveSystemSetting } from "./system-settings";
 
 type PushRegion = "US" | "EU";
@@ -98,7 +106,10 @@ export async function saveStoredPushRelaySettings(
 }
 
 function relayConfig(
-  env: WorkerBindings,
+  env: Pick<
+    WorkerBindings,
+    "PUSH_REGION" | "PUSH_INSTALLATION_ID" | "PUSH_INSTALLATION_KEY"
+  >,
   stored: StoredPushRelaySettings,
 ): PushRelayConfig {
   const environmentOverrides: string[] = [];
@@ -148,6 +159,7 @@ function relayConfig(
 export async function resolvePushRelayConfig(
   db: Kysely<DB>,
   env: WorkerBindings,
+  storedOnly = false,
 ): Promise<PushRelayConfig> {
   let stored = structuredClone(DEFAULT_PUSH_RELAY_SETTINGS);
   try {
@@ -160,7 +172,7 @@ export async function resolvePushRelayConfig(
       }),
     );
   }
-  return relayConfig(env, stored);
+  return relayConfig(storedOnly ? {} : env, stored);
 }
 
 function statusFromConfig(config: PushRelayConfig): PushRelayStatus {
@@ -197,9 +209,12 @@ export async function resolvePushRelayStatus(
 async function requestRelayConfig(
   env: WorkerBindings,
 ): Promise<PushRelayConfig> {
-  // Fully configured Worker secrets are the highest-priority compatibility
-  // path and avoid a D1 read on every notification.
-  if (env.PUSH_INSTALLATION_ID?.trim() && env.PUSH_INSTALLATION_KEY?.trim())
+  // All three overrides are needed to resolve the settings without D1.
+  if (
+    env.PUSH_INSTALLATION_ID?.trim() &&
+    env.PUSH_INSTALLATION_KEY?.trim() &&
+    env.PUSH_REGION?.trim()
+  )
     return relayConfig(env, DEFAULT_PUSH_RELAY_SETTINGS);
   const { db } = await createDatabase(env.DB);
   try {
@@ -210,26 +225,28 @@ async function requestRelayConfig(
 }
 
 async function tokenCacheKey(config: PushRelayConfig): Promise<Request> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(`${config.region}:${config.installationId}`),
+  const key = await keyedCredentialHash(config.installationKey, [
+    "push-relay-access-token",
+    config.region,
+    config.installationId,
+  ]);
+  return new Request(
+    `https://push-token.edgewarden.invalid/${encodeURIComponent(key)}`,
   );
-  const key = Array.from(new Uint8Array(digest), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-  return new Request(`https://push-token.edgewarden.invalid/${key}`);
 }
 
 async function accessToken(
   config: PushRelayConfig,
   fetcher: typeof fetch,
   cache: Cache | null,
-): Promise<string> {
-  const cacheKey = await tokenCacheKey(config);
-  const cached = await cache?.match(cacheKey);
-  if (cached) {
-    const value = (await cached.json<{ accessToken?: unknown }>()).accessToken;
-    if (typeof value === "string" && value) return value;
+  forceRefresh = false,
+): Promise<{ value: string; cached: boolean }> {
+  const cacheKey = cache && (await tokenCacheKey(config));
+  if (cache && cacheKey && !forceRefresh) {
+    const cached = await cache.match(cacheKey);
+    const value = (await cached?.json<{ accessToken?: unknown }>())
+      ?.accessToken;
+    if (typeof value === "string" && value) return { value, cached: true };
   }
   const form = new URLSearchParams({
     grant_type: "client_credentials",
@@ -253,9 +270,9 @@ async function accessToken(
     throw new Error("Push identity returned an invalid access token");
   const expiresIn =
     typeof body.expires_in === "number" && Number.isFinite(body.expires_in)
-      ? Math.max(60, Math.floor(body.expires_in / 2))
-      : 300;
-  if (cache) {
+      ? Math.floor(body.expires_in / 2)
+      : 0;
+  if (cache && cacheKey && expiresIn > 0) {
     await cache.put(
       cacheKey,
       new Response(JSON.stringify({ accessToken: body.access_token }), {
@@ -266,16 +283,27 @@ async function accessToken(
       }),
     );
   }
-  return body.access_token;
+  return { value: body.access_token, cached: false };
 }
 
 export async function testPushRelayConnection(
   db: Kysely<DB>,
   env: WorkerBindings,
-  fetcher: typeof fetch = fetch,
+  {
+    storedOnly = false,
+    fetcher = fetch,
+  }: {
+    storedOnly?: boolean;
+    fetcher?: typeof fetch;
+  } = {},
 ): Promise<void> {
-  const config = await resolvePushRelayConfig(db, env);
-  if (!config.enabled) throw new Error("Push relay credentials are incomplete");
+  const config = await resolvePushRelayConfig(db, env, storedOnly);
+  if (!config.enabled)
+    throw new Error(
+      storedOnly
+        ? "Save both Push Relay credentials in Edgewarden before testing them."
+        : "Push relay credentials are incomplete",
+    );
   await accessToken(config, fetcher, null);
 }
 
@@ -287,23 +315,61 @@ async function relayRequest(
     | ((config: PushRelayConfig) => Record<string, unknown>),
   options: { fetcher?: typeof fetch; cache?: Cache | null } = {},
 ): Promise<boolean> {
+  const send = await connectPushRelay(env, options);
+  if (!send) return false;
+  await send(path, body);
+  return true;
+}
+
+async function connectPushRelay(
+  env: WorkerBindings,
+  options: { fetcher?: typeof fetch; cache?: Cache | null } = {},
+) {
   const config = await requestRelayConfig(env);
-  if (!config.enabled) return false;
+  if (!config.enabled) return null;
   const fetcher = options.fetcher ?? fetch;
   const cache = options.cache === undefined ? caches.default : options.cache;
-  const token = await accessToken(config, fetcher, cache);
-  const response = await fetcher(`${config.relayUrl}${path}`, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${token}`,
-      "content-type": "application/json",
-      accept: "application/json",
-    },
-    body: JSON.stringify(typeof body === "function" ? body(config) : body),
-    signal: AbortSignal.timeout(8_000),
-  });
-  if (!response.ok) throw new Error(`Push relay returned ${response.status}`);
-  return true;
+  let pendingToken = accessToken(config, fetcher, cache);
+  await pendingToken;
+  return async (
+    path: string,
+    body:
+      | Record<string, unknown>
+      | ((config: PushRelayConfig) => Record<string, unknown>),
+    { method = "POST", allowMissingRoute = false } = {},
+  ) => {
+    const payload = JSON.stringify(
+      typeof body === "function" ? body(config) : body,
+    );
+    const send = (token: string) =>
+      fetcher(`${config.relayUrl}${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: payload,
+        signal: AbortSignal.timeout(8_000),
+      });
+    const originalToken = pendingToken;
+    const token = await originalToken;
+    let response = await send(token.value);
+    if (response.status === 401 && token.cached) {
+      await response.body?.cancel().catch(() => undefined);
+      // Requests in the same batch share a single authentication attempt.
+      if (pendingToken === originalToken)
+        pendingToken = accessToken(config, fetcher, cache, true);
+      response = await send((await pendingToken).value);
+    }
+    if (response.ok) return true;
+    if (
+      allowMissingRoute &&
+      (response.status === 404 || response.status === 405)
+    )
+      return false;
+    throw new Error(`Push relay returned ${response.status}`);
+  };
 }
 
 export async function registerPushDevice(
@@ -327,10 +393,146 @@ export async function unregisterPushDevice(
   pushUuid: string,
   options?: { fetcher?: typeof fetch; cache?: Cache | null },
 ): Promise<boolean> {
+  const send = await connectPushRelay(env, options);
+  if (!send) return false;
+  await deletePushRegistration(send, pushUuid);
+  return true;
+}
+
+async function deletePushRegistration(
+  send: NonNullable<Awaited<ReturnType<typeof connectPushRelay>>>,
+  pushUuid: string,
+) {
+  // The current server reads the registration ID from the JSON body. Some
+  // relays still expose the older path used by Vaultwarden.
+  if (
+    !(await send("/push/delete", { id: pushUuid }, { allowMissingRoute: true }))
+  ) {
+    await send(`/push/delete/${encodeURIComponent(pushUuid)}`, {});
+  }
+}
+
+export async function unregisterPushDevices(
+  env: WorkerBindings,
+  pushUuids: readonly (string | null)[],
+) {
+  const ids = [...new Set(pushUuids.filter((id): id is string => Boolean(id)))];
+  if (!ids.length) return;
+  const send = await connectPushRelay(env);
+  if (!send) return;
+  const batchSize = 4;
+  for (let index = 0; index < ids.length; index += batchSize) {
+    await Promise.all(
+      ids
+        .slice(index, index + batchSize)
+        .map((id) =>
+          deletePushRegistration(send, id).catch((error) =>
+            logPushRelayFailure("push.device.unregister.failed", error),
+          ),
+        ),
+    );
+  }
+}
+
+export async function syncPushOrganizationRegistrations(
+  env: WorkerBindings,
+  organizationId: string,
+  userIds?: readonly string[],
+): Promise<void> {
+  if (userIds?.length === 0) return;
+  const { db } = await createDatabase(env.DB);
+  try {
+    const query = db
+      .selectFrom("devices as device")
+      .innerJoin("users as account", "account.id", "device.user_id")
+      .innerJoin("organizations as org", (join) =>
+        join.on("org.id", "=", organizationId),
+      )
+      .leftJoin("org_members as member", (join) =>
+        join
+          .onRef("member.org_id", "=", "org.id")
+          .onRef("member.user_id", "=", "device.user_id"),
+      )
+      .select("device.push_uuid as id")
+      .select((eb) =>
+        eb
+          .and([
+            eb("member.status", "=", "confirmed"),
+            eb("org.deletion_requested_at", "is", null),
+            eb("account.status", "=", "active"),
+            eb("account.deletion_requested_at", "is", null),
+          ])
+          .as("subscribed"),
+      )
+      .where("device.push_uuid", "is not", null)
+      .where("device.push_token", "is not", null)
+      .$call((query) =>
+        userIds
+          ? query.where(textColumnInJson("device.user_id", userIds))
+          : query.where("member.id", "is not", null),
+      )
+      .orderBy("device.push_uuid");
+    const readAssignments = async () =>
+      (await query.execute()).flatMap(({ id, subscribed }) =>
+        id ? [{ id, subscribed: Boolean(subscribed) }] : [],
+      );
+    let observed = await readAssignments();
+    let assignments = observed;
+    if (!assignments.length) return;
+    const send = await connectPushRelay(env);
+    if (!send) return;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const groups = Map.groupBy(assignments, ({ subscribed }) => subscribed);
+      const deliveries = await Promise.allSettled(
+        Array.from(groups, ([subscribed, devices]) =>
+          send(
+            subscribed ? "/push/add-organization" : "/push/delete-organization",
+            { organizationId, devices: devices.map(({ id }) => ({ id })) },
+            { method: "PUT" },
+          ),
+        ),
+      );
+      const failure = deliveries.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
+      const current = await readAssignments();
+      const previous = new Map(
+        observed.map(({ id, subscribed }) => [id, subscribed]),
+      );
+      // A delayed Relay response may otherwise overwrite a later membership change.
+      assignments = current.filter(
+        ({ id, subscribed }) => previous.get(id) !== subscribed,
+      );
+      if (!assignments.length) return;
+      observed = current;
+    }
+    throw new Error(
+      "Organization push registrations kept changing during delivery",
+    );
+  } finally {
+    await db.destroy();
+  }
+}
+
+export function publishPushLogout(
+  env: WorkerBindings,
+  userId: string,
+  deviceIdentifier: string | null,
+  options?: { fetcher?: typeof fetch; cache?: Cache | null; reason?: 0 | 1 },
+): Promise<boolean> {
   return relayRequest(
     env,
-    `/push/delete/${encodeURIComponent(pushUuid)}`,
-    {},
+    "/push/send",
+    {
+      userId,
+      organizationId: null,
+      deviceId: null,
+      identifier: deviceIdentifier,
+      type: 11,
+      payload: { userId, reason: options?.reason ?? null },
+      clientType: null,
+      installationId: null,
+    },
     options,
   );
 }
@@ -341,26 +543,102 @@ export async function publishPushVaultChange(
   organizationId: string | null,
   deviceIdentifier: string | null,
   revisionDate = Math.floor(Date.now() / 1000),
-  options?: { fetcher?: typeof fetch; cache?: Cache | null },
+  options?: {
+    fetcher?: typeof fetch;
+    cache?: Cache | null;
+    resource?: PushVaultResource | null;
+    syncSettings?: true;
+  },
 ): Promise<boolean> {
   return relayRequest(
     env,
     "/push/send",
-    {
-      userId: organizationId ? null : userId,
+    vaultChangePushBody({
+      userId,
       organizationId,
-      deviceId: null,
-      identifier: deviceIdentifier,
-      type: 5,
-      payload: {
-        userId,
-        date: new Date(revisionDate * 1000).toISOString(),
-      },
-      clientType: null,
-      installationId: null,
-    },
+      deviceIdentifier,
+      revisionDate,
+      resource: options?.resource,
+      syncSettings: options?.syncSettings,
+    }),
     options,
   );
+}
+
+type PushVaultResource = Pick<
+  VaultResourceMessage,
+  | "resource"
+  | "id"
+  | "operation"
+  | "resourceRevisionDate"
+  | "organizationId"
+  | "collectionIds"
+>;
+
+interface UserVaultPush {
+  userId: string;
+  deviceIdentifier: string | null;
+  revisionDate: number;
+  resource?: PushVaultResource | null;
+  syncSettings?: true;
+}
+
+function vaultChangePushBody({
+  userId,
+  organizationId,
+  deviceIdentifier,
+  revisionDate,
+  resource,
+  syncSettings,
+}: UserVaultPush & {
+  organizationId: string | null;
+}) {
+  const notification =
+    resource && !organizationId
+      ? vaultResourceNotification(resource, userId, revisionDate)
+      : null;
+  return {
+    userId: organizationId ? null : userId,
+    organizationId,
+    deviceId: null,
+    identifier: deviceIdentifier,
+    type:
+      notification?.type ??
+      (syncSettings ? SIGNALR_SYNC_SETTINGS : SIGNALR_SYNC_VAULT),
+    payload: notification?.payload ?? {
+      userId,
+      date: new Date(revisionDate * 1000).toISOString(),
+    },
+    clientType: null,
+    installationId: null,
+  };
+}
+
+export async function publishUserVaultPushes(
+  env: WorkerBindings,
+  notifications: readonly UserVaultPush[],
+  options?: { fetcher?: typeof fetch; cache?: Cache | null },
+) {
+  if (!notifications.length) return;
+  const send = await connectPushRelay(env, options);
+  if (!send) return;
+  const batchSize = 4;
+  for (let index = 0; index < notifications.length; index += batchSize) {
+    const results = await Promise.allSettled(
+      notifications
+        .slice(index, index + batchSize)
+        .map((notification) =>
+          send(
+            "/push/send",
+            vaultChangePushBody({ ...notification, organizationId: null }),
+          ),
+        ),
+    );
+    for (const result of results) {
+      if (result.status === "rejected")
+        logPushRelayFailure("organization.cipher.push.failed", result.reason);
+    }
+  }
 }
 
 /** Refreshes organization membership/keys on every device, including removed members. */
@@ -448,29 +726,64 @@ export async function pushDeviceRegistrationFromDatabase(
   userId: string,
   deviceIdentifier: string,
 ): Promise<boolean> {
-  const { db } = await createDatabase(env.DB);
+  const { db, dialect } = await createDatabase(env.DB);
   try {
-    const device = await db
+    const deviceQuery = db
       .selectFrom("devices")
       .select(["push_uuid", "push_token", "type"])
       .where("user_id", "=", userId)
-      .where("device_identifier", "=", deviceIdentifier)
-      .executeTakeFirst();
-    if (!device?.push_uuid || !device.push_token) return false;
-    const memberships = await db
-      .selectFrom("org_members")
-      .select("org_id")
-      .where("user_id", "=", userId)
-      .where("status", "=", "confirmed")
-      .execute();
-    return registerPushDevice(env, {
-      deviceId: device.push_uuid,
-      pushToken: device.push_token,
-      userId,
-      type: device.type,
-      identifier: deviceIdentifier,
-      organizationIds: memberships.map(({ org_id }) => org_id),
-    });
+      .where("device_identifier", "=", deviceIdentifier);
+    const membershipsQuery = db
+      .selectFrom("org_members as member")
+      .innerJoin("organizations as org", "org.id", "member.org_id")
+      .select("member.org_id")
+      .where("member.user_id", "=", userId)
+      .where("member.status", "=", "confirmed")
+      .where("org.deletion_requested_at", "is", null)
+      .orderBy("member.org_id");
+    const readRegistration = async () => {
+      const [devices, memberships] = await dialect.batch([
+        deviceQuery,
+        membershipsQuery,
+      ]);
+      const device = devices.rows[0];
+      if (!device?.push_uuid || !device.push_token) return null;
+      return {
+        deviceId: device.push_uuid,
+        pushToken: device.push_token,
+        type: device.type,
+        userId,
+        identifier: deviceIdentifier,
+        organizationIds: memberships.rows.map(({ org_id }) => org_id),
+      };
+    };
+
+    // The relay can apply an older request after a token or membership changes.
+    // Reconcile with the current registration and let clients retry if it keeps changing.
+    let device = await readRegistration();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (!device || !(await registerPushDevice(env, device))) return false;
+      const { deviceId, pushToken, type, organizationIds } = device;
+      const current = await readRegistration();
+      if (!current || current.deviceId !== deviceId) {
+        // Clearing or removal may have completed before the relay wrote
+        // this registration. Remove only the superseded ID.
+        await unregisterPushDevice(env, deviceId);
+        return false;
+      }
+      if (
+        current.pushToken === pushToken &&
+        current.type === type &&
+        current.organizationIds.length === organizationIds.length &&
+        current.organizationIds.every(
+          (id, index) => id === organizationIds[index],
+        )
+      ) {
+        return true;
+      }
+      device = current;
+    }
+    return false;
   } finally {
     await db.destroy();
   }

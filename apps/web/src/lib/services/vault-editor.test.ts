@@ -17,6 +17,7 @@ describe("vault editor form", () => {
       type: CipherType.Login,
       name: "Example",
       favorite: true,
+      reprompt: 1,
       collectionIds: ["collection-1"],
       login: {
         username: "alice",
@@ -28,6 +29,7 @@ describe("vault editor form", () => {
     expect(form).toMatchObject({
       name: "Example",
       favorite: true,
+      reprompt: true,
       loginUsername: "alice",
       loginUris: [{ uri: "https://example.test", match: 0 }],
       customFields: [{ name: "PIN", value: "1234", type: 1 }],
@@ -44,6 +46,27 @@ describe("vault editor form", () => {
     });
     expect(JSON.parse(form.extraData)).toEqual({
       publicKey: "ssh-ed25519 AAAA",
+    });
+  });
+
+  it("keeps protected values out of a hidden-password edit draft", () => {
+    const form = vaultCipherToEditorForm({
+      type: CipherType.Login,
+      name: "Shared item",
+      notes: "Visible notes",
+      organizationId: "organization",
+      collectionIds: ["collection"],
+      hidePasswords: true,
+      login: { password: "test secret", totp: "test seed" },
+      fields: [{ name: "PIN", value: "test PIN", type: 1 }],
+    });
+    expect(form).toMatchObject({
+      name: "Shared item",
+      notes: "Visible notes",
+      collectionIds: ["collection"],
+      loginPassword: "",
+      loginTotp: "",
+      customFields: [],
     });
   });
 });

@@ -6,9 +6,12 @@ export interface SendEditorDraft {
   file: File | null;
   maxAccessCount: number | null;
   expirationDate: string;
+  deletionDate: string;
+  initialDates: { deletionDate: string; expirationDate: string } | null;
   deletionDays: number;
   password: string;
-  protectWithPassword: boolean;
+  accessMode: "link" | "password" | "email";
+  recipientEmails: string;
   hideEmail: boolean;
   disabled: boolean;
 }
@@ -22,11 +25,41 @@ export function createSendEditorDraft(): SendEditorDraft {
     file: null,
     maxAccessCount: null,
     expirationDate: "",
+    deletionDate: "",
+    initialDates: null,
     deletionDays: 7,
     password: "",
-    protectWithPassword: false,
+    accessMode: "link",
+    recipientEmails: "",
     hideEmail: false,
     disabled: false,
+  };
+}
+
+function localDateTime(value: string | null | undefined): string {
+  if (!value) return "";
+  const date = new Date(value);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
+    .toISOString()
+    .slice(0, 16);
+}
+
+export function sendDateEdits(
+  draft: Pick<
+    SendEditorDraft,
+    "deletionDate" | "expirationDate" | "initialDates"
+  >,
+): { deletionDate?: string; expirationDate?: string | null } {
+  if (!draft.initialDates) return {};
+  return {
+    ...(draft.deletionDate !== draft.initialDates.deletionDate && {
+      deletionDate: new Date(draft.deletionDate).toISOString(),
+    }),
+    ...(draft.expirationDate !== draft.initialDates.expirationDate && {
+      expirationDate: draft.expirationDate
+        ? new Date(draft.expirationDate).toISOString()
+        : null,
+    }),
   };
 }
 
@@ -40,31 +73,29 @@ export function sendToEditorDraft(
         | "maxAccessCount"
         | "expirationDate"
         | "password"
+        | "authType"
+        | "emails"
         | "hideEmail"
         | "disabled"
       >
     >,
-  now = Date.now(),
 ): SendEditorDraft {
+  const initialDates = {
+    expirationDate: localDateTime(send.expirationDate),
+    deletionDate: localDateTime(send.deletionDate),
+  };
   return {
+    ...createSendEditorDraft(),
     type: send.type,
     name: send.name,
     notes: send.notes ?? "",
     textContent: send.text?.text ?? "",
-    file: null,
     maxAccessCount: send.maxAccessCount ?? null,
-    expirationDate: send.expirationDate
-      ? new Date(send.expirationDate).toISOString().slice(0, 16)
-      : "",
-    deletionDays: Math.max(
-      1,
-      Math.min(
-        30,
-        Math.ceil((new Date(send.deletionDate).getTime() - now) / 86_400_000),
-      ),
-    ),
-    password: "",
-    protectWithPassword: Boolean(send.password),
+    ...initialDates,
+    initialDates,
+    accessMode:
+      send.authType === 0 ? "email" : send.password ? "password" : "link",
+    recipientEmails: send.emails ?? "",
     hideEmail: Boolean(send.hideEmail),
     disabled: Boolean(send.disabled),
   };

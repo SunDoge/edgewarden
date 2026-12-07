@@ -6,8 +6,10 @@ export {
 } from "./admin/invites";
 export {
   getAdminRegistrationPolicy,
+  getAdminV2AutoUpgrade,
   listAdminUsers,
   updateAdminRegistrationPolicy,
+  updateAdminV2AutoUpgrade,
 } from "./admin/settings";
 export {
   getAdminPushRelaySettings,

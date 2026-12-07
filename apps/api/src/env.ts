@@ -1,4 +1,4 @@
-import type { Kysely, Selectable } from "kysely";
+import type { Kysely, RawBuilder, Selectable } from "kysely";
 import type { InferOutput } from "valibot";
 import type { TokenFormSchema } from "./schemas/identity";
 import type {
@@ -35,6 +35,10 @@ export type Variables = {
   revocationToken: string;
   accountPasskey: Selectable<WebauthnCredentials>;
   orgMember: Selectable<OrgMembers>;
+  organizationCipherAdminGuard?: RawBuilder<boolean>;
+  organizationVaultMutation?: string;
+  organizationVaultMutationIds?: string[];
+  previousCipherRecipients?: string[] | null;
   collection: Selectable<Collections>;
 };
 

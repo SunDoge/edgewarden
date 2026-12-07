@@ -1,4 +1,5 @@
 import { vValidator } from "@hono/valibot-validator";
+import { sql } from "kysely";
 import { factory } from "../http/factory";
 import { checkIpRateLimit } from "../middleware/rate-limit";
 import {
@@ -6,6 +7,7 @@ import {
   AuthRequestResponseQuerySchema,
   AuthRequestUpdateSchema,
 } from "../schemas/requests";
+import { sessionIdentityQuery } from "../services/auth";
 import * as authRequestsDb from "../services/db/auth-requests";
 import * as devicesDb from "../services/db/devices";
 import * as usersDb from "../services/db/users";
@@ -129,6 +131,14 @@ export const updateAuthRequest = factory.createHandlers(
       body.deviceIdentifier,
     );
     if (!responseDevice) return errorResponse("Invalid device", 400);
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+    const device = db
+      .selectFrom("devices")
+      .select("id")
+      .where("id", "=", responseDevice.id)
+      .where("user_id", "=", responseDevice.user_id)
+      .where("device_identifier", "=", body.deviceIdentifier)
+      .where(sql<boolean>`session_stamp IS ${responseDevice.session_stamp}`);
     const decided = await authRequestsDb.approveAuthRequest(
       db,
       authRequest.id,
@@ -136,10 +146,11 @@ export const updateAuthRequest = factory.createHandlers(
       body.deviceIdentifier,
       body.approved ? body.key : null,
       body.approved ? body.masterPasswordHash : null,
+      sql<boolean>`EXISTS ${session} AND EXISTS ${device}`,
     );
     if (!decided)
       return errorResponse(
-        "Auth request was already decided, consumed, or expired",
+        "This login request or its approving device is no longer valid",
         409,
       );
     const updated = await authRequestsDb.getAuthRequestById(db, authRequest.id);
@@ -165,17 +176,11 @@ export const listAuthRequests = factory.createHandlers(async (c) => {
 export const listPendingAuthRequests = factory.createHandlers(async (c) => {
   const db = c.get("db");
   const userId = c.get("user").id;
-  const [requests, devices] = await Promise.all([
-    authRequestsDb.getPendingAuthRequestsByUserId(db, userId),
-    devicesDb.getDevicesByUserId(db, userId),
-  ]);
-  const deviceIds = new Map(
-    devices.map((device) => [device.device_identifier, device.id]),
-  );
+  const requests = await authRequestsDb.getPendingAuthRequestsByUserId(db, userId);
   return c.json({
     data: requests.map((request) => ({
       ...authRequestToResponse(request, new URL(c.req.url).host),
-      requestDeviceId: deviceIds.get(request.request_device_identifier) ?? null,
+      requestDeviceId: request.request_device_id,
     })),
     object: "list",
     continuationToken: null,

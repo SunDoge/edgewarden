@@ -5,6 +5,12 @@
   import { onMount } from "svelte";
   import { getRegistrationConfigApi, register } from "#lib/services/api-auth.ts";
   import { errorMessage } from "#lib/services/error-message.ts";
+  import {
+    pendingEmergencyInvitation,
+    pendingOrganizationInvitation,
+    rememberEmergencyInvitation,
+    rememberOrganizationInvitation,
+  } from "#lib/services/organization-invitation.ts";
   import { Button } from "#lib/components/ui/button/index.js";
   import * as Alert from "#lib/components/ui/alert/index.js";
   import * as Empty from "#lib/components/ui/empty/index.js";
@@ -37,10 +43,13 @@
 
   onMount(async () => {
     const fragment = new URLSearchParams(location.hash.replace(/^#/, ""));
+    rememberOrganizationInvitation(fragment);
+    rememberEmergencyInvitation(fragment);
     const params = fragment.has("invite") ? fragment : new URLSearchParams(location.search);
-    inviteCode = params.get("invite")?.trim() ?? "";
+    const savedInvitation = pendingEmergencyInvitation() ?? pendingOrganizationInvitation();
+    inviteCode = params.get("invite")?.trim() ?? savedInvitation?.token ?? "";
     // Prefill once; URL parameters never authorize use of an invitation.
-    if (inviteCode && !email) email = params.get("email")?.trim() ?? "";
+    if (inviteCode && !email) email = params.get("email")?.trim() ?? savedInvitation?.email ?? "";
     if (fragment.has("invite"))
       history.replaceState(null, "", `${location.pathname}${location.search}`);
     try {
@@ -143,70 +152,71 @@
       >
         <User class="size-6" />
       </div>
-      <Card.Title class="text-2xl font-bold tracking-tight"
-        >{m.ui_create_your_edgewarden_account()}</Card.Title
-      >
-      <Card.Description
-        >{m.ui_remember_your_master_password_you_need_it_to_decrypt_your_vault()}</Card.Description
-      >
+      <Card.Title class="text-2xl font-bold tracking-tight">
+        {m.ui_create_your_edgewarden_account()}
+      </Card.Title>
+      <Card.Description>
+        {m.ui_remember_your_master_password_you_need_it_to_decrypt_your_vault()}
+      </Card.Description>
     </Card.Header>
 
     <Card.Content>
       {#if success}
-        <Empty.Root
-          ><Empty.Header
-            ><Empty.Media variant="icon"><CheckCircle2 /></Empty.Media><Empty.Title
-              >{m.ui_account_created()}</Empty.Title
-            ><Empty.Description
-              >{m.ui_your_encrypted_vault_is_ready_redirecting_to_login()}</Empty.Description
-            ></Empty.Header
-          ><Empty.Content><Spinner /></Empty.Content></Empty.Root
-        >
+        <Empty.Root>
+          <Empty.Header>
+            <Empty.Media variant="icon"><CheckCircle2 /></Empty.Media><Empty.Title>
+              {m.ui_account_created()}
+            </Empty.Title><Empty.Description>
+              {m.ui_your_encrypted_vault_is_ready_redirecting_to_login()}
+            </Empty.Description>
+          </Empty.Header><Empty.Content><Spinner /></Empty.Content>
+        </Empty.Root>
       {:else}
         {#if !configLoading && bootstrapRequired && !adminPasswordConfigured}
-          <Alert.Root variant="destructive" class="mb-4"
-            ><Alert.Title>{m.ui_deployment_configuration_incomplete()}</Alert.Title
-            ><Alert.Description
-              >{m.ui_bootstrap_secret_is_not_configured_on_the_server_the_first_administrator_cannot_()}</Alert.Description
-            ></Alert.Root
-          >
+          <Alert.Root variant="destructive" class="mb-4">
+            <Alert.Title>
+              {m.ui_deployment_configuration_incomplete()}
+            </Alert.Title><Alert.Description>
+              {m.ui_bootstrap_secret_is_not_configured_on_the_server_the_first_administrator_cannot_()}
+            </Alert.Description>
+          </Alert.Root>
         {:else if !configLoading && !registrationAvailable}
-          <Alert.Root class="mb-4"
-            ><Alert.Title>{m.ui_public_registration_is_closed()}</Alert.Title><Alert.Description
-              >{m.ui_enter_a_valid_invitation_code_or_contact_your_administrator()}</Alert.Description
-            ></Alert.Root
-          >
+          <Alert.Root class="mb-4">
+            <Alert.Title>{m.ui_public_registration_is_closed()}</Alert.Title><Alert.Description>
+              {m.ui_enter_a_valid_invitation_code_or_contact_your_administrator()}
+            </Alert.Description>
+          </Alert.Root>
         {/if}
         {#if error}
-          <Alert.Root variant="destructive" class="mb-4"
-            ><ShieldAlert /><Alert.Title>{m.ui_registration_failed()}</Alert.Title
-            ><Alert.Description>{error}</Alert.Description></Alert.Root
-          >
+          <Alert.Root variant="destructive" class="mb-4">
+            <ShieldAlert /><Alert.Title>
+              {m.ui_registration_failed()}
+            </Alert.Title><Alert.Description>{error}</Alert.Description>
+          </Alert.Root>
         {/if}
 
         <form onsubmit={handleSubmit}>
           <Field.Group>
             {#if bootstrapRequired}
-              <Field.Field
-                ><Field.Label for="admin-password">{m.ui_deployment_password()}</Field.Label><Input
+              <Field.Field>
+                <Field.Label for="admin-password">{m.ui_deployment_password()}</Field.Label><Input
                   id="admin-password"
                   type="password"
                   bind:value={adminPassword}
                   autocomplete="current-password"
                   disabled={loading}
                   required
-                /></Field.Field
-              >
+                />
+              </Field.Field>
             {:else if invitationsAllowed}
-              <Field.Field
-                ><Field.Label for="invite-code">{m.ui_invitation_code_optional()}</Field.Label
-                ><Input
+              <Field.Field>
+                <Field.Label for="invite-code">{m.ui_invitation_code_optional()}</Field.Label><Input
                   id="invite-code"
                   bind:value={inviteCode}
                   autocomplete="off"
                   disabled={loading}
-                /></Field.Field
-              >
+                />
+              </Field.Field>
             {/if}
             <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
               <Field.Field>
@@ -311,9 +321,9 @@
                     {/if}
                   </Button>
                 </div>
-                {#if confirmPassword.length > 0 && !isPasswordMatch}<Field.Error
-                    >{m.ui_the_passwords_do_not_match()}</Field.Error
-                  >{/if}
+                {#if confirmPassword.length > 0 && !isPasswordMatch}<Field.Error>
+                    {m.ui_the_passwords_do_not_match()}
+                  </Field.Error>{/if}
               </Field.Field>
             </div>
 
@@ -326,9 +336,9 @@
                 bind:value={hint}
                 disabled={loading}
               />
-              <Field.Description
-                >{m.ui_a_hint_can_help_you_remember_your_password_the_server_stores_only_the_hint_text()}</Field.Description
-              >
+              <Field.Description>
+                {m.ui_a_hint_can_help_you_remember_your_password_the_server_stores_only_the_hint_text()}
+              </Field.Description>
             </Field.Field>
 
             <Separator />
@@ -341,9 +351,9 @@
                 min="100000"
                 disabled={loading}
               />
-              <Field.Description
-                >{m.ui_more_iterations_increase_resistance_to_brute_force_attacks_but_take_longer_on_yo()}</Field.Description
-              >
+              <Field.Description>
+                {m.ui_more_iterations_increase_resistance_to_brute_force_attacks_but_take_longer_on_yo()}
+              </Field.Description>
             </Field.Field>
 
             {#if turnstileEnabled && turnstileSiteKey}
@@ -383,8 +393,10 @@
       <p class="text-sm text-muted-foreground">
         {m.ui_already_have_an_edgewarden_account()}<a
           href="/login"
-          class="text-primary font-medium hover:underline">{m.ui_log_in()}</a
+          class="text-primary font-medium hover:underline"
         >
+          {m.ui_log_in()}
+        </a>
       </p>
     </Card.Footer>
   </Card.Root>

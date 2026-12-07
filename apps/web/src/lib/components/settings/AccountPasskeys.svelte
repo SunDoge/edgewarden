@@ -20,9 +20,9 @@
     updateAccountPasskeyEncryptionApi,
   } from "#lib/services/api-account.ts";
   import {
-    bytesToBase64,
     deriveMasterKey,
     deriveMasterPasswordHash,
+    type MasterPasswordKdf,
   } from "#lib/services/crypto.ts";
   import {
     assertAccountPasskey,
@@ -30,18 +30,18 @@
     buildAccountPasskeyPrfKeySetFromPrfKey,
     createAccountPasskeyCredential,
   } from "#lib/services/passkeys.ts";
-  import { vault } from "#lib/stores/vault.svelte.ts";
+  import { getVaultOwnerKey } from "#lib/stores/vault.svelte.ts";
   import type { AccountPasskey } from "#lib/services/account-types.ts";
   import type { PendingAccountPasskeyCredential } from "#lib/services/passkeys.ts";
 
   let {
     email,
-    kdfIterations,
+    kdf,
     onMessage,
     onError,
   }: {
     email: string;
-    kdfIterations: number;
+    kdf: MasterPasswordKdf;
     onMessage: (message: string) => void;
     onError: (error: unknown) => void;
   } = $props();
@@ -68,7 +68,7 @@
   }
 
   async function passwordHash(value: string): Promise<string> {
-    const key = await deriveMasterKey(value, email, kdfIterations);
+    const key = await deriveMasterKey(value, email, kdf);
     return deriveMasterPasswordHash(key, value);
   }
 
@@ -83,12 +83,10 @@
         encryptedPublicKey?: string;
         encryptedPrivateKey?: string;
       } = {};
-      if (pending.supportsPrf && vault.symEncKey && vault.symMacKey) {
+      const vaultKey = getVaultOwnerKey();
+      if (pending.supportsPrf && vaultKey) {
         try {
-          keySet = await buildAccountPasskeyPrfKeySet(pending, {
-            symEncKey: bytesToBase64(vault.symEncKey),
-            symMacKey: bytesToBase64(vault.symMacKey),
-          });
+          keySet = await buildAccountPasskeyPrfKeySet(pending, vaultKey);
         } catch (error) {
           pendingLoginOnly = pending;
           return;
@@ -106,14 +104,14 @@
     pending: PendingAccountPasskeyCredential,
     keySet: Record<string, string | undefined> = {},
   ) {
-    await createAccountPasskeyApi({
+    const created = await createAccountPasskeyApi({
       token: pending.token,
       deviceResponse: pending.request,
       name: name.trim() || undefined,
       supportsPrf: pending.supportsPrf && !!keySet.encryptedUserKey,
       ...keySet,
     });
-    await load();
+    passkeys = [...passkeys, created];
     createOpen = false;
     pendingLoginOnly = null;
     name = "";
@@ -135,10 +133,11 @@
 
   async function removePasskey() {
     if (!deletePasskey || !deletePassword) return;
+    const id = deletePasskey.id;
     busy = "delete";
     try {
-      await deleteAccountPasskeyApi(deletePasskey.id, await passwordHash(deletePassword));
-      passkeys = passkeys.filter((item) => item.id !== deletePasskey?.id);
+      await deleteAccountPasskeyApi(id, await passwordHash(deletePassword));
+      passkeys = passkeys.filter((item) => item.id !== id);
       deletePasskey = null;
       deletePassword = "";
       onMessage(m.ui_passkey_deleted());
@@ -150,7 +149,7 @@
   }
 
   async function enableDirectUnlock() {
-    if (!enablePasskey || !enablePassword || !vault.symEncKey || !vault.symMacKey) return;
+    if (!enablePasskey || !enablePassword) return;
     busy = "enable";
     try {
       const assertion = await assertAccountPasskey(
@@ -163,10 +162,9 @@
         throw new Error(
           m.ui_this_passkey_did_not_return_a_prf_key_vault_unlock_cannot_be_enabled(),
         );
-      const keySet = await buildAccountPasskeyPrfKeySetFromPrfKey(assertion.prfKey, {
-        symEncKey: bytesToBase64(vault.symEncKey),
-        symMacKey: bytesToBase64(vault.symMacKey),
-      });
+      const vaultKey = getVaultOwnerKey();
+      if (!vaultKey) throw new Error(m.ui_vault_key_is_unavailable_unlock_your_vault_again());
+      const keySet = await buildAccountPasskeyPrfKeySetFromPrfKey(assertion.prfKey, vaultKey);
       await updateAccountPasskeyEncryptionApi({
         token: assertion.token,
         deviceResponse: assertion.deviceResponse,

@@ -50,19 +50,50 @@ export function conditionalDeviceTrustTokenDeletionQuery(
 	`.compile(db);
 }
 
+export function conditionalPendingAuthRequestDeletionQuery(
+  db: Kysely<DB>,
+  userId: string,
+  securityStamp: string,
+) {
+  return db
+    .deleteFrom("auth_requests")
+    .where("user_id", "=", userId)
+    .where("authentication_date", "is", null)
+    .where((eb) => eb.or([eb("approved", "is", null), eb("approved", "=", 1)]))
+    .where(sql<boolean>`EXISTS (
+      SELECT 1 FROM users WHERE id = ${userId} AND security_stamp = ${securityStamp}
+    )`);
+}
+
+export function conditionalTwoFactorSessionCleanupQueries(
+  db: Kysely<DB>,
+  userId: string,
+  securityStamp: string,
+) {
+  return [
+    conditionalRefreshTokenDeletionQuery(db, userId, securityStamp),
+    conditionalDeviceTrustTokenDeletionQuery(db, userId, securityStamp),
+    conditionalPendingAuthRequestDeletionQuery(db, userId, securityStamp),
+  ];
+}
+
 export function conditionalAllDevicesDeletionQuery(
   db: Kysely<DB>,
   userId: string,
   securityStamp: string,
 ) {
-  return sql`
-		DELETE FROM devices
-		WHERE user_id = ${userId}
-		  AND EXISTS (
-		    SELECT 1 FROM users
-		    WHERE id = ${userId} AND security_stamp = ${securityStamp}
-		  )
-	`.compile(db);
+  return db
+    .deleteFrom("devices")
+    .where("user_id", "=", userId)
+    .where(({ exists, selectFrom }) =>
+      exists(
+        selectFrom("users")
+          .select("id")
+          .where("id", "=", userId)
+          .where("security_stamp", "=", securityStamp),
+      ),
+    )
+    .returning("push_uuid");
 }
 
 export function conditionalTwoFactorCredentialDeletionQuery(

@@ -1,6 +1,9 @@
+import { NativeDateSchema } from "@edgewarden/shared";
 import * as v from "valibot";
 
 export const CreateAttachmentSchema = v.object({
+  adminRequest: v.optional(v.boolean(), false),
+  lastKnownRevisionDate: v.optional(v.nullable(NativeDateSchema)),
   fileName: v.pipe(v.string(), v.minLength(1)),
   key: v.pipe(v.string(), v.minLength(1)),
   // Android's SDK model serializes byte counts as strings; iOS and the CLI use

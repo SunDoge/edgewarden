@@ -1,4 +1,5 @@
 import { rpc, rpcJson, rpcVoid } from "./rpc";
+import type { InferRequestType } from "hono/client";
 import type {
   ApiList,
   OrganizationCollection,
@@ -6,6 +7,78 @@ import type {
   OrganizationMember,
   OrganizationSummary,
 } from "./organization-types";
+
+const nativeMembers = rpc.api.organizations[":orgId"].users;
+const byEmail = rpc.api.edgewarden.organizations[":orgId"].invitations;
+
+export async function emailOrganizationInvitationApi(
+  orgId: string,
+  payload: InferRequestType<typeof byEmail.$post>["json"],
+) {
+  rpcVoid(await byEmail.$post({ param: { orgId }, json: payload }));
+}
+
+export async function resendOrganizationInvitationApi(
+  orgId: string,
+  memberId: string,
+) {
+  rpcVoid(
+    await nativeMembers[":memberId"].reinvite.$post({
+      param: { orgId, memberId },
+    }),
+  );
+}
+
+export async function getOrganizationMemberPublicKeyApi(
+  orgId: string,
+  memberId: string,
+) {
+  const response = (await rpcJson(
+    await nativeMembers["public-keys"].$post({
+      param: { orgId },
+      json: { ids: [memberId] },
+    }),
+  )) as ApiList<{ id: string; key: string }>;
+  return response.data.find((item) => item.id === memberId)?.key;
+}
+
+export async function confirmOrganizationInvitationApi(
+  orgId: string,
+  memberId: string,
+  key: string,
+  publicKey: string,
+) {
+  rpcVoid(
+    await nativeMembers[":memberId"].confirm.$post({
+      param: { orgId, memberId },
+      json: { key, publicKey },
+    }),
+  );
+}
+
+export async function previewOrganizationInvitationApi(
+  memberId: string,
+  token: string,
+) {
+  return (await rpcJson(
+    await rpc.api.edgewarden["organization-invitations"].preview.$post({
+      json: { memberId, token },
+    }),
+  )) as { organizationId: string; organizationName: string; email: string };
+}
+
+export async function acceptOrganizationInvitationApi(
+  orgId: string,
+  memberId: string,
+  token: string,
+) {
+  rpcVoid(
+    await nativeMembers[":memberId"].accept.$post({
+      param: { orgId, memberId },
+      json: { token },
+    }),
+  );
+}
 
 export async function listOrganizationsApi() {
   return (await rpcJson(
@@ -41,6 +114,12 @@ export async function deleteOrganizationApi(
       param: { orgId },
       json: { masterPasswordHash },
     }),
+  );
+}
+
+export async function leaveOrganizationApi(orgId: string): Promise<void> {
+  rpcVoid(
+    await rpc.api.organizations[":orgId"].leave.$post({ param: { orgId } }),
   );
 }
 

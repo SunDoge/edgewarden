@@ -88,10 +88,13 @@ and use `--details`, `--json`, or `--source Vault` to narrow the report.
 
 The scanner covers both API and Identity controllers. A compatibility exception
 must be listed explicitly with evidence that a current official client still
-uses it. At present this applies only to password prelogin: upstream promises no
-EOL for the obsolete route and Bitwarden iOS 2026.9 still calls it. The gate
-also verifies that every denied legacy route has its current replacement and
-that every compatibility exception remains marked obsolete upstream.
+uses it. The password prelogin exception covers the direct call in Bitwarden
+iOS 2026.9 and the fallback in 2026.11 when SDK password prelogin is disabled.
+[iOS 2026.11 password login implementation](https://github.com/bitwarden/ios/blob/v2026.11.0-bwpm/BitwardenShared/Core/Auth/Services/AuthService.swift#L650-L664)
+
+The gate also verifies that every denied legacy route has its current
+replacement and that every compatibility exception remains marked obsolete
+upstream.
 
 `test:compat:bw:local` creates a temporary Wrangler persistence directory, applies every migration, generates independent temporary secrets and configuration, selects unused service and inspector ports, starts an HTTPS development Worker using a temporary certificate trusted explicitly by Node and the CLI, registers a disposable account with its temporary `BOOTSTRAP_SECRET`, runs the same extended official CLI compatibility suite, and removes the temporary state even when interrupted. It never modifies the normal `.wrangler/state` database. The suite exercises all personal item types, lifecycle transitions, two-way sync, attachments, password-protected text and file Sends (including rejection without a password), and lock/unlock behavior.
 

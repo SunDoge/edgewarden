@@ -35,6 +35,8 @@
     form = $bindable(),
     isCreating,
     isEditing,
+    saving,
+    restrictFields = false,
     folders,
     organizations,
     collections,
@@ -45,6 +47,8 @@
     form: VaultEditorForm;
     isCreating: boolean;
     isEditing: boolean;
+    saving: boolean;
+    restrictFields?: boolean;
     folders: FolderOption[];
     organizations: OrganizationOption[];
     collections: CollectionOption[];
@@ -112,17 +116,17 @@
   }
 </script>
 
-<div class="flex flex-col gap-6">
+<div class="flex flex-col gap-6" aria-busy={saving}>
   <div class="flex items-center justify-between">
     <h3 class="text-lg font-semibold text-foreground">
       {isCreating ? m.ui_new_item() : m.ui_edit_item()}
     </h3>
-    <Button variant="ghost" size="sm" onclick={onCancel}>{m.login_cancel()}</Button>
+    <Button variant="ghost" size="sm" onclick={onCancel} disabled={saving}>{m.login_cancel()}</Button>
   </div>
 
   <Separator />
 
-  <Field.Group>
+  <Field.Group inert={saving}>
     {#if isCreating}
       <Field.Field
         ><Field.Label>{m.ui_item_type()}</Field.Label><Select.Root
@@ -192,7 +196,7 @@
             <Field.Field orientation="horizontal" data-disabled={Boolean(collection.readOnly)}
               ><Checkbox
                 checked={form.collectionIds.includes(collection.id)}
-                disabled={Boolean(collection.readOnly)}
+                disabled={restrictFields || Boolean(collection.readOnly)}
                 onCheckedChange={(checked) => toggleCollection(collection.id, checked)}
               /><Field.Label
                 >{collection.name}{collection.readOnly ? m.ui_read_only_2() : ""}</Field.Label
@@ -229,7 +233,18 @@
       ></Field.Field
     >
 
-    {#if form.type === CipherType.Login}
+    {#if !restrictFields}
+      <Field.Field orientation="horizontal">
+        <Checkbox id="item-reprompt" bind:checked={form.reprompt} />
+        <Field.Label for="item-reprompt">{m.ui_reprompt_setting()}</Field.Label>
+      </Field.Field>
+    {/if}
+
+    {#if restrictFields}
+      <Field.Description>{m.ui_hidden_organization_fields_preserved()}</Field.Description>
+    {/if}
+
+    {#if !restrictFields && form.type === CipherType.Login}
       <Field.FieldSet class="border-t pt-4"
         ><Field.FieldLegend>{m.ui_login_details()}</Field.FieldLegend><Field.FieldGroup>
           <Field.Field
@@ -311,7 +326,7 @@
       >
     {/if}
 
-    {#if form.type === CipherType.Card}
+    {#if !restrictFields && form.type === CipherType.Card}
       <Field.FieldSet class="border-t pt-4"
         ><Field.FieldLegend>{m.ui_card()}</Field.FieldLegend><Field.FieldGroup
           ><Field.Field
@@ -329,7 +344,7 @@
       >
     {/if}
 
-    {#if form.type >= CipherType.SshKey}
+    {#if !restrictFields && form.type >= CipherType.SshKey}
       <Field.Field class="border-t pt-4"
         ><Field.Label>{m.ui_type_specific_data_json()}</Field.Label><Textarea
           bind:value={form.extraData}
@@ -341,6 +356,7 @@
       >
     {/if}
 
+    {#if !restrictFields}
     <div class="flex flex-col gap-3 border-t pt-4">
       <div class="flex items-center justify-between">
         <Field.Label>{m.ui_custom_fields()}</Field.Label><Button
@@ -385,7 +401,9 @@
       {/each}
     </div>
 
-    {#if form.type === CipherType.Identity}
+    {/if}
+
+    {#if !restrictFields && form.type === CipherType.Identity}
       <Field.FieldSet class="border-t pt-4"
         ><Field.FieldLegend>{m.ui_identity()}</Field.FieldLegend><Field.FieldGroup
           ><div class="grid grid-cols-2 gap-2">
@@ -421,7 +439,7 @@
   </Field.Group>
 
   <div class="flex gap-2 pt-2">
-    <Button onclick={onSave} class="flex-1">{m.ui_save()}</Button>
-    {#if isEditing}<Button onclick={onDelete} variant="destructive">{m.ui_delete()}</Button>{/if}
+    <Button onclick={onSave} class="flex-1" disabled={saving}>{saving ? m.ui_saving() : m.ui_save()}</Button>
+    {#if isEditing}<Button onclick={onDelete} variant="destructive" disabled={saving}>{m.ui_delete()}</Button>{/if}
   </div>
 </div>

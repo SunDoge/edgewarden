@@ -1,20 +1,52 @@
 import * as v from "valibot";
-import { NativeDateSchema } from "./dates";
+import { NativeDateSchema } from "./dates.ts";
 
 const LastKnownRevisionDateSchema = v.optional(
   // Normalize native-client dates before optimistic concurrency checks.
   NativeDateSchema,
 );
 
+/** V2 item contents arrive as an opaque, versioned envelope encoded in JSON. */
+export function isSealedCipherData(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 500_000) return false;
+  try {
+    const parsed = JSON.parse(value);
+    return (
+      parsed?.format_version === 1 &&
+      typeof parsed.wrapped_cek === "string" &&
+      parsed.wrapped_cek.length > 0 &&
+      typeof parsed.envelope === "string" &&
+      parsed.envelope.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+const encryptedContentsError =
+  "An encrypted name or a sealed item with a wrapped key is required";
+
+function hasCipherContents(cipher: {
+  name: string;
+  data?: string | null;
+  key?: string | null;
+}) {
+  return isSealedCipherData(cipher.data)
+    ? Boolean(cipher.key)
+    : cipher.name.length > 0;
+}
+
 const CipherEntries = {
   type: v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(8)),
-  name: v.pipe(v.string(), v.minLength(1)),
+  name: v.nullish(v.string(), ""),
+  data: v.nullish(v.string()),
   notes: v.optional(v.nullable(v.string())),
   folderId: v.optional(v.nullable(v.string())),
   organizationId: v.optional(v.nullable(v.string())),
   organizationID: v.optional(v.nullable(v.string())),
   collectionIds: v.optional(v.array(v.pipe(v.string(), v.minLength(1))), []),
   favorite: v.optional(v.boolean()),
+  archivedDate: v.optional(v.nullable(NativeDateSchema)),
   reprompt: v.optional(
     v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(1)),
   ),
@@ -33,6 +65,9 @@ const CipherEntries = {
     ),
   ),
   encryptedFor: v.optional(v.nullable(v.pipe(v.string(), v.uuid()))),
+  encryptedByKeyId: v.optional(
+    v.nullable(v.pipe(v.string(), v.toLowerCase(), v.regex(/^[0-9a-f]{32}$/))),
+  ),
   // Type-specific data — stored as opaque JSON, validated loosely
   login: v.optional(v.nullable(v.record(v.string(), v.unknown()))),
   card: v.optional(v.nullable(v.record(v.string(), v.unknown()))),
@@ -54,6 +89,25 @@ const CipherEntries = {
 
 export const CipherSchema = v.pipe(
   v.looseObject(CipherEntries),
+  v.check((cipher) => hasCipherContents(cipher), encryptedContentsError),
+  v.transform((cipher) => {
+    const { organizationID, ...rest } = cipher;
+    return {
+      ...rest,
+      organizationId:
+        rest.organizationId !== undefined
+          ? rest.organizationId
+          : (organizationID ?? undefined),
+    };
+  }),
+);
+
+export const CipherWithIdSchema = v.pipe(
+  v.looseObject({
+    ...CipherEntries,
+    id: v.pipe(v.string(), v.minLength(1), v.maxLength(100)),
+  }),
+  v.check((cipher) => hasCipherContents(cipher), encryptedContentsError),
   v.transform((cipher) => {
     const { organizationID, ...rest } = cipher;
     return {
@@ -78,6 +132,7 @@ const CipherForOrganizationSchema = v.pipe(
       organizationID: OrganizationIdSchema,
     }),
   ]),
+  v.check((cipher) => hasCipherContents(cipher), encryptedContentsError),
   // Swift preserves the `ID` acronym in its synthesized JSON key. ASP.NET's
   // case-insensitive binder treats it as OrganizationId; Valibot does not.
   v.transform((cipher) => {
@@ -241,13 +296,20 @@ export const CipherPurgeQuerySchema = v.object({
   organizationId: v.optional(v.pipe(v.string(), v.uuid())),
 });
 
+const CipherIdsSchema = v.array(v.pipe(v.string(), v.minLength(1)));
+
 export const BulkIdsSchema = v.object({
-  ids: v.pipe(v.array(v.pipe(v.string(), v.minLength(1))), v.minLength(1)),
+  ids: v.pipe(CipherIdsSchema, v.minLength(1)),
 });
+
+export const RestoreCiphersSchema = v.object({ ids: CipherIdsSchema });
 
 export const MoveCiphersSchema = v.object({
   ids: v.pipe(v.array(v.pipe(v.string(), v.minLength(1))), v.minLength(1)),
-  folderId: v.nullable(v.string()),
+  folderId: v.pipe(
+    v.nullish(v.string(), null),
+    v.transform((value) => value?.trim() || null),
+  ),
 });
 
 export const CipherImportSchema = v.object({
@@ -267,6 +329,7 @@ export const CipherImportSchema = v.object({
           ...CipherEntries,
           id: v.optional(v.nullable(v.string())),
         }),
+        v.check((cipher) => hasCipherContents(cipher), encryptedContentsError),
         // Imports use the same native cipher model as ordinary writes.
         v.transform((cipher) => {
           const { organizationID, ...rest } = cipher;

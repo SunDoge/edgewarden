@@ -7,6 +7,62 @@ import type {
   YubikeySettingsVerification,
 } from "./two-factor-types";
 
+export async function getEmailTwoFactorApi(secret: string): Promise<{
+  email: string | null;
+  enabled: boolean;
+  userVerificationToken: string;
+}> {
+  return (await rpcJson(
+    await rpc.api["two-factor"]["get-email"].$post({ json: { secret } }),
+  )) as {
+    email: string | null;
+    enabled: boolean;
+    userVerificationToken: string;
+  };
+}
+
+export async function sendEmailTwoFactorSetupApi(
+  email: string,
+  userVerificationToken: string,
+) {
+  rpcVoid(
+    await rpc.api["two-factor"]["send-email"].$post({
+      json: { email, userVerificationToken },
+    }),
+  );
+}
+
+export async function enableEmailTwoFactorApi(
+  email: string,
+  token: string,
+  userVerificationToken: string,
+): Promise<{ recoveryCode: string }> {
+  return (await rpcJson(
+    await rpc.api["two-factor"].email.$put({
+      json: { email, token, userVerificationToken },
+    }),
+  )) as { recoveryCode: string };
+}
+
+export async function disableEmailTwoFactorApi(userVerificationToken: string) {
+  rpcVoid(
+    await rpc.api["two-factor"].email.$delete({
+      json: { userVerificationToken },
+    }),
+  );
+}
+
+export async function setNewDeviceVerificationApi(
+  verifyDevices: boolean,
+  secret: string,
+) {
+  rpcVoid(
+    await rpc.api.accounts["verify-devices"].$put({
+      json: { verifyDevices, secret },
+    }),
+  );
+}
+
 export async function getTwoFactorPasskeysApi(
   masterPasswordHash: string,
 ): Promise<TwoFactorPasskeyVerification> {

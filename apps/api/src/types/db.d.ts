@@ -10,6 +10,33 @@ export type Generated<T> =
     ? ColumnType<S, I | undefined, U>
     : ColumnType<T, T | undefined, T>;
 
+export interface AccountActionOtps {
+  attempts: Generated<number>;
+  expires_at: number;
+  proof: string;
+  resend_at: number;
+  security_stamp: string;
+  user_id: string;
+}
+
+export interface AccountEmailChallenges {
+  attempts: Generated<number>;
+  expires_at: number;
+  proof: string;
+  purpose: string;
+  recipient: string;
+  resend_at: number;
+  security_stamp: string;
+  user_id: string;
+}
+
+export interface AccountKeyWriteGuard {
+  expected_key_id: string | null;
+  expected_rotation_id: string | null;
+  expected_stamp: string | null;
+  user_id: string;
+}
+
 export interface AttachmentDownloadTokens {
   expires_at: number;
   jti: string;
@@ -30,12 +57,16 @@ export interface Attachments {
 
 export interface AttachmentUploads {
   cipher_id: string;
+  cipher_revision: number | null;
   created_at: number;
   expires_at: number;
   file_name: string;
   id: string;
   key: string;
+  organization_admin: Generated<number>;
+  security_stamp: string | null;
   size: number;
+  uploader_id: string | null;
 }
 
 export interface AuditLogs {
@@ -129,6 +160,7 @@ export interface CollectionMembers {
 
 export interface Collections {
   created_at: number;
+  external_id: string | null;
   id: string;
   mutation_token: string | null;
   name: string;
@@ -184,9 +216,23 @@ export interface EmergencyAccess {
   id: string;
   key_encrypted: string | null;
   recovery_initiated_at: number | null;
+  recovery_reminded_at: number | null;
   status: number;
   type: number;
   updated_at: number;
+  wait_time_days: number;
+}
+
+export interface EmergencyAccessInvitations {
+  code: string;
+  created_at: number;
+  email: string;
+  expires_at: number;
+  grantor_id: string;
+  id: string;
+  recipient_id: string | null;
+  sent_at: number;
+  type: number;
   wait_time_days: number;
 }
 
@@ -219,6 +265,25 @@ export interface LoginAttempts {
   window_started_at: number;
 }
 
+export interface LoginEmailCodes {
+  attempts: Generated<number>;
+  expires_at: number;
+  proof: string;
+  purpose: string;
+  recipient: string;
+  resend_at: number;
+  scope: string;
+  security_stamp: string;
+  user_id: string;
+}
+
+export interface OrganizationInvitations {
+  code: string;
+  created_at: number;
+  expires_at: number;
+  member_id: string;
+}
+
 export interface Organizations {
   created_at: number;
   deletion_requested_at: number | null;
@@ -238,6 +303,7 @@ export interface OrgMembers {
   key: string | null;
   mutation_token: string | null;
   org_id: string;
+  prior_active_status: string | null;
   role: Generated<string>;
   status: Generated<string>;
   updated_at: number;
@@ -252,12 +318,25 @@ export interface RefreshTokens {
   user_id: string;
 }
 
+export interface SendRecipientCodes {
+  access_policy_version: Generated<number>;
+  attempts: Generated<number>;
+  expires_at: number;
+  proof: string;
+  recipient: string;
+  resend_at: number;
+  send_id: string;
+  used: Generated<number>;
+}
+
 export interface Sends {
   access_count: Generated<number>;
+  access_policy_version: Generated<number>;
   auth_type: Generated<number>;
   created_at: number;
   data: string;
   deletion_date: number;
+  deletion_synced_at: number | null;
   disabled: Generated<number>;
   emails: string | null;
   expiration_date: number | null;
@@ -265,6 +344,7 @@ export interface Sends {
   id: string;
   key: string;
   max_access_count: number | null;
+  max_access_count_override: number | null;
   name: string;
   notes: string | null;
   org_id: string | null;
@@ -285,12 +365,15 @@ export interface UserRevisions {
 }
 
 export interface Users {
+  account_key_rotation_id: string | null;
   api_key_encrypted: string | null;
   api_key_hash: string | null;
+  avatar_color: string | null;
   created_at: number;
   deleted_email: string | null;
   deletion_requested_at: number | null;
   email: string;
+  email_verified: Generated<number>;
   id: string;
   kdf_iterations: number;
   kdf_memory: number | null;
@@ -307,14 +390,18 @@ export interface Users {
   security_stamp: string;
   security_state: string | null;
   security_version: number | null;
+  signature_algorithm: string | null;
   signed_public_key: string | null;
   status: Generated<string>;
   totp_recovery_code: string | null;
   totp_secret: string | null;
+  two_factor_email: string | null;
   updated_at: number;
   user_key_id: string | null;
   v2_upgrade_token: string | null;
   verify_devices: Generated<number>;
+  verifying_key: string | null;
+  wrapped_signing_key: string | null;
   yubikey_config: Generated<string>;
 }
 
@@ -349,6 +436,9 @@ export interface WebauthnCredentials {
 }
 
 export interface DB {
+  account_action_otps: AccountActionOtps;
+  account_email_challenges: AccountEmailChallenges;
+  account_key_write_guard: AccountKeyWriteGuard;
   attachment_download_tokens: AttachmentDownloadTokens;
   attachment_uploads: AttachmentUploads;
   attachments: Attachments;
@@ -365,12 +455,16 @@ export interface DB {
   devices: Devices;
   domain_settings: DomainSettings;
   emergency_access: EmergencyAccess;
+  emergency_access_invitations: EmergencyAccessInvitations;
   folders: Folders;
   invites: Invites;
   login_attempts: LoginAttempts;
+  login_email_codes: LoginEmailCodes;
   org_members: OrgMembers;
+  organization_invitations: OrganizationInvitations;
   organizations: Organizations;
   refresh_tokens: RefreshTokens;
+  send_recipient_codes: SendRecipientCodes;
   sends: Sends;
   user_revisions: UserRevisions;
   users: Users;

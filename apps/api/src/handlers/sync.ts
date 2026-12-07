@@ -19,6 +19,7 @@ import {
   buildDomainsResponse,
   parseStoredDomainSettings,
 } from "../services/domain-rules";
+import { collectionDetailsToResponse } from "../services/organizations/collection-presentation";
 import {
   organizationRoleType,
   profileOrganizationToResponse,
@@ -26,7 +27,7 @@ import {
 import { sendToResponse } from "../services/sends/presentation";
 import type { Folders } from "../types/db";
 import { buildWebAuthnPrfOption } from "../utils/account-passkeys";
-import { now, toIso } from "../utils/time";
+import { accountRevisionMillis, now, toIso } from "../utils/time";
 import {
   buildAccountKeys,
   buildUserDecryptionCompat,
@@ -126,7 +127,6 @@ async function buildSyncPayload(
       "access.collection_id",
       "access.read_only",
       "access.hide_passwords",
-      "access.manage",
     ])
     .where("member.user_id", "=", userId)
     .where("member.status", "=", "confirmed")
@@ -226,6 +226,9 @@ async function buildSyncPayload(
   );
   const sends = core.sends.rows;
   const organizationRows = core.organizations.rows;
+  const membershipsByOrganization = new Map(
+    organizationRows.map((row) => [row.org_id, row]),
+  );
   const organizationIds = organizationRows.map((row) => row.org_id);
   const allAccessOrgIds = organizationRows
     .filter((row) => row.access_all === 1)
@@ -362,13 +365,15 @@ async function buildSyncPayload(
     id: user.id,
     name: user.name,
     email: user.email,
-    emailVerified: true,
+    emailVerified: user.email_verified === 1,
+    masterPasswordSalt: user.master_password_salt ?? user.email,
     premium: true,
     premiumFromOrganization: false,
     masterPasswordHint: user.master_password_hint,
     culture: "en-US",
     twoFactorEnabled:
       !!user.totp_secret ||
+      !!user.two_factor_email ||
       hasTwoFactorPasskey ||
       userYubicoPublicIds(user as any).length > 0,
     key: user.key,
@@ -378,7 +383,7 @@ async function buildSyncPayload(
     securityStamp: user.security_stamp,
     forcePasswordReset: false,
     usesKeyConnector: false,
-    avatarColor: null,
+    avatarColor: user.avatar_color,
     creationDate: toIso(user.created_at),
     verifyDevices: user.verify_devices === 1,
     kdf: user.kdf_type,
@@ -412,6 +417,7 @@ async function buildSyncPayload(
         equivalentDomains,
         customEquivalentDomains,
         excludedGlobalEquivalentDomains,
+        { omitExcludedGlobals: true, expandCustomDomains: true },
       );
 
   telemetry.currentStage = "presentation";
@@ -420,21 +426,14 @@ async function buildSyncPayload(
     profile,
     folders: folders.map(folderToResponse),
     collections: visibleCollections.map((collection) => {
-      const access = restrictedAccessByCollection.get(collection.id);
-      return {
-        id: collection.id,
-        organizationId: collection.org_id,
-        name: collection.name,
-        externalId: null,
-        type: 0,
-        defaultUserCollectionEmail: null,
-        readOnly: Boolean(access?.read_only),
-        hidePasswords: Boolean(access?.hide_passwords),
-        manage: Boolean(access?.manage),
-        creationDate: toIso(collection.created_at),
-        revisionDate: toIso(collection.updated_at),
-        object: "collectionDetails",
-      };
+      const membership = membershipsByOrganization.get(collection.org_id);
+      if (!membership)
+        throw new Error("Missing membership for a synced collection");
+      return collectionDetailsToResponse(
+        collection,
+        membership,
+        restrictedAccessByCollection.get(collection.id),
+      );
     }),
     ciphers: allCiphers.map((cipher) => {
       const collectionIds =
@@ -453,10 +452,12 @@ async function buildSyncPayload(
         {
           edit:
             hasUnrestrictedAccess ||
-            restrictedAccess.some((access) => access?.read_only !== 1),
+            restrictedAccess.some((access) => access && access.read_only !== 1),
           viewPassword:
             hasUnrestrictedAccess ||
-            restrictedAccess.some((access) => access?.hide_passwords !== 1),
+            restrictedAccess.some(
+              (access) => access && access.hide_passwords !== 1,
+            ),
         },
         "cipher",
       );
@@ -544,7 +545,9 @@ export const sync = factory.createHandlers(async (c) => {
     const responseStartedAt = performance.now();
     telemetry.currentStage = "response";
     const response = c.json(snapshot.payload, 200, {
-      "X-Edgewarden-Vault-Revision": String(snapshot.revision * 1000),
+      "X-Edgewarden-Vault-Revision": String(
+        accountRevisionMillis(snapshot.revision),
+      ),
     });
     telemetry.durationsMs.response = Number(
       (performance.now() - responseStartedAt).toFixed(1),

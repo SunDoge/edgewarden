@@ -37,7 +37,11 @@ describe("scheduled task result summaries", () => {
       attachmentUploads: 0,
       authRequests: 0,
       loginAttempts: 0,
+      loginEmailCodes: 2,
+      accountActionOtps: 1,
       expiredInvites: 1,
+      emergencyAccessApprovals: 2,
+      emergencyAccessReminders: 1,
       purgedAttachments: 0,
       purgedCiphers: 0,
       purgedSends: 0,
@@ -48,7 +52,9 @@ describe("scheduled task result summaries", () => {
     const result = await runScheduledTasks(env);
     expect(result.status).toBe("ok");
     expect(result.message).toContain("成功 3 个");
-    expect(result.message).toContain("清理临时记录 3 条");
+    expect(result.message).toContain("清理临时记录 6 条");
+    expect(result.message).toContain("批准到期紧急访问 2 个");
+    expect(result.message).toContain("处理紧急访问提醒 1 条");
     expect(result.message).toContain("回收文件 2 个");
   });
   it("still throws failures after attempting maintenance", async () => {

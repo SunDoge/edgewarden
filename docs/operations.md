@@ -8,6 +8,11 @@
 4. Deploy normally. `pnpm deploy` resolves D1, validates the exact generated Wrangler configuration with a dry run, applies pending migrations, publishes only after they succeed, and waits for `/api/health` to report ready. `deploy:kv` does the same with the KV configuration. The health probe checks required secrets, the selected attachment backend, D1, and the newest schema contract. It retries briefly for edge propagation and fails the deployment command if the new release never becomes healthy.
 5. Run the compatibility smoke test and verify Web Vault login, sync, and attachment download.
 
+Bitwarden and Vaultwarden monitors can use `GET /alive`, `GET /api/alive`,
+or `GET /identity/alive`. These paths return the current UTC timestamp as a
+JSON string after checking the D1 connection. They also accept `HEAD`.
+Use `/api/health` for deployment readiness checks.
+
 After the first real deployment, never rewrite an applied migration. Add a new numbered migration, run `pnpm --filter @edgewarden/api db:codegen` to regenerate `apps/api/src/types/db.d.ts`, and test both a fresh schema and an upgrade from the preceding release.
 
 Migrations run before the new Worker becomes active, so every migration must remain compatible with the currently deployed Worker. Use expand/backfill/contract across releases instead of dropping or renaming a live column in one release. `pnpm check` enforces ordered migration filenames and rejects common destructive SQL operations. Wrangler rolls back the failing migration itself and D1 Time Travel remains available for operator recovery, but neither replaces an application backup before a risky upgrade.
@@ -81,6 +86,11 @@ Keep `DATA_ENCRYPTION_SECRET` separately: portable backup settings may require i
 ## Scheduled maintenance
 
 Both production deployment variants use the account-level `cron-worker` dispatcher at minute 17 of every UTC hour (`17 * * * *`). They expose the private `ScheduledTasksService.runScheduledTasks` RPC entrypoint and install no dedicated Cron Trigger (`triggers.crons` is empty). Deploy this entrypoint before enabling its Service Binding in cron-worker; when migrating an account with no free trigger slots, deploy edgewarden first to free its old slot, then deploy cron-worker between hourly slots. The demo deployment retains its separate Cron Trigger. Backup schedules intentionally select a local hour rather than an exact minute; a `03:00` schedule runs during the local 03:00–03:59 hour, normally near `03:17`. The same invocation runs bounded housekeeping: expired sessions, challenges and download tokens are removed; old login/auth-request records are pruned; expired invitations are closed; and orphaned unpublished, replaced, or failed-restore blobs are retried from the GC queue. User-facing deletion creates a D1 tombstone and immediately hides the entity from normal API and sync results. Account deletion also bans login and revokes refresh tokens immediately; organization deletion immediately hides membership and vault access. Scheduled housekeeping never physically deletes a published vault entity or its blob.
+
+Each maintenance run processes up to 250 expired trash entries and 250 Sends
+that reached their deletion date. It advances affected vault revisions so
+clients can remove the entries at their next automatic sync. A backlog carries
+over to the next run.
 
 Deleted accounts are excluded from the administrator's user list. Their original
 email is retained as `deleted_email`, while the unique login address is replaced

@@ -140,15 +140,25 @@ describe("jwt utils", () => {
   });
 
   describe("attachmentUploadToken", () => {
-    test("binds an upload URL to the user, cipher and attachment", async () => {
+    test("binds an upload URL to the issuing session, cipher and attachment", async () => {
       const token = await createAttachmentUploadToken(
-        "user-id",
+        {
+          sub: "user-id",
+          sstamp: "account-stamp",
+          did: "device-id",
+          dstamp: "device-stamp",
+        },
         "cipher-id",
         "attachment-id",
         { fileName: "encrypted-name", key: "encrypted-key", fileSize: 42 },
         secret,
       );
       const verified = await verifyAttachmentUploadToken(token, secret);
+      assert.equal(verified?.securityStamp, "account-stamp");
+      assert.deepEqual(verified?.device, {
+        identifier: "device-id",
+        stamp: "device-stamp",
+      });
       assert.deepEqual(
         verified && [
           verified.userId,
@@ -173,7 +183,7 @@ describe("jwt utils", () => {
 
     test("rejects a token signed by another server", async () => {
       const token = await createAttachmentUploadToken(
-        "user-id",
+        { sub: "user-id", sstamp: "account-stamp" },
         "cipher-id",
         "attachment-id",
         { fileName: "encrypted-name", key: "encrypted-key", fileSize: 42 },
@@ -192,7 +202,12 @@ describe("jwt utils", () => {
   describe("attachmentDownloadToken", () => {
     test("binds a download URL to one stored attachment object", async () => {
       const token = await createAttachmentDownloadToken(
-        "user-id",
+        {
+          sub: "user-id",
+          sstamp: "account-stamp",
+          did: "device-id",
+          dstamp: "device-stamp",
+        },
         "cipher-id",
         "attachment-id",
         "attachments/cipher-id/attachment-id.version.bin",
@@ -205,6 +220,8 @@ describe("jwt utils", () => {
           verified.cipherId,
           verified.attachmentId,
           verified.storageKey,
+          verified.securityStamp,
+          verified.device,
           verified.typ,
         ],
         [
@@ -212,14 +229,31 @@ describe("jwt utils", () => {
           "cipher-id",
           "attachment-id",
           "attachments/cipher-id/attachment-id.version.bin",
+          "account-stamp",
+          { identifier: "device-id", stamp: "device-stamp" },
           "attachment_download",
         ],
       );
     });
 
+    test("rejects a previous download ticket without an account stamp", async () => {
+      const token = await sign(
+        {
+          userId: "user-id",
+          cipherId: "cipher-id",
+          attachmentId: "attachment-id",
+          storageKey: "attachments/cipher-id/attachment-id.version.bin",
+          typ: "attachment_download",
+          exp: Math.floor(Date.now() / 1000) + 60,
+        },
+        await deriveJwtPurposeSecret(secret, "attachment-download"),
+      );
+      assert.equal(await verifyAttachmentDownloadToken(token, secret), null);
+    });
+
     test("rejects a token signed for another purpose", async () => {
       const uploadToken = await createAttachmentUploadToken(
-        "user-id",
+        { sub: "user-id", sstamp: "account-stamp" },
         "cipher-id",
         "attachment-id",
         { fileName: "name", key: "key", fileSize: 1 },

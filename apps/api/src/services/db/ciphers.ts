@@ -7,16 +7,16 @@ export type CipherView = Selectable<Ciphers>;
 
 export type CipherViewRow = Selectable<Ciphers> & {
   view_folder_id: string | null;
-  view_favorite: number;
+  view_favorite: number | null;
   view_archived_at: number | null;
 };
 
-function toCipherView(row: CipherViewRow): CipherView {
+export function toCipherView(row: CipherViewRow): CipherView {
   const { view_folder_id, view_favorite, view_archived_at, ...cipher } = row;
   return {
     ...cipher,
     folder_id: cipher.org_id ? view_folder_id : cipher.folder_id,
-    favorite: cipher.org_id ? view_favorite : cipher.favorite,
+    favorite: cipher.org_id ? (view_favorite ?? 0) : cipher.favorite,
     archived_at: cipher.org_id ? view_archived_at : cipher.archived_at,
   };
 }
@@ -25,7 +25,7 @@ export function mapCipherViewRows(rows: CipherViewRow[]): CipherView[] {
   return rows.map(toCipherView);
 }
 
-function selectCipherView(db: Kysely<DB>, userId: string) {
+export function selectCipherView(db: Kysely<DB>, userId: string) {
   return db
     .selectFrom("ciphers")
     .leftJoin("cipher_user_settings as view", (join) =>

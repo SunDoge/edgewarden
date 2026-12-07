@@ -11,4 +11,5 @@ export const UpdatePushRelaySettingsSchema = v.object({
 
 export const TestPushRelaySettingsSchema = v.object({
   masterPasswordHash: v.pipe(v.string(), v.minLength(1)),
+  storedOnly: v.optional(v.boolean(), false),
 });

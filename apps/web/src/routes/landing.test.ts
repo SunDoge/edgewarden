@@ -44,6 +44,18 @@ test("shows a Send link error for an incomplete official fragment", async () => 
 });
 afterEach(() => vi.unstubAllGlobals());
 
+test("opens two-step login recovery from the official mobile link", async () => {
+  history.replaceState({}, "", "/#/recover-2fa");
+  renderComponent(Page, {});
+  await waitFor(() =>
+    expect(mocks.goto).toHaveBeenCalledWith("/recover-2fa", {
+      replaceState: true,
+    }),
+  );
+  expect(mocks.settings).not.toHaveBeenCalled();
+  expect(mocks.restore).not.toHaveBeenCalled();
+});
+
 test("shows the Demo landing without restoring or navigating an existing session", async () => {
   mocks.loggedIn.mockReturnValue(true);
   const { user } = renderComponent(Page, {});

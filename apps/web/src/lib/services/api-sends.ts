@@ -6,6 +6,7 @@ import type {
   OwnedSend,
   PublicSend,
   SendMutationPayload,
+  SendUpdatePayload,
 } from "./send-types";
 
 type CreateFileSendPayload = InferRequestType<
@@ -14,11 +15,6 @@ type CreateFileSendPayload = InferRequestType<
 type UpdateSendPayload = InferRequestType<
   (typeof rpc.api.sends)[":id"]["$put"]
 >["json"];
-
-export async function fetchSendsApi(): Promise<{ data: OwnedSend[] }> {
-  const response = await rpc.api.sends.$get();
-  return (await rpcJson(response)) as { data: OwnedSend[] };
-}
 
 export async function fetchSendApi(id: string): Promise<OwnedSend> {
   return rpcJson(
@@ -47,7 +43,7 @@ export async function createFileSendApi(payload: SendMutationPayload) {
 /**
  * 13. Update a send
  */
-export async function updateSendApi(id: string, payload: SendMutationPayload) {
+export async function updateSendApi(id: string, payload: SendUpdatePayload) {
   const response = await rpc.api.sends[":id"].$put({
     param: { id },
     json: payload as UpdateSendPayload,
@@ -66,20 +62,21 @@ export async function deleteSendsApi(ids: string[]): Promise<void> {
   rpcVoid(await rpc.api.edgewarden.sends.delete.$post({ json: { ids } }));
 }
 
-/**
- * 15. Remove send password
- */
-export async function removeSendPasswordApi(id: string) {
-  const response = await rpc.api.sends[":id"]["remove-password"].$put({
-    param: { id },
-  });
-  return (await rpcJson(response)) as OwnedSend;
-}
-
 export class SendPasswordChallenge extends ApiError {
   constructor(message: string, payload: unknown) {
     super(message, 401, payload);
     this.name = "SendPasswordChallenge";
+  }
+}
+
+export class SendEmailChallenge extends ApiError {
+  constructor(
+    public readonly requiresCode: boolean,
+    message: string,
+    payload: unknown,
+  ) {
+    super(message, 400, payload);
+    this.name = "SendEmailChallenge";
   }
 }
 
@@ -88,7 +85,7 @@ export class SendPasswordChallenge extends ApiError {
  */
 export async function accessSendPublicApi(
   accessId: string,
-  payload?: { passwordHash?: string },
+  payload?: { passwordHash?: string; email?: string; otp?: string },
 ): Promise<{ send: PublicSend; accessToken: string }> {
   const tokenResponse = await fetch("/identity/connect/token", {
     method: "POST",
@@ -101,6 +98,8 @@ export async function accessSendPublicApi(
       ...(payload?.passwordHash
         ? { password_hash_b64: payload.passwordHash }
         : {}),
+      ...(payload?.email ? { email: payload.email } : {}),
+      ...(payload?.otp ? { otp: payload.otp } : {}),
     }),
   });
   const tokenPayload = (await tokenResponse.json().catch(() => null)) as {
@@ -117,6 +116,13 @@ export async function accessSendPublicApi(
       code === "password_hash_b64_invalid"
     ) {
       throw new SendPasswordChallenge(message, tokenPayload);
+    }
+    if (code === "email_required" || code === "email_and_otp_required") {
+      throw new SendEmailChallenge(
+        code === "email_and_otp_required",
+        message,
+        tokenPayload,
+      );
     }
     throw new ApiError(
       code === "send_id_invalid"

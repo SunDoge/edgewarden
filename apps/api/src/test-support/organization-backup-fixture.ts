@@ -87,11 +87,12 @@ export async function createOrganizationBackupFixture(options: {
     .run();
   await options.database
     .prepare(
-      "UPDATE users SET api_key_hash = ?, api_key_encrypted = ? WHERE id = ?",
+      "UPDATE users SET api_key_hash = ?, api_key_encrypted = ?, avatar_color = ? WHERE id = ?",
     )
     .bind(
       "fixture-api-key-hash",
       JSON.stringify({ v: 1, iv: "fixture-iv", data: "fixture-data" }),
+      "#3A7FCD",
       account.userId,
     )
     .run();

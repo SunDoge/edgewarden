@@ -34,7 +34,8 @@ export default defineConfig({
           "img-src": ["self", "data:", "blob:"],
           "manifest-src": ["self"],
           "object-src": ["none"],
-          "script-src": ["self", "https://challenges.cloudflare.com"],
+          // The local Argon2id implementation compiles WebAssembly in the browser.
+          "script-src": ["self", "wasm-unsafe-eval", "https://challenges.cloudflare.com"],
           "script-src-attr": ["none"],
           "style-src": ["self", "unsafe-inline"],
           "worker-src": ["self", "blob:"],

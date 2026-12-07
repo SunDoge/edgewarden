@@ -20,4 +20,5 @@ export {
   CipherShareSchema,
   type MoveCiphersInput,
   MoveCiphersSchema,
+  RestoreCiphersSchema,
 } from "@edgewarden/shared";

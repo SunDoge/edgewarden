@@ -1,23 +1,29 @@
 import { vValidator } from "@hono/valibot-validator";
-import { sql } from "kysely";
+import { type Kysely, sql } from "kysely";
 import * as v from "valibot";
 import { factory } from "../http/factory";
+import { redactedValidationHook } from "../middleware/validation";
+import { AccountActionVerificationSchema } from "../schemas/accounts";
 import {
   CreateOrganizationSchema,
-  DeleteOrganizationSchema,
   UpdateOrganizationSchema,
 } from "../schemas/organizations";
+import { verifyAccountActionSecret } from "../services/account-action-verification";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
-import { verifyPassword } from "../services/auth";
+import { sessionIdentityQuery } from "../services/auth";
 import {
   conditionalOrganizationRevisionQuery,
   executeBatch,
+  isRevisionGuardFailure,
   revisionQuery,
 } from "../services/db/batch";
 import { organizationAdminToResponse } from "../services/organizations/admin-presentation";
+import { scheduleOrganizationPushRegistrationSync } from "../services/organizations/notifications";
 import { profileOrganizationToResponse } from "../services/organizations/profile-presentation";
+import type { DB } from "../types/db";
 import { errorResponse } from "../utils/response";
 import { now } from "../utils/time";
+import { confirmedOrganizationActor } from "./organization-members";
 
 interface OrganizationResponseSource {
   id?: string;
@@ -79,15 +85,27 @@ export const getOrganizationPublicKey = factory.createHandlers(
   },
 );
 
+const publicKeyUser = vValidator(
+  "param",
+  v.object({ userId: v.pipe(v.string(), v.uuid()) }),
+);
+
+function activeUserForPublicKey(db: Kysely<DB>, userId: string) {
+  return db
+    .selectFrom("users")
+    .where("id", "=", userId)
+    .where("status", "=", "active")
+    .where("deletion_requested_at", "is", null);
+}
+
 export const getUserPublicKey = factory.createHandlers(
-  vValidator("param", v.object({ userId: v.pipe(v.string(), v.uuid()) })),
+  publicKeyUser,
   async (c) => {
-    const user = await c
-      .get("db")
-      .selectFrom("users")
+    const user = await activeUserForPublicKey(
+      c.get("db"),
+      c.req.valid("param").userId,
+    )
       .select(["id", "public_key"])
-      .where("id", "=", c.req.valid("param").userId)
-      .where("status", "=", "active")
       .executeTakeFirst();
     if (!user?.public_key)
       return errorResponse("User public key not found", 404);
@@ -95,6 +113,26 @@ export const getUserPublicKey = factory.createHandlers(
       userId: user.id,
       publicKey: user.public_key,
       object: "userKey",
+    });
+  },
+);
+
+export const getUserPublicKeys = factory.createHandlers(
+  publicKeyUser,
+  async (c) => {
+    const user = await activeUserForPublicKey(
+      c.get("db"),
+      c.req.valid("param").userId,
+    )
+      .select(["public_key", "signed_public_key", "verifying_key"])
+      .executeTakeFirst();
+    if (!user?.public_key)
+      return errorResponse("User public keys not found", 404);
+    return c.json({
+      object: "publicKeys",
+      publicKey: user.public_key,
+      signedPublicKey: user.signed_public_key,
+      verifyingKey: user.verifying_key,
     });
   },
 );
@@ -141,7 +179,9 @@ export const createOrganization = factory.createHandlers(
     const memberId = crypto.randomUUID();
     const collectionId = crypto.randomUUID();
     const ts = now();
-    await executeBatch(c.get("dbDialect"), [
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+    const queries = [
+      revisionQuery(db, user.id, ts, sql<boolean>`EXISTS ${session}`),
       db.insertInto("organizations").values({
         id: orgId,
         name: body.name,
@@ -169,7 +209,6 @@ export const createOrganization = factory.createHandlers(
         created_at: ts,
         updated_at: ts,
       }),
-      revisionQuery(db, user.id, ts),
       auditEventInsertQuery(
         db,
         {
@@ -183,24 +222,32 @@ export const createOrganization = factory.createHandlers(
         sql<boolean>`EXISTS (SELECT 1 FROM organizations WHERE id = ${orgId})`,
         ts,
       ),
-    ]);
+    ];
+    try {
+      await executeBatch(c.get("dbDialect"), queries);
+    } catch (error) {
+      if (!isRevisionGuardFailure(error)) throw error;
+      return errorResponse("Session changed during organization creation", 409);
+    }
     const org = await db
       .selectFrom("organizations")
       .selectAll()
       .where("id", "=", orgId)
       .executeTakeFirstOrThrow();
-    return c.json(organizationAdminToResponse(org), 201);
+    scheduleOrganizationPushRegistrationSync(c, orgId, [user.id]);
+    return c.json(organizationAdminToResponse(org, true), 201);
   },
 );
 
 export const getOrganization = factory.createHandlers(async (c) => {
+  const member = c.get("orgMember");
   const org = await c
     .get("db")
     .selectFrom("organizations")
     .selectAll()
-    .where("id", "=", c.get("orgMember").org_id)
+    .where("id", "=", member.org_id)
     .executeTakeFirstOrThrow();
-  return c.json(organizationAdminToResponse(org));
+  return c.json(organizationAdminToResponse(org, member.access_all === 1));
 });
 
 export const updateOrganization = factory.createHandlers(
@@ -218,6 +265,11 @@ export const updateOrganization = factory.createHandlers(
     const ts = Math.max(now(), existing.updated_at + 1);
     const name = c.req.valid("json").name;
     const mutationToken = crypto.randomUUID();
+    const owner = confirmedOrganizationActor(c).where(
+      "current_actor.role",
+      "=",
+      "owner",
+    );
     const [updated] = await c.get("dbDialect").batch([
       db
         .updateTable("organizations")
@@ -225,20 +277,8 @@ export const updateOrganization = factory.createHandlers(
         .where("id", "=", member.org_id)
         .where("deletion_requested_at", "is", null)
         .where(sql<boolean>`deletion_token IS ${existing.deletion_token}`)
-        .where((eb) =>
-          eb.exists(
-            db
-              .selectFrom("org_members as current_owner")
-              .select("current_owner.id")
-              .where("current_owner.id", "=", member.id)
-              .where("current_owner.org_id", "=", member.org_id)
-              .where("current_owner.role", "=", "owner")
-              .where("current_owner.status", "=", "confirmed")
-              .where(
-                sql<boolean>`current_owner.mutation_token IS ${member.mutation_token}`,
-              ),
-          ),
-        ),
+        .where(({ exists }) => exists(owner))
+        .returning(["id", "name", "public_key", "private_key"]),
       conditionalOrganizationRevisionQuery(
         db,
         member.org_id,
@@ -246,40 +286,31 @@ export const updateOrganization = factory.createHandlers(
         ts,
       ),
     ]);
-    if (updated.numAffectedRows !== 1n)
-      return errorResponse("Organization changed during update", 409);
-    const org = await db
-      .selectFrom("organizations")
-      .selectAll()
-      .where("id", "=", member.org_id)
-      .executeTakeFirstOrThrow();
-    return c.json(organizationAdminToResponse(org));
+    const org = updated.rows[0];
+    if (!org) return errorResponse("Organization changed during update", 409);
+    return c.json(organizationAdminToResponse(org, member.access_all === 1));
   },
 );
 
 export const deleteOrganization = factory.createHandlers(
-  vValidator("json", DeleteOrganizationSchema),
+  vValidator("json", AccountActionVerificationSchema, redactedValidationHook),
   async (c) => {
     const user = c.get("user");
-    if (
-      !(await verifyPassword(
-        c.req.valid("json").masterPasswordHash,
-        user.master_password_hash,
-        user.email,
-      ))
-    ) {
-      return errorResponse("Master password verification failed", 400);
+    if (!(await verifyAccountActionSecret(c, c.req.valid("json")))) {
+      return errorResponse("User verification failed.", 400);
     }
-    const orgId = c.get("orgMember").org_id;
+    const member = c.get("orgMember");
+    const orgId = member.org_id;
     const db = c.get("db");
     const timestamp = now();
     const deletionToken = crypto.randomUUID();
-    const member = c.get("orgMember");
-    const existing = await db
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+    const activeOrganization = db
       .selectFrom("organizations")
-      .select("deletion_token")
       .where("id", "=", orgId)
-      .where("deletion_requested_at", "is", null)
+      .where("deletion_requested_at", "is", null);
+    const existing = await activeOrganization
+      .select("deletion_token")
       .executeTakeFirst();
     if (!existing) return new Response(null, { status: 204 });
     const ownsDeletion = db
@@ -287,7 +318,7 @@ export const deleteOrganization = factory.createHandlers(
       .select("id")
       .where("id", "=", orgId)
       .where("deletion_token", "=", deletionToken);
-    await c.get("dbDialect").batch([
+    const [deleted] = await c.get("dbDialect").batch([
       db
         .updateTable("organizations")
         .set({
@@ -298,6 +329,7 @@ export const deleteOrganization = factory.createHandlers(
         .where("id", "=", orgId)
         .where("deletion_requested_at", "is", null)
         .where(sql<boolean>`deletion_token IS ${existing.deletion_token}`)
+        .where(({ exists }) => exists(session))
         .where((eb) =>
           eb.exists(
             db
@@ -305,6 +337,7 @@ export const deleteOrganization = factory.createHandlers(
               .select("current_owner.id")
               .where("current_owner.id", "=", member.id)
               .where("current_owner.org_id", "=", orgId)
+              .where("current_owner.user_id", "=", user.id)
               .where("current_owner.role", "=", "owner")
               .where("current_owner.status", "=", "confirmed")
               .where(
@@ -349,6 +382,14 @@ export const deleteOrganization = factory.createHandlers(
         timestamp,
       ),
     ]);
+    if (deleted.numAffectedRows !== 1n) {
+      if (!(await session.executeTakeFirst()))
+        return errorResponse("Unauthorized", 401);
+      if (await activeOrganization.select("id").executeTakeFirst())
+        return errorResponse("Organization changed during deletion", 409);
+    } else {
+      scheduleOrganizationPushRegistrationSync(c, orgId);
+    }
     return new Response(null, { status: 204 });
   },
 );

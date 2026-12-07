@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { goto } from "$app/navigation";
+  import { goto, preloadCode } from "$app/navigation";
   import { page } from "$app/state";
   import { createRealtimeTicketApi, fetchRevisionDateApi } from "#lib/services/api-vault.ts";
   import { isLoggedIn } from "#lib/services/api-auth.ts";
+  import { getCurrentDeviceIdentifier } from "#lib/services/client-device.ts";
   import {
     applyVaultResourceUpdate,
     ensureVaultData,
@@ -76,6 +77,18 @@
 
   $effect(() => {
     if (!ready || !vault.isUnlocked) return;
+    // The inactivity timer can navigate here after connectivity is lost.
+    const prepareUnlock = () => {
+      if (navigator.onLine) void preloadCode("/vault/unlock").catch(() => {});
+    };
+    prepareUnlock();
+    window.addEventListener("online", prepareUnlock);
+    return () => window.removeEventListener("online", prepareUnlock);
+  });
+
+  $effect(() => {
+    if (!ready || !isLoggedIn()) return;
+    const unlocked = vault.isUnlocked;
     let realtimeCaughtUp = false;
     const watcher = new VaultRevisionWatcher({
       readRevision: fetchRevisionDateApi,
@@ -87,11 +100,22 @@
       },
     });
     const reconcile = async () => {
+      if (!unlocked) return;
       realtimeCaughtUp = await watcher.reconcile();
     };
     const realtime = new VaultRealtimeClient({
       getTicket: async () => (await createRealtimeTicketApi()).token,
+      deviceIdentifier: getCurrentDeviceIdentifier(),
+      onLogout: async () => {
+        watcher.stop();
+        try {
+          await logout();
+        } finally {
+          await goto("/login", { replaceState: true });
+        }
+      },
       onOpen: async () => {
+        if (!unlocked) return;
         realtimeCaughtUp = await watcher.reconcile(await getFullSyncRevision());
       },
       onRevision: reconcile,
@@ -111,6 +135,7 @@
         }
       },
       onAuthRequest: () => {
+        if (!unlocked) return;
         authRequestRefreshVersion += 1;
         showBrowserNotification(m.ui_new_device_login_request(), {
           body: m.ui_verify_the_fingerprint_phrase_and_device_information_before_approving(),
@@ -121,10 +146,12 @@
       },
     });
     const refreshWhenVisible = () => {
-      if (document.visibilityState === "visible") void watcher.check();
+      if (unlocked && document.visibilityState === "visible") void watcher.check();
     };
-    const refreshWhenOnline = () => void watcher.check();
-    watcher.start();
+    const refreshWhenOnline = () => {
+      if (unlocked) void watcher.check();
+    };
+    if (unlocked) watcher.start();
     realtime.start();
     document.addEventListener("visibilitychange", refreshWhenVisible);
     window.addEventListener("online", refreshWhenOnline);

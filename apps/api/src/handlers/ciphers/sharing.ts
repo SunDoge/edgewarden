@@ -1,10 +1,13 @@
-import type { CipherBulkShareInput } from "@edgewarden/shared";
+import {
+  type CipherBulkShareInput,
+  isSealedCipherData,
+} from "@edgewarden/shared";
 import { vValidator } from "@hono/valibot-validator";
-import { type RawBuilder, sql } from "kysely";
-import type { EdgewardenBatchQuery } from "../../services/db/d1-dialect";
+import { sql } from "kysely";
 import { factory } from "../../http/factory";
 import { redactedValidationHook } from "../../middleware/validation";
 import { CipherBulkShareSchema } from "../../schemas/ciphers";
+import { sessionIdentityQuery } from "../../services/auth";
 import {
   bulkCipherMutationClaimQuery,
   conditionalCipherRevisionQuery,
@@ -14,9 +17,9 @@ import {
 import { buildCipherData } from "../../services/ciphers/presentation";
 import { textColumnInJson } from "../../services/db/json-array";
 import { errorResponse } from "../../utils/response";
-import { now } from "../../utils/time";
-import { loadCipherResponse } from "./response";
-import { prepareCipherAttachmentMutation } from "../../services/ciphers/attachment-mutation";
+import { now, optionalIsoToUnix } from "../../utils/time";
+import { loadCipherResponses } from "./response";
+import { prepareCipherAttachmentMutations } from "../../services/ciphers/attachment-mutation";
 
 export const shareCiphers = factory.createHandlers(
   vValidator("json", CipherBulkShareSchema, redactedValidationHook),
@@ -29,7 +32,7 @@ export const shareCiphers = factory.createHandlers(
     const user = c.get("user");
     const access = await validateOrganizationCollections(
       db,
-      user.id,
+      user,
       organizationId,
       body.collectionIds,
     );
@@ -51,6 +54,7 @@ export const shareCiphers = factory.createHandlers(
     if (existing.length !== cipherIds.length)
       return errorResponse("Trying to share ciphers that you do not own", 400);
     const existingById = new Map(existing.map((cipher) => [cipher.id, cipher]));
+    const changes = [];
     for (const cipher of body.ciphers) {
       if (
         cipher.encryptedFor !== undefined &&
@@ -64,6 +68,14 @@ export const shareCiphers = factory.createHandlers(
       const current = existingById.get(cipher.id);
       if (!current) return errorResponse("Cipher not found", 409);
       if (
+        isSealedCipherData(JSON.parse(current.data).data) &&
+        !isSealedCipherData(cipher.data)
+      )
+        return errorResponse(
+          "This item requires a client that supports sealed items.",
+          422,
+        );
+      if (
         cipher.lastKnownRevisionDate &&
         Math.floor(Date.parse(cipher.lastKnownRevisionDate) / 1000) !==
           current.updated_at
@@ -72,51 +84,43 @@ export const shareCiphers = factory.createHandlers(
           "Cipher has been modified since it was last retrieved",
           409,
         );
+      changes.push({ cipher: current, body: cipher });
     }
 
     const firstCipher = existing.at(0);
     if (!firstCipher) return errorResponse("Cipher not found", 409);
     const timestamp = now();
     const mutationToken = crypto.randomUUID();
-    const attachmentMutations = new Map<
-      string,
-      { guard: RawBuilder<boolean>; queries: EdgewardenBatchQuery[] }
-    >();
-    for (const cipher of body.ciphers) {
-      const current = existingById.get(cipher.id)!;
-      const mutation = await prepareCipherAttachmentMutation(
-        db,
-        current,
-        cipher,
-        mutationToken,
-        true,
-      );
-      if ("error" in mutation) return errorResponse(mutation.error, 400);
-      attachmentMutations.set(cipher.id, mutation);
-    }
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+    const attachmentMutation = await prepareCipherAttachmentMutations(
+      db,
+      changes,
+      mutationToken,
+      true,
+    );
+    if ("error" in attachmentMutation)
+      return errorResponse(attachmentMutation.error, 400);
+    const committed = db
+      .selectFrom("ciphers")
+      .select("id")
+      .where(textColumnInJson("id", cipherIds))
+      .where("mutation_token", "=", mutationToken)
+      .where("org_id", "=", organizationId);
     // Ownership transfer must be atomic across the selected items. The first
     // statement claims the complete personal snapshot or none of it.
-    const [claimed] = await c.get("dbDialect").batch([
+    const [claimed, active] = await c.get("dbDialect").batch([
       bulkCipherMutationClaimQuery(db, existing, mutationToken, {
         userId: user.id,
-      }).where(
-        sql<boolean>`${sql.join(
-          [...attachmentMutations.values()].map((mutation) => mutation.guard),
-          sql` AND `,
-        )}`,
-      ),
-      ...body.ciphers.flatMap((cipher) => {
-        const current = existingById.get(cipher.id);
-        if (!current) return [];
-        const committed = db
-          .selectFrom("ciphers")
-          .select("id")
-          .where("id", "=", cipher.id)
-          .where("mutation_token", "=", mutationToken)
-          .where("org_id", "=", organizationId);
+      })
+        .where(({ exists }) => exists(session))
+        .where(access.writeGuard)
+        .where(attachmentMutation.guard),
+      session,
+      ...attachmentMutation.queries,
+      ...changes.flatMap(({ cipher: current, body: cipher }) => {
         const updatedAt = Math.max(timestamp, current.updated_at + 1);
+        const archivedAt = optionalIsoToUnix(cipher.archivedDate);
         return [
-          ...(attachmentMutations.get(cipher.id)?.queries ?? []),
           db
             .updateTable("ciphers")
             .set({
@@ -127,6 +131,7 @@ export const shareCiphers = factory.createHandlers(
               name: cipher.name,
               notes: cipher.notes ?? null,
               favorite: 0,
+              archived_at: null,
               reprompt: cipher.reprompt ?? 0,
               key: cipher.key ?? null,
               data: buildCipherData(cipher),
@@ -144,30 +149,20 @@ export const shareCiphers = factory.createHandlers(
             userId: user.id,
             folderId: cipher.folderId ?? null,
             favorite: cipher.favorite ? 1 : 0,
-            archivedAt: current.archived_at,
+            archivedAt:
+              archivedAt === undefined ? current.archived_at : archivedAt,
             updatedAt,
             committedMutationToken: mutationToken,
           }),
-          db
-            .deleteFrom("cipher_collections")
-            .where("cipher_id", "=", cipher.id)
-            .where(({ exists }) => exists(committed)),
-          ...body.collectionIds.map((collectionId) =>
-            db
-              .insertInto("cipher_collections")
-              .columns(["cipher_id", "collection_id", "org_id"])
-              .expression(
-                db
-                  .selectNoFrom([
-                    sql<string>`${cipher.id}`.as("cipher_id"),
-                    sql<string>`${collectionId}`.as("collection_id"),
-                    sql<string>`${organizationId}`.as("org_id"),
-                  ])
-                  .where(({ exists }) => exists(committed)),
-              ),
-          ),
         ];
       }),
+      db.deleteFrom("cipher_collections").where("cipher_id", "in", committed),
+      sql`
+        INSERT INTO cipher_collections (cipher_id, collection_id, org_id)
+        SELECT cipher.id, collection.value, ${organizationId}
+        FROM ${committed} cipher
+        CROSS JOIN json_each(${JSON.stringify(access.collectionIds)}) collection
+      `.compile(db),
       conditionalCipherRevisionQuery(
         db,
         firstCipher.id,
@@ -175,15 +170,20 @@ export const shareCiphers = factory.createHandlers(
         timestamp,
       ),
     ]);
+    if (!active.rows.length)
+      return errorResponse("Invalid or expired session", 401);
     if (claimed.numAffectedRows !== BigInt(existing.length))
       return errorResponse("Ciphers changed during sharing", 409);
+    c.set("organizationVaultMutation", organizationId);
 
-    const responses = [];
-    for (const cipher of body.ciphers) {
-      const response = await loadCipherResponse(c, cipher.id, access.member);
-      if (!response) return errorResponse("Cipher changed while sharing", 409);
-      responses.push(response);
-    }
-    return c.json({ data: responses, object: "list", continuationToken: null });
+    const responses = await loadCipherResponses(c, cipherIds, "cipherDetails");
+    const byId = new Map(responses.map((response) => [response.id, response]));
+    if (byId.size !== cipherIds.length)
+      return errorResponse("Cipher changed while sharing", 409);
+    return c.json({
+      data: cipherIds.map((id) => byId.get(id)!),
+      object: "list",
+      continuationToken: null,
+    });
   },
 );

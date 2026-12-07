@@ -3,17 +3,22 @@ import type { Context } from "hono";
 import { sql } from "kysely";
 import type { HonoEnv } from "../env";
 import { factory } from "../http/factory";
+import { AccountActionVerificationSchema } from "../schemas/accounts";
 import {
   DeleteYubicoKeysSchema,
   SaveYubicoConfigSchema,
   SaveYubicoKeysSchema,
-  SecretVerificationSchema,
 } from "../schemas/two-factor";
+import { verifyAccountActionSecret } from "../services/account-action-verification";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
-import { invalidateUserCache, verifyPassword } from "../services/auth";
+import {
+  invalidateUserCache,
+  sessionIdentityQuery,
+  verifyPassword,
+} from "../services/auth";
 import { encryptCredential } from "../services/credential-protection";
 import {
-  conditionalRefreshTokenDeletionQuery,
+  conditionalTwoFactorSessionCleanupQueries,
   conditionalUserRevisionQuery,
   conditionalYubikeyUpdateQuery,
 } from "../services/db/batch";
@@ -79,10 +84,10 @@ async function settingsDetails(c: Context<HonoEnv>) {
 }
 
 export const getYubikeySettings = factory.createHandlers(
-  vValidator("json", SecretVerificationSchema),
+  vValidator("json", AccountActionVerificationSchema),
   async (c) => {
-    if (!(await verified(c, c.req.valid("json").masterPasswordHash)))
-      return errorResponse("Master password verification failed", 400);
+    if (!(await verifyAccountActionSecret(c, c.req.valid("json"))))
+      return errorResponse("User verification failed.", 400);
     const user = c.get("user");
     return c.json(
       yubiKeyReadResponse(
@@ -129,6 +134,7 @@ export const saveYubikeys = factory.createHandlers(
     const db = c.get("db");
     const ts = now();
     const securityStamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const encryptedRecoveryCode =
       user.totp_recovery_code ??
       (await encryptCredential(
@@ -146,8 +152,9 @@ export const saveYubikeys = factory.createHandlers(
         encryptedRecoveryCode,
         securityStamp,
         ts,
+        sql<boolean>`EXISTS ${session}`,
       ),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(
         db,
@@ -194,6 +201,7 @@ export const disableYubikeys = factory.createHandlers(
       return new Response(null, { status: 204 });
     const ts = now();
     const securityStamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const [updated] = await c.get("dbDialect").batch([
       db
         .updateTable("users")
@@ -203,8 +211,9 @@ export const disableYubikeys = factory.createHandlers(
           updated_at: ts,
         })
         .where("id", "=", user.id)
+        .where(({ exists }) => exists(session))
         .where("yubikey_config", "=", user.yubikey_config),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(
         db,

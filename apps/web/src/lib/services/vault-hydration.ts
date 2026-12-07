@@ -6,16 +6,19 @@ import type {
   ProfileOrganizationResponse,
   SyncResponse,
 } from "@edgewarden/shared";
-import { decryptCipher } from "./cipher-crypto";
+import { openAccountPrivateKey } from "./account-key-rsa";
+import { decryptCipher, decryptSealedCipher } from "./cipher-crypto";
 import { decryptStr } from "./crypto";
+import { unwrapOrganizationKey } from "./organization-crypto";
 import {
-  importAccountPrivateKey,
-  unwrapOrganizationKey,
-} from "./organization-crypto";
-import { decryptOwnedSend, type DecryptedSend } from "./send-crypto";
+  decryptOwnedSend,
+  decryptOwnedSendWithSecret,
+  type DecryptedSend,
+} from "./send-crypto";
 import type { VaultSnapshot } from "./vault-db";
 import type { VaultCipher } from "./vault-types";
 import type { EncryptedOwnedSend } from "./send-types";
+import type { VaultSymmetricKey } from "./vault-v2-crypto";
 
 export interface VaultKeyPair {
   encKey: Uint8Array;
@@ -60,7 +63,7 @@ async function mapConcurrent<T, R>(
 }
 
 export function applyOrganizationAccess(
-  ciphers: CipherResponse[],
+  ciphers: Array<CipherResponse | VaultCipher>,
   collections: Array<{
     id: string;
     organizationId?: string;
@@ -78,30 +81,31 @@ export function applyOrganizationAccess(
       .map((id) => visible.get(id))
       .filter((collection) => collection !== undefined);
     const readOnly =
-      !ids.length ||
-      access.length !== ids.length ||
-      access.some((collection) => Boolean(collection.readOnly));
+      ("readOnly" in cipher && Boolean(cipher.readOnly)) ||
+      (typeof cipher.edit === "boolean"
+        ? !cipher.edit
+        : !ids.length ||
+          access.length !== ids.length ||
+          access.some((collection) => Boolean(collection.readOnly)));
     const hidePasswords =
-      access.length > 0 &&
-      access.every((collection) => Boolean(collection.hidePasswords));
+      typeof cipher.viewPassword === "boolean"
+        ? !cipher.viewPassword
+        : access.length > 0 &&
+          access.every((collection) => Boolean(collection.hidePasswords));
     return { ...cipher, readOnly, hidePasswords } as VaultCipher;
   });
 }
 
 async function unwrapOrganizationKeys(
   profile: SyncResponse["profile"],
-  userKeys: VaultKeyPair,
+  userKey: VaultSymmetricKey,
   warnings: string[],
 ): Promise<Map<string, VaultKeyPair>> {
   const keys = new Map<string, VaultKeyPair>();
   const organizations = profile.organizations ?? [];
   if (!organizations.length) return keys;
   if (!profile.privateKey) throw new Error("Account private key unavailable");
-  const privateKey = await importAccountPrivateKey(
-    profile.privateKey,
-    userKeys.encKey,
-    userKeys.macKey,
-  );
+  const privateKey = await openAccountPrivateKey(profile.privateKey, userKey);
   let failures = 0;
   for (const organization of organizations) {
     try {
@@ -129,25 +133,73 @@ async function unwrapOrganizationKeys(
   return keys;
 }
 
+export async function decryptVaultCipher(
+  cipher: CipherResponse,
+  key: VaultSymmetricKey,
+): Promise<VaultCipher> {
+  if (key.algorithm === "legacy")
+    return decryptCipher(cipher, key.encKey, key.macKey);
+  if (cipher.data != null) return decryptSealedCipher(cipher, key);
+  if (!cipher.key) throw new Error("Missing V2 item key");
+  const itemKey = await (await import("./vault-v2-crypto")).unwrapVaultKey(
+    cipher.key,
+    key,
+  );
+  if (itemKey.algorithm !== "legacy")
+    throw new Error("Unsupported field-level item key");
+  const opened = await decryptCipher(
+    { ...cipher, key: null },
+    itemKey.encKey,
+    itemKey.macKey,
+  );
+  return { ...opened, key: cipher.key };
+}
+
+export async function decryptVaultFolder(
+  folder: FolderResponse,
+  key: VaultSymmetricKey,
+): Promise<FolderResponse> {
+  const name =
+    key.algorithm === "legacy"
+      ? await decryptStr(folder.name, key.encKey, key.macKey)
+      : await (await import("./vault-v2-crypto")).decryptV2VaultText(
+          folder.name,
+          key,
+        );
+  return { ...folder, name };
+}
+
+export async function decryptVaultSend(
+  send: EncryptedOwnedSend,
+  key: VaultSymmetricKey,
+): Promise<DecryptedSend> {
+  if (key.algorithm === "legacy")
+    return decryptOwnedSend(send, key.encKey, key.macKey);
+  const secret = await (await import("./vault-v2-crypto")).decryptV2SendSecret(
+    send.key,
+    key,
+  );
+  return decryptOwnedSendWithSecret(send, secret);
+}
+
 export async function hydrateEncryptedVaultSnapshot(
   snapshot: Omit<VaultSnapshot, "accountId">,
-  userKeys: VaultKeyPair,
+  userKey: VaultSymmetricKey,
 ): Promise<HydratedVaultSnapshot> {
   const warnings: string[] = [];
   const organizationKeys = await unwrapOrganizationKeys(
     snapshot.profile,
-    userKeys,
+    userKey,
     warnings,
   );
 
   const cipherResults = await mapConcurrent(
     snapshot.ciphers,
     async (cipher) => {
-      const keys = cipher.organizationId
-        ? organizationKeys.get(cipher.organizationId)
-        : userKeys;
+      if (!cipher.organizationId) return decryptVaultCipher(cipher, userKey);
+      const keys = organizationKeys.get(cipher.organizationId);
       if (!keys) throw new Error("Organization key unavailable");
-      return decryptCipher(cipher, keys.encKey, keys.macKey);
+      return decryptVaultCipher(cipher, { algorithm: "legacy", ...keys });
     },
   );
   const ciphers: VaultCipher[] = [];
@@ -170,12 +222,8 @@ export async function hydrateEncryptedVaultSnapshot(
       ),
     );
 
-  const folderResults = await mapConcurrent(
-    snapshot.folders,
-    async (folder) => ({
-      ...folder,
-      name: await decryptStr(folder.name, userKeys.encKey, userKeys.macKey),
-    }),
+  const folderResults = await mapConcurrent(snapshot.folders, (folder) =>
+    decryptVaultFolder(folder, userKey),
   );
   const folders: FolderResponse[] = [];
   let folderFailures = 0;
@@ -221,11 +269,7 @@ export async function hydrateEncryptedVaultSnapshot(
 
   const encryptedSends = snapshot.sends ?? [];
   const sendResults = await mapConcurrent(encryptedSends, (send) =>
-    decryptOwnedSend(
-      send as EncryptedOwnedSend,
-      userKeys.encKey,
-      userKeys.macKey,
-    ),
+    decryptVaultSend(send as EncryptedOwnedSend, userKey),
   );
   const sends: DecryptedSend[] = [];
   let sendFailures = 0;

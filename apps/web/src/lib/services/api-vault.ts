@@ -32,7 +32,10 @@ export async function syncVault(): Promise<{
 
 export async function fetchCipherApi(id: string): Promise<CipherResponse> {
   return rpcJson(
-    await rpc.api.ciphers[":id"].$get({ param: { id } }),
+    await rpc.api.ciphers[":id"].$get(
+      { param: { id } },
+      { init: { cache: "no-store" } },
+    ),
   ) as unknown as Promise<CipherResponse>;
 }
 
@@ -98,6 +101,19 @@ export async function updateCipherApi(
     json: payload,
   });
   return rpcJson(response) as Promise<CipherResponse>;
+}
+
+export async function updateCipherPartialApi(
+  id: string,
+  folderId: string | null,
+  favorite: boolean,
+): Promise<void> {
+  rpcVoid(
+    await rpc.api.ciphers[":id"].partial.$put({
+      param: { id },
+      json: { folderId, favorite },
+    }),
+  );
 }
 
 /**
@@ -172,7 +188,12 @@ export async function hardDeleteCiphersApi(ids: string[]): Promise<void> {
 
 export async function createAttachmentApi(
   cipherId: string,
-  payload: { fileName: string; key: string; fileSize: number },
+  payload: {
+    fileName: string;
+    key: string;
+    fileSize: number;
+    lastKnownRevisionDate?: string;
+  },
 ): Promise<{ attachmentId: string; url: string }> {
   return rpcJson(
     await rpc.api.ciphers[":id"].attachment.v2.$post({
@@ -203,9 +224,16 @@ export async function downloadAttachmentApi(
   cipherId: string,
   attachmentId: string,
 ): Promise<Uint8Array> {
-  const metadataResponse = await rpc.api.ciphers[":id"].attachment[
-    ":attachmentId"
-  ].$get({ param: { id: cipherId, attachmentId } });
+  return downloadAttachmentBytes(
+    await rpc.api.ciphers[":id"].attachment[":attachmentId"].$get({
+      param: { id: cipherId, attachmentId },
+    }),
+  );
+}
+
+export async function downloadAttachmentBytes(
+  metadataResponse: Response,
+): Promise<Uint8Array> {
   if (!metadataResponse.ok)
     throw new ApiError(
       m.ui_attachment_download_failed_value({
@@ -228,10 +256,12 @@ export async function downloadAttachmentApi(
 export async function deleteAttachmentApi(
   cipherId: string,
   attachmentId: string,
+  replacementId?: string,
 ): Promise<void> {
   rpcVoid(
     await rpc.api.ciphers[":id"].attachment[":attachmentId"].$delete({
       param: { id: cipherId, attachmentId },
+      query: { replacementId },
     }),
   );
 }

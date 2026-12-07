@@ -254,16 +254,12 @@ export function buildDomainsResponse(
   equivalentDomains: string[][],
   customEquivalentDomains: CustomEquivalentDomain[],
   excludedGlobalEquivalentDomains: number[],
-  options: { omitExcludedGlobals?: boolean } = {},
+  options: {
+    omitExcludedGlobals?: boolean;
+    expandCustomDomains?: boolean;
+  } = {},
 ): DomainRulesResponse {
   const excluded = new Set(excludedGlobalEquivalentDomains);
-  const activeGlobalDomainGroups = globalDomains
-    .filter((entry) => !excluded.has(entry.type))
-    .map((entry) => entry.domains);
-  const mergedEquivalentDomains = expandCustomEquivalentDomainsWithGlobals(
-    equivalentDomains,
-    activeGlobalDomainGroups,
-  );
   const globals = globalDomains
     .map((entry) => ({
       type: entry.type,
@@ -272,8 +268,23 @@ export function buildDomainsResponse(
     }))
     .filter((entry) => !options.omitExcludedGlobals || !entry.excluded);
 
+  // Settings clients save the groups they read. Only sync should expand
+  // the matching graph with built-in rules.
+  const groups = options.expandCustomDomains
+    ? expandCustomEquivalentDomainsWithGlobals(
+        equivalentDomains,
+        globals
+          .filter((entry) => !entry.excluded)
+          .map((entry) => entry.domains),
+      )
+    : customEquivalentDomains.length > 0
+      ? customEquivalentDomains
+          .filter((entry) => !entry.excluded)
+          .map((entry) => entry.domains)
+      : equivalentDomains;
+
   return {
-    equivalentDomains: mergedEquivalentDomains,
+    equivalentDomains: groups,
     customEquivalentDomains,
     globalEquivalentDomains: globals,
     object: "domains",

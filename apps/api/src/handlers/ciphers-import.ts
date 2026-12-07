@@ -1,13 +1,20 @@
 import { vValidator } from "@hono/valibot-validator";
-import type { EdgewardenBatchQuery } from "../services/db/d1-dialect";
+import { type Insertable, sql } from "kysely";
 import { LIMITS } from "../config";
 import { factory } from "../http/factory";
 import { redactedValidationHook } from "../middleware/validation";
 import { CipherImportSchema } from "../schemas/ciphers";
+import { sessionIdentityQuery } from "../services/auth";
+import { matchesAccountEncryptionKey } from "../services/ciphers/encryption-context";
 import { buildCipherData } from "../services/ciphers/presentation";
-import { executeBatchInChunks, revisionQuery } from "../services/db/batch";
-import * as foldersDb from "../services/db/folders";
+import {
+  insertChunks,
+  isRevisionGuardFailure,
+  revisionQuery,
+} from "../services/db/batch";
+import type { Ciphers, Folders } from "../types/db";
 import { errorResponse } from "../utils/response";
+import { matchesAccountCiphertextFormat } from "../utils/user-decryption";
 import { now } from "../utils/time";
 
 export const importCiphers = factory.createHandlers(
@@ -17,6 +24,11 @@ export const importCiphers = factory.createHandlers(
     const db = c.get("db");
     const returnCipherMap = c.req.query("returnCipherMap") === "1";
     const { folders, ciphers, folderRelationships } = c.req.valid("json");
+    if (ciphers.some((cipher) => !matchesAccountEncryptionKey(cipher, user)))
+      return errorResponse("Invalid key cipher", 422);
+
+    if (folders.some(({ name }) => !matchesAccountCiphertextFormat(user, name)))
+      return errorResponse("Invalid folder encryption format", 422);
 
     if (folders.length + ciphers.length > LIMITS.performance.importItemLimit) {
       return errorResponse(
@@ -27,11 +39,18 @@ export const importCiphers = factory.createHandlers(
 
     const timestamp = now();
     const folderIdMap = new Map<number, string>();
-    const queries: EdgewardenBatchQuery[] = [];
+    const folderRows: Insertable<Folders>[] = [];
+    const referencesExistingFolders =
+      folders.some(({ id }) => id) || ciphers.some(({ folderId }) => folderId);
     const ownedFolderIds = new Set(
-      (await foldersDb.getFoldersByUserId(db, user.id)).map(
-        (folder) => folder.id,
-      ),
+      (referencesExistingFolders
+        ? await db
+            .selectFrom("folders")
+            .select("id")
+            .where("user_id", "=", user.id)
+            .execute()
+        : []
+      ).map(({ id }) => id),
     );
 
     for (let index = 0; index < folders.length; index++) {
@@ -42,15 +61,13 @@ export const importCiphers = factory.createHandlers(
       }
       const folderId = crypto.randomUUID();
       folderIdMap.set(index, folderId);
-      queries.push(
-        db.insertInto("folders").values({
-          id: folderId,
-          user_id: user.id,
-          name: folders[index].name,
-          created_at: timestamp,
-          updated_at: timestamp,
-        }),
-      );
+      folderRows.push({
+        id: folderId,
+        user_id: user.id,
+        name: folders[index].name,
+        created_at: timestamp,
+        updated_at: timestamp,
+      });
     }
 
     const cipherFolderMap = new Map<number, string>();
@@ -64,6 +81,7 @@ export const importCiphers = factory.createHandlers(
       sourceId: string | null;
       id: string;
     }> = [];
+    const cipherRows: Insertable<Ciphers>[] = [];
     for (let index = 0; index < ciphers.length; index++) {
       const cipher = ciphers[index];
       const folderId =
@@ -73,36 +91,59 @@ export const importCiphers = factory.createHandlers(
           : null);
       const sourceId = cipher.id ? String(cipher.id).trim() || null : null;
       const cipherId = crypto.randomUUID();
-      queries.push(
-        db.insertInto("ciphers").values({
-          id: cipherId,
-          user_id: user.id,
-          org_id: null,
-          type: cipher.type,
-          folder_id: folderId,
-          name: cipher.name,
-          notes: cipher.notes ?? null,
-          favorite: cipher.favorite ? 1 : 0,
-          data: buildCipherData(cipher),
-          fields: cipher.fields ? JSON.stringify(cipher.fields) : null,
-          password_history: cipher.passwordHistory
-            ? JSON.stringify(cipher.passwordHistory)
-            : null,
-          reprompt: cipher.reprompt ?? 0,
-          key: cipher.key ?? null,
-          created_at: timestamp,
-          updated_at: timestamp,
-        }),
-      );
+      const archivedAt = Date.parse(cipher.archivedDate ?? "");
+      cipherRows.push({
+        id: cipherId,
+        user_id: user.id,
+        org_id: null,
+        type: cipher.type,
+        folder_id: folderId,
+        name: cipher.name,
+        notes: cipher.notes ?? null,
+        favorite: cipher.favorite ? 1 : 0,
+        data: buildCipherData(cipher),
+        fields: cipher.fields ? JSON.stringify(cipher.fields) : null,
+        password_history: cipher.passwordHistory
+          ? JSON.stringify(cipher.passwordHistory)
+          : null,
+        reprompt: cipher.reprompt ?? 0,
+        key: cipher.key ?? null,
+        created_at: timestamp,
+        updated_at: timestamp,
+        archived_at: Number.isFinite(archivedAt)
+          ? Math.floor(archivedAt / 1000)
+          : null,
+      });
       cipherMap.push({ index, sourceId, id: cipherId });
     }
 
-    queries.push(revisionQuery(db, user.id, timestamp));
-    await executeBatchInChunks(
-      c.get("dbDialect"),
-      queries,
-      LIMITS.performance.bulkMoveChunkSize,
-    );
+    try {
+      const dialect = c.get("dbDialect");
+      const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+      await dialect.batch([
+        ...insertChunks(folderRows, (rows) =>
+          db.insertInto("folders").values(rows),
+        ),
+        ...insertChunks(cipherRows, (rows) =>
+          db.insertInto("ciphers").values(rows),
+        ),
+        revisionQuery(db, user.id, timestamp, sql<boolean>`EXISTS ${session}`),
+      ]);
+    } catch (error) {
+      if (isRevisionGuardFailure(error))
+        return errorResponse("Account session changed during import", 409);
+      // The composite foreign key verifies folder ownership at commit time.
+      if (
+        error instanceof Error &&
+        /FOREIGN KEY constraint failed/i.test(error.message) &&
+        cipherRows.some(
+          ({ folder_id }) => folder_id != null && ownedFolderIds.has(folder_id),
+        )
+      ) {
+        return errorResponse("An import folder changed during import", 409);
+      }
+      throw error;
+    }
 
     return returnCipherMap
       ? c.json({ object: "import-result", cipherMap })

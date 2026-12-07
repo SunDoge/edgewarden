@@ -28,6 +28,12 @@
   } = $props();
 
   let showPassword = $state(false);
+  let deletionInput = $state<HTMLInputElement | null>(null);
+  const accessLabels = {
+    link: m.ui_send_anyone_with_link,
+    password: m.ui_require_an_access_password,
+    email: m.ui_send_specific_recipients,
+  };
 
   function handleFileChange(event: Event) {
     form.file = (event.currentTarget as HTMLInputElement).files?.[0] ?? null;
@@ -92,22 +98,37 @@
             >{m.ui_the_link_stops_working_when_this_limit_is_reached()}</Field.Description
           ></Field.Field
         >
-        <Field.Field
-          ><Field.Label>{m.ui_deletion_date_2()}</Field.Label><Select.Root
-            type="single"
-            value={String(form.deletionDays)}
-            onValueChange={(value) => (form.deletionDays = Number(value))}
-            ><Select.Trigger class="w-full"
-              >{m.ui_delete_after_value_days({ value0: form.deletionDays })}</Select.Trigger
-            ><Select.Content
-              ><Select.Group
-                >{#each [1, 3, 7, 14, 30] as days}<Select.Item value={String(days)}
-                    >{m.ui_delete_after_value_days({ value0: days })}</Select.Item
-                  >{/each}</Select.Group
-              ></Select.Content
-            ></Select.Root
-          ></Field.Field
-        >
+        <Field.Field>
+          <Field.Label for="send-deletion-date">{m.ui_deletion_date_2()}</Field.Label>
+          {#if isEditing}
+            <Input
+              id="send-deletion-date"
+              type="datetime-local"
+              bind:ref={deletionInput}
+              bind:value={form.deletionDate}
+              required
+            />
+          {:else}
+            <Select.Root
+              type="single"
+              value={String(form.deletionDays)}
+              onValueChange={(value) => (form.deletionDays = Number(value))}
+            >
+              <Select.Trigger id="send-deletion-date" class="w-full">
+                {m.ui_delete_after_value_days({ value0: form.deletionDays })}
+              </Select.Trigger>
+              <Select.Content>
+                <Select.Group>
+                  {#each [1, 3, 7, 14, 30] as days (days)}
+                    <Select.Item value={String(days)}>
+                      {m.ui_delete_after_value_days({ value0: days })}
+                    </Select.Item>
+                  {/each}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+          {/if}
+        </Field.Field>
         <Field.Field
           ><Field.Label for="expiration-date">{m.ui_expiration_date()}</Field.Label><Input
             id="expiration-date"
@@ -117,34 +138,50 @@
             >{m.ui_access_stops_after_this_time_but_the_send_remains_manageable_until_deletion()}</Field.Description
           ></Field.Field
         >
-        <Field.Field orientation="horizontal"
-          ><Checkbox id="protect-send" bind:checked={form.protectWithPassword} /><Field.Label
-            for="protect-send">{m.ui_require_an_access_password()}</Field.Label
-          ></Field.Field
-        >
-        <Field.Field data-disabled={!form.protectWithPassword}
-          ><Field.Label for="send-password">{m.ui_access_password()}</Field.Label>
-          <div class="relative">
-            <Input
-              id="send-password"
-              type={showPassword ? "text" : "password"}
-              bind:value={form.password}
-              placeholder={isEditing && hasExistingPassword
-                ? m.ui_leave_empty_to_keep_the_current_password()
-                : m.ui_enter_access_password()}
-              disabled={!form.protectWithPassword}
-              class="pr-10"
-            /><Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              class="absolute right-1 top-1/2 -translate-y-1/2"
-              onclick={() => (showPassword = !showPassword)}
-              aria-label={showPassword ? m.login_hide_password() : m.login_show_password()}
-              >{#if showPassword}<EyeOff data-icon />{:else}<Eye data-icon />{/if}</Button
-            >
-          </div></Field.Field
-        >
+        <Field.Field>
+          <Field.Label for="send-access-mode">{m.ui_send_who_can_view()}</Field.Label>
+          <Select.Root type="single" bind:value={form.accessMode}>
+            <Select.Trigger id="send-access-mode">{accessLabels[form.accessMode]()}</Select.Trigger>
+            <Select.Content>
+              <Select.Group>
+                {#each Object.entries(accessLabels) as [value, label] (value)}
+                  <Select.Item {value} label={label()} />
+                {/each}
+              </Select.Group>
+            </Select.Content>
+          </Select.Root>
+        </Field.Field>
+        {#if form.accessMode === "email"}
+          <Field.Field>
+            <Field.Label for="send-recipient-emails">{m.ui_send_recipient_emails()}</Field.Label>
+            <Input id="send-recipient-emails" type="email" multiple bind:value={form.recipientEmails} />
+            <Field.Description>{m.ui_send_recipient_description()}</Field.Description>
+          </Field.Field>
+        {/if}
+        {#if form.accessMode === "password"}
+          <Field.Field
+            ><Field.Label for="send-password">{m.ui_access_password()}</Field.Label>
+            <div class="relative">
+              <Input
+                id="send-password"
+                type={showPassword ? "text" : "password"}
+                bind:value={form.password}
+                placeholder={isEditing && hasExistingPassword
+                  ? m.ui_leave_empty_to_keep_the_current_password()
+                  : m.ui_enter_access_password()}
+                class="pr-10"
+              /><Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                class="absolute right-1 top-1/2 -translate-y-1/2"
+                onclick={() => (showPassword = !showPassword)}
+                aria-label={showPassword ? m.login_hide_password() : m.login_show_password()}
+                >{#if showPassword}<EyeOff data-icon />{:else}<Eye data-icon />{/if}</Button
+              >
+            </div></Field.Field
+          >
+        {/if}
         <Field.Field orientation="horizontal"
           ><Checkbox id="hideEmail" bind:checked={form.hideEmail} /><Field.Label for="hideEmail"
             >{m.ui_hide_my_email_address()}</Field.Label
@@ -158,7 +195,9 @@
       </Field.FieldGroup></Field.FieldSet
     >
   </Field.Group>
-  <Button onclick={onSave} class="w-full"
+  <Button onclick={() => {
+    if (!deletionInput || deletionInput.reportValidity()) onSave();
+  }} class="w-full"
     >{isCreating ? m.ui_create_encrypted_send() : m.ui_save_changes()}</Button
   >
 </div>

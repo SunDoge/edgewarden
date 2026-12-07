@@ -99,7 +99,7 @@ These settings are intentionally absent from the portable Wrangler configs. Add 
 - `WEBAUTHN_RP_NAME`: display name shown by passkey prompts; defaults to `Edgewarden`.
 - `WEBAUTHN_ALLOWED_ORIGINS`: comma-separated canonical HTTPS origins accepted for passkey verification. Local development may use `http://localhost[:port]` or `http://127.0.0.1[:port]`; paths, credentials, and other HTTP origins are rejected.
 - `YUBICO_CLIENT_ID` and `YUBICO_SECRET_KEY`: optional Yubico validation credentials. Configure both together as secrets. They override credentials encrypted in D1 through the admin UI.
-- `EMAIL_FROM`: verified sender address. This is the feature switch; leave it unset to disable transactional email.
+- `EMAIL_FROM`: deployment override for the verified sender address. Setting it also enables email delivery.
 - `EMAIL_PRIVACY_MODE`: `minimal` (default) sends generic Emergency Access notifications; `detailed` also identifies the event and actor.
 - `EMAIL_PROVIDER`: `auto` (default), `cloudflare`, or `resend`. `auto` uses the native `EMAIL` binding first and Resend only when that binding is unavailable.
 - `EMAIL_REPLY_TO`: optional verified reply-to address.
@@ -112,40 +112,43 @@ the deployment's Wrangler configuration to persist them across Git deployments.
 
 ## Optional transactional email
 
-Email is disabled by default and can be enabled in administration or by setting
-`EMAIL_FROM`. Account invitations and Emergency Access notifications are
+Email is disabled by default. Configure delivery under **Admin → Email**.
+Account invitations and Emergency Access notifications are
 sent after the database operation succeeds, using `waitUntil`; delivery failure
 is recorded as an `email.failed` structured log and does not roll back the vault
-operation. Messages never contain encrypted keys, password material, or tokens.
+operation. Messages can contain short-lived verification codes and invitation
+credentials. Vault keys and master-password material stay out of email.
 
-Account invitation mail is the exception to the no-token rule: it contains the
-same short-lived, email-bound, single-use invitation credential returned to the
-administrator. The credential is placed in the URL fragment so browsers do not
+Account invitation mail contains the same short-lived, email-bound, single-use
+invitation credential returned to the administrator. The credential is placed
+in the URL fragment so browsers do not
 send it in the HTTP request, Referer, or access logs. The registration page
 copies it into memory and immediately removes the fragment from browser history.
 
 The preferred configuration path is the administration page's Email tab. Its
 settings are stored as an AES-GCM encrypted envelope in D1 under
-`system.email.settings.v1`; the Resend key is never returned by the API. Existing
+`system.email.settings.v1`, including the new-device verification switch. Its
+default is off. The Resend key is never returned by the API. Existing
 Worker variables and secrets remain supported and override the corresponding D1
 fields. `JWT_SECRET`, `DATA_ENCRYPTION_SECRET`, and `BOOTSTRAP_SECRET` must remain
 deployment secrets and are intentionally not manageable through the application.
 
-For Cloudflare Email Service, onboard and verify the sending domain, then set
-`EMAIL_FROM` and optionally `EMAIL_PROVIDER=cloudflare`. The Wrangler configs
-already contain the `EMAIL` send binding. For Resend, verify the sender domain,
-store the API key, and select the provider:
+Administrators can find and copy deployment key names from **Settings → Cloudflare**
+in Edgewarden. Set Worker variables and secrets in Cloudflare under
+**Settings → Variables and Secrets**. The page also lists Wrangler bindings and
+the separate Workers Builds variable for the post-deploy health check.
 
-```sh
-pnpm exec wrangler secret put RESEND_API_KEY --config ../../wrangler.jsonc
-pnpm exec wrangler secret put EMAIL_FROM --config ../../wrangler.jsonc
-pnpm exec wrangler secret put EMAIL_PROVIDER --config ../../wrangler.jsonc
-```
+For Cloudflare Email Service, onboard and verify the sending domain, then
+enter the sender in **Admin → Email** and select **Cloudflare** or **Auto**.
+The Wrangler configs already contain the `EMAIL` send binding. For Resend,
+verify the sender domain, select **Resend**, and enter the sender and API key
+in the same form. Use **Send test email** to verify delivery before enabling
+new-device verification. **Auto** selects Cloudflare when its binding is
+available and uses Resend when the binding is absent.
 
-Enter `resend` when prompted for `EMAIL_PROVIDER`. Although the provider and
-sender are not credentials, storing them as secrets keeps Git-based deployments
-from overwriting dashboard-only variables. `auto` does not retry through Resend
-after a Cloudflare send failure, avoiding duplicate notifications.
+When Worker overrides are present, save the desired settings in **Admin →
+Email**, then use **Send test using saved settings** to verify the D1
+configuration before removing the old Worker variables or secrets.
 
 # Cryptographic secrets
 

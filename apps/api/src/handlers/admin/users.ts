@@ -8,7 +8,14 @@ import {
   RegistrationPolicySchema,
   SetUserStatusSchema,
 } from "../../schemas/admin";
-import { deleteAccountData } from "../../services/account-deletion";
+import {
+  deleteAccountData,
+  lastOrganizationOwnerMessage,
+} from "../../services/account-deletion";
+import {
+  notifyRevokedAccountSessions,
+  schedulePushUnregistration,
+} from "../../services/account-logout";
 import { verifyAdminPassword } from "../../services/admin-auth";
 import {
   auditEventInsertQuery,
@@ -131,12 +138,19 @@ export const deleteAdminUser = factory.createHandlers(
         metadata: auditRequestMetadata(c.req.raw),
       },
     );
-    if (!result)
-      return errorResponse(
-        "Delete or transfer organizations owned by this account first",
-        409,
+    if (!result) return errorResponse(lastOrganizationOwnerMessage, 409);
+    if (result.previousSecurityStamp) {
+      notifyRevokedAccountSessions(
+        c,
+        targetId,
+        result.previousSecurityStamp,
+        null,
+        result.pushRegistrationIds,
       );
-    invalidateUserCache(targetId);
+    } else {
+      invalidateUserCache(targetId);
+      schedulePushUnregistration(c, result.pushRegistrationIds);
+    }
     return new Response(null, { status: 204 });
   },
 );

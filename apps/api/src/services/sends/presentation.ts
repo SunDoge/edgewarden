@@ -3,7 +3,6 @@ import type { Kysely, Selectable } from "kysely";
 import * as v from "valibot";
 import type { DB, Sends } from "../../types/db";
 import { decodeBase64Url, encodeBase64Url } from "../../utils/base64-url";
-import { now } from "../../utils/time";
 import * as usersDb from "../db/users";
 
 function uuidToBytes(uuid: string): Uint8Array | null {
@@ -41,19 +40,9 @@ export function fromAccessId(accessId: string): string | null {
 }
 
 type StoredSend = Selectable<Sends>;
+export const SEND_PASSWORD_PRESENT = "true";
 const StoredSendDataSchema = v.record(v.string(), v.unknown());
 const SendEmailsStorageSchema = v.array(v.string());
-
-export function isSendAvailable(send: StoredSend): boolean {
-  const timestamp = now();
-  return !(
-    (send.max_access_count !== null &&
-      send.access_count >= send.max_access_count) ||
-    (send.expiration_date && timestamp >= send.expiration_date) ||
-    (send.deletion_date && timestamp >= send.deletion_date) ||
-    send.disabled === 1
-  );
-}
 
 export function parseStoredSendData(
   send: Pick<StoredSend, "data">,
@@ -73,10 +62,12 @@ export function parseStoredSendData(
 export function serializeSendEmails(
   emails: string[] | null | undefined,
 ): string | null {
-  return emails?.length ? JSON.stringify(emails) : null;
+  return emails?.length
+    ? JSON.stringify([...new Set(emails.map((email) => email.toLowerCase()))])
+    : null;
 }
 
-function parseSendEmails(emails: string | null): string[] | null {
+export function parseSendEmails(emails: string | null): string[] | null {
   if (!emails) return null;
   return safeParseJsonWithSchema(emails, SendEmailsStorageSchema);
 }
@@ -99,6 +90,16 @@ function formatIso(timestamp: number | null | undefined): string | null {
   return timestamp ? new Date(timestamp * 1000).toISOString() : null;
 }
 
+function fileToResponse(data: Record<string, unknown>) {
+  const size = parseInteger(data.size);
+  return {
+    id: typeof data.id === "string" ? data.id : null,
+    fileName: typeof data.fileName === "string" ? data.fileName : null,
+    size: size === null ? null : String(size),
+    sizeName: typeof data.sizeName === "string" ? data.sizeName : null,
+  };
+}
+
 export function sendToResponse(send: StoredSend) {
   const data = parseStoredSendData(send);
   return {
@@ -108,11 +109,11 @@ export function sendToResponse(send: StoredSend) {
     name: send.name,
     notes: send.notes,
     text: send.type === 0 ? data : null,
-    file: send.type === 1 ? data : null,
+    file: send.type === 1 ? fileToResponse(data) : null,
     key: send.key,
-    maxAccessCount: send.max_access_count,
+    maxAccessCount: send.max_access_count_override ?? send.max_access_count,
     accessCount: send.access_count,
-    password: send.password_hash ? "true" : null,
+    password: send.password_hash ? SEND_PASSWORD_PRESENT : null,
     emails: parseSendEmails(send.emails)?.join(",") ?? null,
     authType: send.auth_type,
     disabled: send.disabled === 1,
@@ -143,7 +144,7 @@ export function sendToAccessResponse(
     type: Number(send.type) || 0,
     name: send.name,
     text: send.type === 0 ? data : null,
-    file: send.type === 1 ? data : null,
+    file: send.type === 1 ? fileToResponse(data) : null,
     expirationDate: formatIso(send.expiration_date),
     deletionDate: formatIso(send.deletion_date),
     creatorIdentifier,

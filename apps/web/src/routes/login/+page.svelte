@@ -2,26 +2,36 @@
   import { m } from "#lib/paraglide/messages.js";
   import { goto, preloadCode } from "$app/navigation";
   import { onDestroy, onMount } from "svelte";
-  import { deriveMasterKey } from "#lib/services/crypto.ts";
+  import { deriveMasterKey, type MasterPasswordKdf } from "#lib/services/crypto.ts";
   import {
     getTurnstileConfigApi,
     isTwoFactorRequiredError,
     login,
     loginWithPasskeyApi,
+    newDeviceVerificationStatus,
+    requestLoginEmailCode,
+    requestNewDeviceEmailCode,
+    requestPasswordHint,
     twoFactorPasskeyChallengeFromError,
     twoFactorProvidersFromError,
   } from "#lib/services/api-auth.ts";
+  import {
+    pendingOrganizationInvitation,
+    pendingEmergencyInvitation,
+    vaultAfterLogin,
+  } from "#lib/services/organization-invitation.ts";
   import { errorMessage } from "#lib/services/error-message.ts";
   import {
     prepareVaultNavigation,
     setMasterKey,
-    setSymmetricKeys,
+    setVaultUnlockKey,
   } from "#lib/stores/vault.svelte.ts";
   import { Button } from "#lib/components/ui/button/index.js";
   import * as Alert from "#lib/components/ui/alert/index.js";
   import * as Field from "#lib/components/ui/field/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
   import * as Card from "#lib/components/ui/card/index.js";
+  import { Checkbox } from "#lib/components/ui/checkbox/index.js";
   import { Separator } from "#lib/components/ui/separator/index.js";
   import { Spinner } from "#lib/components/ui/spinner/index.js";
   import * as ToggleGroup from "#lib/components/ui/toggle-group/index.js";
@@ -56,15 +66,24 @@
   let showPassword = $state(false);
   let loading = $state(false);
   let error = $state("");
+  let emailChanged = $state(false);
+  let passkeyChanged = $state(false);
+  let hintStatus = $state<"idle" | "sending" | "requested">("idle");
   let twoFactorRequired = $state(false);
   let twoFactorToken = $state("");
-  let twoFactorProvider = $state<"0" | "3" | "8">("0");
+  let rememberDevice = $state(false);
+  let twoFactorProvider = $state<"0" | "1" | "3" | "8">("0");
   let availableTwoFactorProviders = $state<string[]>([]);
-  let passkeyUnlock = $state<{
-    email: string;
-    iterations: number;
-    profileKey: string;
-  } | null>(null);
+  let newDeviceRequired = $state(false);
+  let newDeviceOtp = $state("");
+  let emailCodeStatus = $state<"idle" | "sending" | "requested">("idle");
+  let passkeyUnlock = $state<
+    | (MasterPasswordKdf & {
+        email: string;
+        profileKey: string;
+      })
+    | null
+  >(null);
   let passkeyPassword = $state("");
   let twoFactorPasskeyChallenge = $state<{
     options: unknown;
@@ -81,9 +100,17 @@
   let credentialsTouched = false;
 
   onMount(() => {
+    const reason = new URLSearchParams(location.search).get("reason");
+    emailChanged = reason === "email-changed";
+    passkeyChanged = reason === "passkey-changed";
     // This is the next destination for every login method. Download its code
     // while the user enters credentials instead of waiting for authentication.
-    if (allowsRoutePreload()) void preloadCode("/vault").catch(() => undefined);
+    email ||= pendingEmergencyInvitation()?.email ?? pendingOrganizationInvitation()?.email ?? "";
+    const destination = vaultAfterLogin();
+    if (allowsRoutePreload())
+      void preloadCode(
+        destination === "/vault/settings?tab=security" ? "/vault/settings" : destination,
+      ).catch(() => undefined);
     void initializeLogin();
     const controller = new AbortController();
     void prefillDemoLogin(
@@ -133,6 +160,63 @@
     await submitPasswordLogin();
   }
 
+  async function sendPasswordHint() {
+    if (hintStatus === "sending" || !email.trim()) return;
+    hintStatus = "sending";
+    error = "";
+    try {
+      await requestPasswordHint(email);
+      hintStatus = "requested";
+    } catch (caught) {
+      hintStatus = "idle";
+      error = errorMessage(caught, m.login_hint_request_failed());
+    }
+  }
+
+  function applyTwoFactorChallenge(caught: unknown) {
+    twoFactorRequired = true;
+    twoFactorPasskeyChallenge = twoFactorPasskeyChallengeFromError(caught);
+    availableTwoFactorProviders = twoFactorProvidersFromError(caught);
+    twoFactorProvider = availableTwoFactorProviders.includes("0")
+      ? "0"
+      : availableTwoFactorProviders.includes("3")
+        ? "3"
+        : availableTwoFactorProviders.includes("1")
+          ? "1"
+          : "8";
+  }
+
+  function clearLoginChallenges() {
+    twoFactorRequired = false;
+    twoFactorToken = "";
+    rememberDevice = false;
+    twoFactorPasskeyChallenge = null;
+    availableTwoFactorProviders = [];
+    newDeviceRequired = false;
+    newDeviceOtp = "";
+    emailCodeStatus = "idle";
+  }
+
+  async function sendEmailCode() {
+    if (emailCodeStatus === "sending") return;
+    const deviceRequest = approvedDeviceLogin?.request;
+    if (!deviceRequest && !password) {
+      error = m.login_credentials_required();
+      return;
+    }
+    emailCodeStatus = "sending";
+    error = "";
+    try {
+      if (newDeviceRequired) await requestNewDeviceEmailCode(email, password);
+      else
+        await requestLoginEmailCode(deviceRequest?.email ?? email, deviceRequest ?? { password });
+      emailCodeStatus = "requested";
+    } catch (caught) {
+      emailCodeStatus = "idle";
+      error = errorMessage(caught, m.ui_action_failed());
+    }
+  }
+
   async function submitPasswordLogin() {
     if (approvedDeviceLogin) {
       await completeApprovedDeviceLogin();
@@ -155,20 +239,24 @@
       const { masterKey } = await login(
         email,
         password,
-        twoFactorRequired ? { token: twoFactorToken, provider: twoFactorProvider } : undefined,
+        twoFactorRequired
+          ? { token: twoFactorToken, provider: twoFactorProvider, remember: rememberDevice }
+          : undefined,
         turnstileToken || undefined,
+        newDeviceRequired ? newDeviceOtp : undefined,
       );
       setMasterKey(masterKey);
       await prepareVaultNavigation();
-      await goto("/vault");
+      await goto(vaultAfterLogin());
     } catch (caught) {
+      const deviceStatus = newDeviceVerificationStatus(caught);
       if (isTwoFactorRequiredError(caught)) {
-        twoFactorRequired = true;
-        twoFactorPasskeyChallenge = twoFactorPasskeyChallengeFromError(caught);
-        availableTwoFactorProviders = twoFactorProvidersFromError(caught);
-        if (!availableTwoFactorProviders.includes("0") && availableTwoFactorProviders.includes("3"))
-          twoFactorProvider = "3";
-        error = m.login_authenticator_required();
+        clearLoginChallenges();
+        applyTwoFactorChallenge(caught);
+      } else if (deviceStatus) {
+        newDeviceRequired = true;
+        newDeviceOtp = "";
+        if (deviceStatus === "invalid") error = m.login_email_code_invalid();
       } else error = errorMessage(caught, m.login_failed_credentials());
       if (turnstileEnabled) turnstileWidget?.reset();
     } finally {
@@ -188,13 +276,14 @@
       const result = await exchangeApprovedDeviceLogin(approvedDeviceLogin, {
         token: twoFactorToken,
         provider: twoFactorProvider,
+        remember: rememberDevice,
       });
       if (generation !== deviceLoginGeneration) return;
       setMemoryAccessToken(result.accessToken);
-      setSymmetricKeys(result.encKey, result.macKey);
+      setVaultUnlockKey(result.vaultKey);
       approvedDeviceLogin = null;
       await prepareVaultNavigation();
-      await goto("/vault");
+      await goto(vaultAfterLogin());
     } catch (caught) {
       if (generation === deviceLoginGeneration)
         error = errorMessage(caught, m.login_two_factor_failed());
@@ -215,24 +304,25 @@
         const result = await exchangeApprovedDeviceLogin(approvedDeviceLogin, {
           provider: "7",
           token: JSON.stringify(assertion),
+          remember: rememberDevice,
         });
         if (generation !== deviceLoginGeneration) return;
         setMemoryAccessToken(result.accessToken);
-        setSymmetricKeys(result.encKey, result.macKey);
+        setVaultUnlockKey(result.vaultKey);
         approvedDeviceLogin = null;
         await prepareVaultNavigation();
-        await goto("/vault");
+        await goto(vaultAfterLogin());
         return;
       }
       const { masterKey } = await login(
         email,
         password,
-        { provider: "7", token: JSON.stringify(assertion) },
+        { provider: "7", token: JSON.stringify(assertion), remember: rememberDevice },
         turnstileToken || undefined,
       );
       setMasterKey(masterKey);
       await prepareVaultNavigation();
-      await goto("/vault");
+      await goto(vaultAfterLogin());
     } catch (value) {
       if (generation === deviceLoginGeneration) {
         error = value instanceof Error ? value.message : m.login_security_key_failed();
@@ -249,10 +339,10 @@
     error = "";
     try {
       const result = await loginWithPasskeyApi();
-      if (result.symEncKey && result.symMacKey) {
-        setSymmetricKeys(result.symEncKey, result.symMacKey);
+      if (result.vaultKey) {
+        setVaultUnlockKey(result.vaultKey);
         await prepareVaultNavigation();
-        await goto("/vault");
+        await goto(vaultAfterLogin());
         return;
       }
       if (!result.masterPasswordUnlock?.email || !result.masterPasswordUnlock.profileKey)
@@ -269,11 +359,9 @@
     if (!passkeyUnlock || !passkeyPassword) return;
     loading = true;
     try {
-      setMasterKey(
-        await deriveMasterKey(passkeyPassword, passkeyUnlock.email, passkeyUnlock.iterations),
-      );
+      setMasterKey(await deriveMasterKey(passkeyPassword, passkeyUnlock.email, passkeyUnlock));
       await prepareVaultNavigation();
-      await goto("/vault");
+      await goto(vaultAfterLogin());
     } catch (err) {
       error = err instanceof Error ? err.message : m.login_password_incorrect();
     } finally {
@@ -289,6 +377,7 @@
     }
     loading = true;
     error = "";
+    clearLoginChallenges();
     const generation = ++deviceLoginGeneration;
     try {
       const request = await createDeviceLoginRequest(email);
@@ -310,24 +399,16 @@
           const exchanged = await exchangeApprovedDeviceLogin(result);
           if (generation !== deviceLoginGeneration) return;
           setMemoryAccessToken(exchanged.accessToken);
-          setSymmetricKeys(exchanged.encKey, exchanged.macKey);
+          setVaultUnlockKey(exchanged.vaultKey);
           deviceLoginRequest = null;
           await prepareVaultNavigation();
-          await goto("/vault");
+          await goto(vaultAfterLogin());
           return;
         } catch (caught) {
           if (!isTwoFactorRequiredError(caught)) throw caught;
           approvedDeviceLogin = result;
           deviceLoginRequest = null;
-          twoFactorRequired = true;
-          twoFactorPasskeyChallenge = twoFactorPasskeyChallengeFromError(caught);
-          availableTwoFactorProviders = twoFactorProvidersFromError(caught);
-          if (
-            !availableTwoFactorProviders.includes("0") &&
-            availableTwoFactorProviders.includes("3")
-          )
-            twoFactorProvider = "3";
-          error = m.login_device_two_factor();
+          applyTwoFactorChallenge(caught);
           return;
         }
       }
@@ -347,10 +428,7 @@
     deviceLoginRequest = null;
     approvedDeviceLogin = null;
     if (wasApproved) {
-      twoFactorRequired = false;
-      twoFactorToken = "";
-      twoFactorPasskeyChallenge = null;
-      availableTwoFactorProviders = [];
+      clearLoginChallenges();
       error = "";
     }
   }
@@ -376,12 +454,22 @@
     </Card.Header>
 
     <Card.Content>
+      {#if emailChanged}
+        <Alert.Root class="mb-4">
+          <Alert.Description>{m.ui_account_email_changed_login()}</Alert.Description>
+        </Alert.Root>
+      {/if}
+      {#if passkeyChanged}
+        <Alert.Root class="mb-4">
+          <Alert.Description>{m.login_passkey_changed()}</Alert.Description>
+        </Alert.Root>
+      {/if}
       {#if error}
-        <Alert.Root variant="destructive" class="mb-4"
-          ><ShieldAlert /><Alert.Title>{m.login_error_title()}</Alert.Title><Alert.Description
-            >{error}</Alert.Description
-          ></Alert.Root
-        >
+        <Alert.Root variant="destructive" class="mb-4">
+          <ShieldAlert /><Alert.Title>{m.login_error_title()}</Alert.Title><Alert.Description>
+            {error}
+          </Alert.Description>
+        </Alert.Root>
       {/if}
 
       <form onsubmit={handleSubmit} oninput={() => (credentialsTouched = true)}>
@@ -397,7 +485,12 @@
                 type="email"
                 placeholder="name@example.com"
                 bind:value={email}
-                disabled={loading}
+                oninput={() => {
+                  if (hintStatus === "requested") hintStatus = "idle";
+                  cancelDeviceLogin();
+                  clearLoginChallenges();
+                }}
+                disabled={loading || emailCodeStatus === "sending" || !!approvedDeviceLogin}
                 class="pl-10"
                 required
               />
@@ -410,13 +503,14 @@
                 {m.login_approved_description()}
               </Field.Description>
             {/if}
-            <Field.Field
-              ><Field.Label for="two-factor-token"
-                >{match(twoFactorProvider)
+            <Field.Field>
+              <Field.Label for="two-factor-token">
+                {match(twoFactorProvider)
                   .with("0", () => m.login_code())
+                  .with("1", () => m.login_email_code())
                   .with("3", () => "YubiKey OTP")
-                  .otherwise(() => m.login_recovery_code())}</Field.Label
-              ><ToggleGroup.Root
+                  .otherwise(() => m.login_recovery_code())}
+              </Field.Label><ToggleGroup.Root
                 type="single"
                 size="sm"
                 variant="outline"
@@ -425,38 +519,55 @@
                   if (value) {
                     twoFactorProvider = value as typeof twoFactorProvider;
                     twoFactorToken = "";
+                    emailCodeStatus = "idle";
                   }
                 }}
-                ><ToggleGroup.Item value="0">{m.login_authenticator()}</ToggleGroup.Item
-                >{#if availableTwoFactorProviders.includes("3")}<ToggleGroup.Item value="3"
-                    >YubiKey</ToggleGroup.Item
-                  >{/if}<ToggleGroup.Item value="8">{m.login_recovery_code()}</ToggleGroup.Item
-                ></ToggleGroup.Root
-              ><Input
+              >
+                {#if availableTwoFactorProviders.includes("0")}<ToggleGroup.Item value="0">
+                    {m.login_authenticator()}
+                  </ToggleGroup.Item>{/if}
+                {#if availableTwoFactorProviders.includes("1")}<ToggleGroup.Item value="1">
+                    {m.ui_email()}
+                  </ToggleGroup.Item>{/if}
+                {#if availableTwoFactorProviders.includes("3")}<ToggleGroup.Item value="3">
+                    YubiKey
+                  </ToggleGroup.Item>{/if}<ToggleGroup.Item value="8">
+                  {m.login_recovery_code()}
+                </ToggleGroup.Item>
+              </ToggleGroup.Root><Input
                 id="two-factor-token"
                 bind:value={twoFactorToken}
-                inputmode={twoFactorProvider === "0" ? "numeric" : "text"}
+                inputmode={twoFactorProvider === "0" || twoFactorProvider === "1"
+                  ? "numeric"
+                  : "text"}
                 autocomplete="one-time-code"
                 maxlength={64}
                 required
-              /></Field.Field
-            >
+              />
+            </Field.Field>
+            <Field.Field orientation="horizontal">
+              <Checkbox id="remember-two-factor-device" bind:checked={rememberDevice} disabled={loading} />
+              <Field.Label for="remember-two-factor-device">{m.login_remember_two_factor_device()}</Field.Label>
+            </Field.Field>
             {#if twoFactorPasskeyChallenge}<Button
                 type="button"
                 variant="outline"
                 class="w-full"
                 onclick={completeTwoFactorPasskey}
                 disabled={loading || (turnstileEnabled && !turnstileToken)}
-                ><Fingerprint data-icon="inline-start" />{m.login_security_key()}</Button
-              >{/if}
+              >
+                <Fingerprint data-icon="inline-start" />{m.login_security_key()}
+              </Button>{/if}
             {#if approvedDeviceLogin}
               <Button
                 type="button"
                 variant="ghost"
                 class="w-full"
                 onclick={cancelDeviceLogin}
-                disabled={loading}>{m.login_cancel_device()}</Button
+                disabled={loading}
               >
+                {m.login_cancel_device()}
+              </Button>
             {/if}
           {/if}
 
@@ -472,7 +583,8 @@
                   type={showPassword ? "text" : "password"}
                   placeholder="••••••••••••"
                   bind:value={password}
-                  disabled={loading}
+                  disabled={loading || emailCodeStatus === "sending"}
+                  oninput={clearLoginChallenges}
                   class="pl-10 pr-10"
                   required
                 />
@@ -491,7 +603,53 @@
                   {/if}
                 </Button>
               </div>
+              {#if !twoFactorRequired && !newDeviceRequired}
+                <Button
+                  type="button"
+                  variant="link"
+                  size="sm"
+                  class="w-fit px-0"
+                  onclick={sendPasswordHint}
+                  disabled={loading || !email.trim() || hintStatus !== "idle"}
+                >
+                  {m.login_send_password_hint()}
+                </Button>
+                {#if hintStatus === "requested"}
+                  <Field.Description role="status">
+                    {m.login_password_hint_requested()}
+                  </Field.Description>
+                {/if}
+              {/if}
             </Field.Field>
+          {/if}
+
+          {#if newDeviceRequired}
+            <Field.Field>
+              <Field.Label for="new-device-code">{m.login_email_code()}</Field.Label>
+              <Field.Description>{m.login_new_device_code_description()}</Field.Description>
+              <Input
+                id="new-device-code"
+                bind:value={newDeviceOtp}
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                pattern="[0-9]{6}"
+                maxlength={6}
+                required
+              />
+            </Field.Field>
+          {/if}
+          {#if newDeviceRequired || (twoFactorRequired && twoFactorProvider === "1")}
+            <Button
+              type="button"
+              variant="outline"
+              onclick={sendEmailCode}
+              disabled={loading || emailCodeStatus === "sending"}
+            >
+              {m.login_request_email_code()}
+            </Button>
+            {#if emailCodeStatus === "requested"}
+              <Field.Description role="status">{m.login_email_code_requested()}</Field.Description>
+            {/if}
           {/if}
 
           {#if turnstileEnabled && turnstileSiteKey && !approvedDeviceLogin}
@@ -511,6 +669,7 @@
             type="submit"
             class="w-full mt-2"
             disabled={loading ||
+              emailCodeStatus === "sending" ||
               turnstileLoading ||
               (!approvedDeviceLogin && turnstileEnabled && !turnstileToken)}
           >
@@ -532,16 +691,19 @@
         variant="outline"
         class="w-full"
         onclick={handlePasskeyLogin}
-        disabled={loading}><Fingerprint data-icon="inline-start" />{m.login_passkey()}</Button
+        disabled={loading}
       >
+        <Fingerprint data-icon="inline-start" />{m.login_passkey()}
+      </Button>
       <Button
         type="button"
         variant="outline"
         class="mt-2 w-full"
         onclick={startDeviceLogin}
         disabled={loading || !!deviceLoginRequest || !!approvedDeviceLogin || !email.trim()}
-        ><ShieldCheck data-icon="inline-start" />{m.login_device()}</Button
       >
+        <ShieldCheck data-icon="inline-start" />{m.login_device()}
+      </Button>
 
       {#if deviceLoginRequest}
         <div class="mt-4 rounded-md border p-4 text-center">
@@ -553,9 +715,9 @@
           <div class="mt-4 flex items-center justify-center gap-2 text-xs text-muted-foreground">
             <Spinner class="size-3.5" />{m.login_wait_approval()}
           </div>
-          <Button class="mt-3" type="button" size="sm" variant="ghost" onclick={cancelDeviceLogin}
-            >{m.login_cancel()}</Button
-          >
+          <Button class="mt-3" type="button" size="sm" variant="ghost" onclick={cancelDeviceLogin}>
+            {m.login_cancel()}
+          </Button>
         </div>
       {/if}
 
@@ -567,28 +729,30 @@
             void completePasskeyUnlock();
           }}
         >
-          <Field.Group
-            ><Field.Description>{m.login_passkey_unlock_description()}</Field.Description
-            ><Field.Field
-              ><Field.Label for="passkey-password">{m.login_master_password()}</Field.Label><Input
+          <Field.Group>
+            <Field.Description>
+              {m.login_passkey_unlock_description()}
+            </Field.Description><Field.Field>
+              <Field.Label for="passkey-password">{m.login_master_password()}</Field.Label><Input
                 id="passkey-password"
                 type="password"
                 bind:value={passkeyPassword}
                 autocomplete="current-password"
                 required
-              /></Field.Field
-            ><Button class="w-full" type="submit" disabled={loading}
-              >{m.login_unlock_vault()}</Button
-            ></Field.Group
-          >
+              />
+            </Field.Field><Button class="w-full" type="submit" disabled={loading}>
+              {m.login_unlock_vault()}
+            </Button>
+          </Field.Group>
         </form>
       {/if}
     </Card.Content>
 
     <Card.Footer class="flex flex-col items-center border-t py-4 gap-2">
-      <a href="/recover-2fa" class="text-sm text-primary font-medium hover:underline"
-        >{m.login_recover()}</a
-      >
+      <div class="flex flex-wrap justify-center gap-x-4 gap-y-2 text-sm font-medium text-primary">
+        <a href="/recover-2fa" class="hover:underline">{m.login_recover()}</a>
+        <a href="/recover-delete" class="hover:underline">{m.ui_account_delete_by_email()}</a>
+      </div>
       <p class="text-sm text-muted-foreground">
         {m.login_no_account()}
         <a href="/register" class="text-primary font-medium hover:underline">

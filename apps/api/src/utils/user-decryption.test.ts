@@ -17,7 +17,11 @@ const user = {
   master_password_salt: null,
   signed_public_key: null,
   security_state: null,
+  security_version: null,
+  wrapped_signing_key: null,
+  verifying_key: null,
   user_key_id: null,
+  v2_upgrade_token: null,
 };
 
 function assertUniqueAliases(value: unknown): void {

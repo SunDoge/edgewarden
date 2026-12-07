@@ -1,5 +1,6 @@
 import { vValidator } from "@hono/valibot-validator";
 import { sql } from "kysely";
+import * as v from "valibot";
 import { factory } from "../../http/factory";
 import {
   AdminPasswordSchema,
@@ -21,11 +22,16 @@ import {
   hashCredential,
 } from "../../services/credential-protection";
 import { conditionalRefreshTokenDeletionQuery } from "../../services/db/batch";
+import { setConfigValueQuery } from "../../services/db/config";
 import {
   loadRegistrationPolicy,
   REGISTRATION_CONFIG_KEY,
   registrationPolicyQuery,
 } from "../../services/registration-policy";
+import {
+  loadV2AutoUpgradePolicy,
+  V2_AUTO_UPGRADE_CONFIG_KEY,
+} from "../../services/v2-upgrade-policy";
 import { errorResponse } from "../../utils/response";
 import { now, toIso } from "../../utils/time";
 import { userYubicoPublicIds } from "../../utils/yubico";
@@ -42,6 +48,7 @@ export const listAdminUsers = factory.createHandlers(async (c) => {
       "role",
       "status",
       "totp_secret",
+      "two_factor_email",
       "yubikey_config",
       "created_at",
       "updated_at",
@@ -64,6 +71,7 @@ export const listAdminUsers = factory.createHandlers(async (c) => {
       status: user.status,
       twoFactorEnabled: Boolean(
         user.totp_secret ||
+          user.two_factor_email ||
           userYubicoPublicIds(user).length ||
           user.has_two_factor_passkey,
       ),
@@ -81,6 +89,37 @@ export const getAdminRegistrationPolicy = factory.createHandlers(async (c) =>
     ...(await loadRegistrationPolicy(c.get("db"), c.env)),
     object: "registrationPolicy",
   }),
+);
+
+export const getAdminV2AutoUpgrade = factory.createHandlers(async (c) =>
+  c.json({ enabled: await loadV2AutoUpgradePolicy(c.get("db")) }),
+);
+
+export const updateAdminV2AutoUpgrade = factory.createHandlers(
+  vValidator(
+    "json",
+    v.object({ ...AdminPasswordSchema.entries, enabled: v.boolean() }),
+  ),
+  async (c) => {
+    const { masterPasswordHash, enabled } = c.req.valid("json");
+    const passwordError = await verifyAdminPassword(c, masterPasswordHash);
+    if (passwordError) return passwordError;
+    const db = c.get("db");
+    await c.get("dbDialect").batch([
+      setConfigValueQuery(db, V2_AUTO_UPGRADE_CONFIG_KEY, String(enabled)),
+      auditEventInsertQuery(db, {
+        actorUserId: c.get("user").id,
+        action: enabled
+          ? "admin.v2-auto-upgrade.enable"
+          : "admin.v2-auto-upgrade.disable",
+        category: "admin",
+        targetType: "config",
+        targetId: V2_AUTO_UPGRADE_CONFIG_KEY,
+        metadata: auditRequestMetadata(c.req.raw),
+      }),
+    ]);
+    return c.json({ enabled });
+  },
 );
 
 export const updateAdminRegistrationPolicy = factory.createHandlers(

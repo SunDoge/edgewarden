@@ -1,16 +1,121 @@
 import {
   type CompiledQuery,
+  type Expression,
   type Kysely,
   type RawBuilder,
   type Selectable,
   sql,
 } from "kysely";
-import type { Ciphers, DB, OrgMembers } from "../../types/db";
+import type {
+  Ciphers,
+  CollectionMembers,
+  DB,
+  OrgMembers,
+  Users,
+} from "../../types/db";
 import { now } from "../../utils/time";
-import { organizationRevisionQuery, revisionQuery } from "../db/batch";
-import type { D1Dialect, EdgewardenBatchQuery } from "../db/d1-dialect";
 import { textColumnInJson } from "../db/json-array";
 import type { CipherPermissions } from "./presentation";
+
+export function confirmedOrganizationMemberships(
+  db: Kysely<DB>,
+  user: Pick<Selectable<Users>, "id" | "security_stamp">,
+) {
+  return db
+    .selectFrom("org_members as member")
+    .innerJoin("organizations as org", "org.id", "member.org_id")
+    .innerJoin("users as actor", "actor.id", "member.user_id")
+    .where("member.user_id", "=", user.id)
+    .where("member.status", "=", "confirmed")
+    .where("org.deletion_requested_at", "is", null)
+    .where("actor.status", "=", "active")
+    .where("actor.deletion_requested_at", "is", null)
+    .where("actor.security_stamp", "=", user.security_stamp);
+}
+
+export function organizationCipherMembership(
+  db: Kysely<DB>,
+  user: Pick<Selectable<Users>, "id" | "security_stamp">,
+  organizationId: string,
+  admin: boolean,
+) {
+  return confirmedOrganizationMemberships(db, user)
+    .where("member.org_id", "=", organizationId)
+    .$if(admin, (query) =>
+      query
+        .where("member.role", "in", ["owner", "admin"])
+        .where("member.access_all", "=", 1),
+    );
+}
+
+export function visibleOrganizationCipherMembership(
+  db: Kysely<DB>,
+  user: Pick<Selectable<Users>, "id" | "security_stamp">,
+  organizationId: string,
+  cipherId: string,
+) {
+  return organizationCipherMembership(db, user, organizationId, false).where(
+    (eb) =>
+      eb.or([
+        eb("member.access_all", "=", 1),
+        eb.exists(
+          eb
+            .selectFrom("cipher_collections as link")
+            .innerJoin(
+              "collection_members as grant",
+              "grant.collection_id",
+              "link.collection_id",
+            )
+            .select("link.cipher_id")
+            .where("link.cipher_id", "=", cipherId)
+            .whereRef("grant.org_member_id", "=", "member.id"),
+        ),
+      ]),
+  );
+}
+
+export function writableOrganizationCipherMembership(
+  db: Kysely<DB>,
+  user: Pick<Selectable<Users>, "id" | "security_stamp">,
+  organizationId: string | Expression<string>,
+  cipherId: string | Expression<string>,
+) {
+  return confirmedOrganizationMemberships(db, user)
+    .select("member.id")
+    .where("member.org_id", "=", organizationId)
+    .where((eb) =>
+      eb.or([
+        eb("member.access_all", "=", 1),
+        eb.exists(
+          eb
+            .selectFrom("cipher_collections as link")
+            .innerJoin(
+              "collection_members as grant",
+              "grant.collection_id",
+              "link.collection_id",
+            )
+            .select("link.cipher_id")
+            .where("link.cipher_id", "=", cipherId)
+            .whereRef("grant.org_member_id", "=", "member.id")
+            .where("grant.read_only", "=", 0),
+        ),
+      ]),
+    );
+}
+
+export function cipherWriteGuard(
+  db: Kysely<DB>,
+  user: Pick<Selectable<Users>, "id" | "security_stamp">,
+  cipher: Pick<Selectable<Ciphers>, "id" | "org_id">,
+) {
+  if (!cipher.org_id) return sql<boolean>`true`;
+  return sql<boolean>`EXISTS ${writableOrganizationCipherMembership(
+    db,
+    user,
+    cipher.org_id,
+    cipher.id,
+  )}`;
+}
 
 export async function getCipherCollectionIds(
   db: Kysely<DB>,
@@ -97,44 +202,135 @@ export async function resolveOrganizationCipherCollectionsForUpdate(
   const candidateIds = [...new Set([...currentCollectionIds, ...requestedIds])];
   const access = await db
     .selectFrom("collection_members")
-    .select(["collection_id", "read_only"])
+    .select(["collection_id", "read_only", "hide_passwords"])
     .where("org_member_id", "=", member.id)
     .where(textColumnInJson("collection_id", candidateIds))
     .execute();
-  const writableIds = new Set(
-    access.filter((row) => row.read_only !== 1).map((row) => row.collection_id),
+  return resolveRestrictedCipherCollections(
+    currentCollectionIds,
+    requestedIds,
+    new Map(access.map((grant) => [grant.collection_id, grant])),
   );
-  if (!currentCollectionIds.some((id) => writableIds.has(id)))
+}
+
+export function resolveRestrictedCipherCollections(
+  currentCollectionIds: string[],
+  requestedIds: string[],
+  access: ReadonlyMap<
+    string,
+    Pick<Selectable<CollectionMembers>, "read_only" | "hide_passwords">
+  >,
+): { collectionIds: string[] } | { error: string } {
+  const writable = (id: string) => access.get(id)?.read_only === 0;
+  if (!currentCollectionIds.some(writable))
     return { error: "Collection is read-only" };
   const currentIds = new Set(currentCollectionIds);
-  if (requestedIds.some((id) => !currentIds.has(id) && !writableIds.has(id)))
+  if (requestedIds.some((id) => !currentIds.has(id) && !writable(id)))
     return { error: "Collection is read-only" };
 
   // Only writable assignments are replaceable by this member. Preserve every
   // existing read-only or inaccessible assignment, matching the official
   // CollectionCipher_UpdateCollections behavior.
-  const retainedIds = currentCollectionIds.filter((id) => !writableIds.has(id));
-  const requestedWritableIds = requestedIds.filter((id) => writableIds.has(id));
-  return {
-    collectionIds: [...new Set([...retainedIds, ...requestedWritableIds])],
-  };
+  const retainedIds = currentCollectionIds.filter((id) => !writable(id));
+  const requestedWritableIds = requestedIds.filter(writable);
+  const collectionIds = [...new Set([...retainedIds, ...requestedWritableIds])];
+  const changesAssignment =
+    collectionIds.length !== currentIds.size ||
+    collectionIds.some((id) => !currentIds.has(id));
+  if (
+    changesAssignment &&
+    !currentCollectionIds.some((id) => access.get(id)?.hide_passwords === 0)
+  )
+    return {
+      error: "Hidden password access cannot change collection assignments",
+    };
+  return { collectionIds };
 }
 
-export async function revisionQueriesForCipher(
+export function organizationCipherCollectionWriteGuard(
   db: Kysely<DB>,
-  cipher: Pick<Selectable<Ciphers>, "user_id" | "org_id">,
-  timestamp = now(),
-): Promise<CompiledQuery[]> {
-  if (cipher.user_id) return [revisionQuery(db, cipher.user_id, timestamp)];
-  if (!cipher.org_id) return [];
-  return [organizationRevisionQuery(db, cipher.org_id, timestamp)];
+  user: Pick<Selectable<Users>, "id" | "security_stamp">,
+  organizationId: string,
+  updates: {
+    id: string;
+    current: string[];
+    collectionIds: string[];
+  }[],
+) {
+  const plans = JSON.stringify(
+    updates.map(({ id, current, collectionIds }) => {
+      const source = new Set(current);
+      const destination = new Set(collectionIds);
+      const changed = [
+        ...current.filter((collectionId) => !destination.has(collectionId)),
+        ...collectionIds.filter((collectionId) => !source.has(collectionId)),
+      ];
+      return { id, current, collectionIds, changed };
+    }),
+  );
+  const membership = organizationCipherMembership(
+    db,
+    user,
+    organizationId,
+    false,
+  )
+    .select("member.id")
+    .where(sql<boolean>`NOT EXISTS (
+      SELECT 1
+      FROM json_each(${plans}) AS plan
+      WHERE
+        -- Collection removals can change links independently of the cipher token.
+        (SELECT COUNT(*) FROM cipher_collections
+          WHERE cipher_id = json_extract(plan.value, '$.id'))
+          <> json_array_length(plan.value, '$.current')
+        OR EXISTS (
+          SELECT 1 FROM json_each(plan.value, '$.current') AS expected
+          WHERE NOT EXISTS (
+            SELECT 1 FROM cipher_collections
+            WHERE cipher_id = json_extract(plan.value, '$.id')
+              AND collection_id = expected.value
+          )
+        )
+        OR EXISTS (
+          SELECT 1 FROM json_each(plan.value, '$.collectionIds') AS destination
+          WHERE NOT EXISTS (
+            SELECT 1 FROM collections
+            WHERE id = destination.value AND org_id = member.org_id
+          )
+        )
+        OR (member.access_all <> 1 AND (
+          NOT EXISTS (
+            SELECT 1 FROM json_each(plan.value, '$.current') AS source
+            JOIN collection_members grant ON grant.collection_id = source.value
+            WHERE grant.org_member_id = member.id AND grant.read_only = 0
+          )
+          OR EXISTS (
+            SELECT 1 FROM json_each(plan.value, '$.changed') AS changed
+            WHERE NOT EXISTS (
+              SELECT 1 FROM collection_members grant
+              WHERE grant.org_member_id = member.id
+                AND grant.collection_id = changed.value AND grant.read_only = 0
+            )
+          )
+          OR (
+            json_array_length(plan.value, '$.changed') > 0
+            AND NOT EXISTS (
+              SELECT 1 FROM json_each(plan.value, '$.current') AS source
+              JOIN collection_members grant ON grant.collection_id = source.value
+              WHERE grant.org_member_id = member.id AND grant.hide_passwords = 0
+            )
+          )
+        ))
+    )`);
+  return sql<boolean>`EXISTS ${membership}`;
 }
 
 export function conditionalCipherRevisionQuery(
   db: Kysely<DB>,
-  cipherId: string,
+  cipherId: string | RawBuilder<string>,
   mutationToken: string,
   timestamp = now(),
+  viewUserId?: string,
 ): CompiledQuery {
   return sql`
 		INSERT INTO user_revisions (user_id, revision_date)
@@ -149,27 +345,7 @@ export function conditionalCipherRevisionQuery(
 		  AND cipher.mutation_token = ${mutationToken}
 		  AND member.status = 'confirmed'
 		  AND member.user_id IS NOT NULL
-		ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
-			user_revisions.revision_date + 1,
-			excluded.revision_date
-		)
-	`.compile(db);
-}
-
-export function conditionalPersonalCipherBulkRevisionQuery(
-  db: Kysely<DB>,
-  userId: string,
-  mutationToken: string,
-  timestamp = now(),
-): CompiledQuery {
-  return sql`
-		INSERT INTO user_revisions (user_id, revision_date)
-		SELECT ${userId}, ${timestamp}
-		WHERE EXISTS (
-			SELECT 1 FROM ciphers
-			WHERE user_id = ${userId}
-			  AND mutation_token = ${mutationToken}
-		)
+		  AND (${viewUserId ?? null} IS NULL OR member.user_id = ${viewUserId ?? null})
 		ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
 			user_revisions.revision_date + 1,
 			excluded.revision_date
@@ -221,62 +397,28 @@ export function bulkCipherMutationClaimQuery(
     : query.where("org_id", "=", owner.organizationId);
 }
 
-export async function executeFencedPersonalCipherBulkMutation(
-  dialect: D1Dialect,
-  db: Kysely<DB>,
-  userId: string,
-  candidates: readonly CipherMutationFenceCandidate[],
-  timestamp: number,
-  buildUpdate: (
-    mutationToken: string,
-    expectedState: RawBuilder<boolean>,
-  ) => EdgewardenBatchQuery,
-  buildFollowups: (mutationToken: string) => EdgewardenBatchQuery[] = () => [],
-): Promise<number> {
-  if (!candidates.length) return 0;
-  const mutationToken = crypto.randomUUID();
-  const serializedState = JSON.stringify(candidates);
-  const expectedState = sql<boolean>`EXISTS (
-		SELECT 1 FROM json_each(${serializedState}) expected
-		WHERE json_extract(expected.value, '$.id') = ciphers.id
-		  AND ciphers.mutation_token IS json_extract(expected.value, '$.mutation_token')
-	)`;
-  const [mutated] = await dialect.batch([
-    buildUpdate(mutationToken, expectedState),
-    conditionalPersonalCipherBulkRevisionQuery(
-      db,
-      userId,
-      mutationToken,
-      timestamp,
-    ),
-    ...buildFollowups(mutationToken),
-  ]);
-  return Number(mutated.numAffectedRows);
-}
-
 export async function validateOrganizationCollections(
   db: Kysely<DB>,
-  userId: string,
+  user: Pick<Selectable<Users>, "id" | "security_stamp">,
   organizationId: string,
   collectionIds: string[],
 ) {
   const uniqueIds = [...new Set(collectionIds)];
   if (!uniqueIds.length)
     return { error: "At least one collection is required" } as const;
-  const member = await db
-    .selectFrom("org_members")
-    .selectAll()
-    .where("org_id", "=", organizationId)
-    .where("user_id", "=", userId)
-    .where("status", "=", "confirmed")
-    .executeTakeFirst();
+  const membership = organizationCipherMembership(
+    db,
+    user,
+    organizationId,
+    false,
+  );
+  const member = await membership.selectAll("member").executeTakeFirst();
   if (!member) return { error: "Organization not found" } as const;
-  const collections = await db
-    .selectFrom("collections")
-    .select("id")
-    .where("org_id", "=", organizationId)
-    .where(textColumnInJson("id", uniqueIds))
-    .execute();
+  const destinations = db
+    .selectFrom("collections as destination")
+    .where("destination.org_id", "=", organizationId)
+    .where(textColumnInJson("destination.id", uniqueIds));
+  const collections = await destinations.select("destination.id").execute();
   if (collections.length !== uniqueIds.length)
     return { error: "Collection not found" } as const;
   if (!member.access_all) {
@@ -290,7 +432,22 @@ export async function validateOrganizationCollections(
     if (writable.length !== uniqueIds.length)
       return { error: "Collection is read-only" } as const;
   }
-  return { member, collectionIds: uniqueIds } as const;
+  const writableCount = destinations
+    .select(({ fn }) => fn.count("destination.id").as("count"))
+    .where(sql<boolean>`(member.access_all = 1 OR EXISTS (
+      SELECT 1 FROM collection_members grant
+      WHERE grant.collection_id = destination.id
+        AND grant.org_member_id = member.id
+        AND grant.read_only = 0
+    ))`);
+  const authorized = membership
+    .select("member.id")
+    .where(sql<boolean>`(${writableCount}) = ${uniqueIds.length}`);
+  return {
+    member,
+    collectionIds: uniqueIds,
+    writeGuard: sql<boolean>`EXISTS ${authorized}`,
+  } as const;
 }
 
 /**
@@ -305,7 +462,7 @@ export function organizationCipherViewStateQuery(
     userId: string;
     folderId: string | null;
     favorite: number;
-    archivedAt: number | null;
+    archivedAt: number | null | undefined;
     updatedAt: number;
     committedMutationToken: string;
   },
@@ -328,7 +485,7 @@ export function organizationCipherViewStateQuery(
           sql<string>`${args.userId}`.as("user_id"),
           sql<string | null>`${args.folderId}`.as("folder_id"),
           sql<number>`${args.favorite}`.as("favorite"),
-          sql<number | null>`${args.archivedAt}`.as("archived_at"),
+          sql<number | null>`${args.archivedAt ?? null}`.as("archived_at"),
           sql<number>`${args.updatedAt}`.as("updated_at"),
         ])
         .where("id", "=", args.cipherId)
@@ -351,10 +508,11 @@ export function visibleOrganizationCipherViewBulkUpsertQuery(
     userId: string;
     cipherIds: string[];
     updatedAt: number;
+    destinationExists: Expression<boolean>;
     folderId?: string | null;
     archivedAt?: number | null;
   },
-): CompiledQuery {
+) {
   const ids = JSON.stringify([...new Set(args.cipherIds)]);
   const folder =
     args.folderId === undefined
@@ -365,13 +523,12 @@ export function visibleOrganizationCipherViewBulkUpsertQuery(
       ? sql`current_view.archived_at`
       : sql`${args.archivedAt}`;
   const changed =
-    args.folderId !== undefined && args.archivedAt !== undefined
-      ? sql<boolean>`current_view.folder_id IS NOT ${args.folderId}
-				OR current_view.archived_at IS NOT ${args.archivedAt}`
-      : args.folderId !== undefined
-        ? sql<boolean>`current_view.folder_id IS NOT ${args.folderId}`
-        : sql<boolean>`current_view.archived_at IS NOT ${args.archivedAt ?? null}`;
-  return sql`
+    args.folderId !== undefined
+      ? sql<boolean>`current_view.folder_id IS NOT ${args.folderId}`
+      : args.archivedAt === null
+        ? sql<boolean>`current_view.archived_at IS NOT NULL`
+        : sql<boolean>`current_view.archived_at IS NULL`;
+  return sql<{ id: string }>`
 		INSERT INTO cipher_user_settings (
 			cipher_id, user_id, folder_id, favorite, archived_at, updated_at
 		)
@@ -383,6 +540,8 @@ export function visibleOrganizationCipherViewBulkUpsertQuery(
 			${archived},
 			${args.updatedAt}
 		FROM ciphers cipher
+		INNER JOIN organizations org
+			ON org.id = cipher.org_id AND org.deletion_requested_at IS NULL
 		INNER JOIN org_members member
 			ON member.org_id = cipher.org_id
 		 AND member.user_id = ${args.userId}
@@ -391,7 +550,9 @@ export function visibleOrganizationCipherViewBulkUpsertQuery(
 			ON current_view.cipher_id = cipher.id
 		 AND current_view.user_id = ${args.userId}
 		WHERE cipher.id IN (SELECT value FROM json_each(${ids}))
-		  AND cipher.deleted_at IS NULL
+		  AND cipher.purge_token IS NULL
+		  AND (cipher.purge_after IS NULL OR cipher.purge_after > ${args.updatedAt})
+		  AND ${args.destinationExists}
 		  AND (${changed})
 		  AND (
 			member.access_all = 1
@@ -409,5 +570,6 @@ export function visibleOrganizationCipherViewBulkUpsertQuery(
 			favorite = excluded.favorite,
 			archived_at = excluded.archived_at,
 			updated_at = excluded.updated_at
+		RETURNING cipher_id AS id
 	`.compile(db);
 }

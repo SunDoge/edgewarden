@@ -1,12 +1,18 @@
 import { type Kysely, sql } from "kysely";
 import type { DB } from "../../../types/db";
 import { now } from "../../../utils/time";
+import type { AttachmentUploadClaims } from "../../../utils/jwt";
+import { writableAttachmentCipherQuery } from "../attachment-access";
 
 export function publishPendingAttachmentQuery(
   db: Kysely<DB>,
   args: {
     attachmentId: string;
     cipherId: string;
+    userId: string;
+    securityStamp?: string;
+    device?: AttachmentUploadClaims["device"];
+    organizationAdmin: boolean;
     fileName: string;
     key: string;
     fileSize: number;
@@ -16,6 +22,14 @@ export function publishPendingAttachmentQuery(
     authorizationTime: number;
   },
 ) {
+  const authorized = writableAttachmentCipherQuery(
+    db,
+    args.cipherId,
+    args.userId,
+    args.authorizationTime,
+    args.securityStamp,
+    { organizationAdmin: args.organizationAdmin, device: args.device },
+  );
   return sql`
 		INSERT OR IGNORE INTO attachments (
 			id, cipher_id, file_name, size, size_name, key, storage_key, created_at
@@ -30,6 +44,10 @@ export function publishPendingAttachmentQuery(
 		  AND upload.key = ${args.key}
 		  AND upload.size = ${args.fileSize}
 		  AND upload.expires_at > ${args.authorizationTime}
+		  AND upload.organization_admin = ${Number(args.organizationAdmin)}
+		  AND (upload.uploader_id IS NULL OR upload.uploader_id = ${args.userId})
+		  AND (upload.security_stamp IS NULL OR upload.security_stamp = ${args.securityStamp ?? null})
+		  AND EXISTS ${authorized}
 	`.compile(db);
 }
 
@@ -49,7 +67,8 @@ export function completePendingAttachmentUploadQuery(
 	`.compile(db);
 }
 
-// Attachment metadata and cipher revisions must be committed together so clients never observe a stale attachment list.
+// Advance both the sync revision and the compare-and-swap token so an edit
+// based on the earlier cipher cannot commit with a stale revision.
 export function attachmentCipherUpdateQuery(
   db: Kysely<DB>,
   cipherId: string,
@@ -59,7 +78,8 @@ export function attachmentCipherUpdateQuery(
 ) {
   return sql`
 		UPDATE ciphers
-		SET updated_at = ${timestamp}
+		SET updated_at = MAX(updated_at + 1, ${timestamp}),
+		    mutation_token = ${crypto.randomUUID()}
 		WHERE id = ${cipherId}
 		  AND EXISTS (
 			SELECT 1 FROM attachments
@@ -116,7 +136,8 @@ export function deletedAttachmentCipherUpdateQuery(
 ) {
   return sql`
 		UPDATE ciphers
-		SET updated_at = ${timestamp}
+		SET updated_at = MAX(updated_at + 1, ${timestamp}),
+		    mutation_token = ${deletionToken}
 		WHERE id = ${cipherId}
 		  AND EXISTS (
 			SELECT 1 FROM attachments

@@ -2,7 +2,7 @@
   import * as m from "#lib/paraglide/messages.js";
 
   import { CipherType } from "@edgewarden/shared";
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { toast } from "svelte-sonner";
   import { match } from "ts-pattern";
   import { page } from "$app/state";
@@ -10,6 +10,7 @@
   import VaultDialogs from "#lib/components/vault/VaultDialogs.svelte";
   import VaultItemList from "#lib/components/vault/VaultItemList.svelte";
   import VaultNavigation from "#lib/components/vault/VaultNavigation.svelte";
+  import VaultRepromptDialog from "#lib/components/vault/VaultRepromptDialog.svelte";
   import * as AlertDialog from "#lib/components/ui/alert-dialog/index.js";
   import { calcTotpNow } from "#lib/services/crypto.ts";
   import type { VaultBulkAction } from "#lib/services/vault-cipher-actions.ts";
@@ -25,7 +26,7 @@
     findDuplicateFolderGroups,
     mergeDuplicateVaultFolders,
   } from "#lib/services/vault-folder-actions.ts";
-  import type { VaultAttachment } from "#lib/services/vault-types.ts";
+  import type { VaultAttachment, VaultCipher } from "#lib/services/vault-types.ts";
   import { createVaultFolderManager } from "#lib/services/vault-folder-manager.svelte.ts";
   import { createVaultAttachmentManager } from "#lib/services/vault-attachment-manager.svelte.ts";
   import { createVaultBulkManager } from "#lib/services/vault-bulk-manager.svelte.ts";
@@ -41,6 +42,7 @@
   let totpLive = $state<{ code: string; remain: number } | null>(null);
   let mobileSidebarOpen = $state(false);
   let mobileDetailOpen = $state(false);
+  let repromptResult = $state<((confirmed: boolean) => void) | null>(null);
   let pendingConfirmation = $state<
     | { kind: "merge-folders" }
     | { kind: "delete-attachment"; attachment: VaultAttachment }
@@ -76,40 +78,85 @@
     confirm: (action) => {
       pendingConfirmation = { kind: "bulk", action };
     },
-    resolveOwnerKey: itemManager.resolveOwnerKey,
   });
 
-  async function updateTotp() {
-    if (itemState.selected?.type === CipherType.Login && itemState.selected.login?.totp) {
-      try {
-        const res = await calcTotpNow(itemState.selected.login.totp);
-        totpLive = res;
-      } catch {
-        totpLive = null;
-      }
-    } else {
-      totpLive = null;
-    }
+  function resolveReprompt(confirmed: boolean) {
+    const resolve = repromptResult;
+    repromptResult = null;
+    resolve?.(confirmed);
+  }
+  onDestroy(() => resolveReprompt(false));
+
+  async function confirmItems(items: VaultCipher[]) {
+    if (!vault.isUnlocked || items.length === 0 || repromptResult) return false;
+    if (!items.some((item) => item.reprompt !== 0)) return true;
+    const confirmed = await new Promise<boolean>((resolve) => { repromptResult = resolve; });
+    return confirmed && vault.isUnlocked && items.every((item) => {
+      const current = vault.ciphers.find((cipher) => cipher.id === item.id);
+      return current && current.revisionDate === item.revisionDate && current.reprompt === item.reprompt &&
+        current.hidePasswords === item.hidePasswords && current.readOnly === item.readOnly;
+    });
+  }
+
+  async function openItem(item: VaultCipher) {
+    if (!(await confirmItems([item]))) return;
+    itemManager.cancelEdit();
+    itemManager.select(vault.ciphers.find((cipher) => cipher.id === item.id) ?? null);
+    mobileDetailOpen = !!itemState.selected;
+  }
+
+  async function withSelectedItem(action: () => void | Promise<void>) {
+    const item = itemState.selected;
+    if (item && await confirmItems([item]) && itemState.selected?.id === item.id)
+      await action();
+  }
+
+  async function withBulkItems(action: () => void | Promise<void>) {
+    const ids = bulkManager.selectedIdList;
+    if (await confirmItems(vault.ciphers.filter((item) => ids.includes(item.id))) &&
+      bulkManager.selectedIdList === ids) await action();
   }
 
   $effect(() => {
-    itemState.selected;
-    updateTotp();
-
-    const interval = window.setInterval(() => {
-      updateTotp();
-    }, 1000);
+    const item = itemState.selected;
+    const secret = item?.type === CipherType.Login ? item.login?.totp : undefined;
+    totpLive = null;
+    if (!secret) return;
+    const update = async () => {
+      const code = await calcTotpNow(secret).catch(() => null);
+      if (itemState.selected === item) totpLive = code;
+    };
+    void update();
+    const interval = window.setInterval(() => void update(), 1000);
 
     return () => {
       clearInterval(interval);
     };
   });
 
-  onMount(async () => {
+  onMount(() => {
     const requestedCipherId = page.url.searchParams.get("cipher");
     if (requestedCipherId) {
-      itemManager.select(vault.ciphers.find((cipher) => cipher.id === requestedCipherId) ?? null);
+      const item = vault.ciphers.find((cipher) => cipher.id === requestedCipherId);
+      if (item) void openItem(item);
     }
+  });
+
+  $effect(() => {
+    const selected = itemState.selected;
+    if (!selected) return;
+    const latest = vault.ciphers.find((cipher) => cipher.id === selected.id);
+    if (latest?.reprompt && !selected.reprompt) {
+      itemManager.select(null);
+      itemManager.cancelEdit();
+      return;
+    }
+    const permissionsChanged =
+      !latest || latest.readOnly !== selected.readOnly ||
+      latest.hidePasswords !== selected.hidePasswords;
+    if (permissionsChanged && itemState.isEditing) itemManager.cancelEdit();
+    if ((!itemState.isEditing || permissionsChanged) && latest !== selected)
+      itemManager.select(latest ?? null);
   });
 
   // Derived filtering
@@ -221,15 +268,15 @@
       bind:searchQuery
       bind:duplicateMode
       bind:sortMode
-      bind:selectedItem={itemState.selected}
+      selectedItem={itemState.selected}
       selectedIds={bulkManager.selectedIds}
       selectedCount={bulkManager.count}
       onToggleSelection={bulkManager.toggle}
-      onBulkAction={bulkManager.run}
+      onBulkAction={(action) => withBulkItems(() => bulkManager.run(action))}
       onClearSelection={bulkManager.clear}
       onSelectRedundant={bulkManager.selectRedundant}
-      onMove={bulkManager.openMove}
-      onSelectItem={() => (mobileDetailOpen = true)}
+      onMove={() => withBulkItems(bulkManager.openMove)}
+      onSelectItem={openItem}
       onOpenFilters={() => (mobileSidebarOpen = true)}
     />
   </div>
@@ -238,6 +285,7 @@
     visible={mobileDetailOpen}
     isCreating={itemState.isCreating}
     isEditing={itemState.isEditing}
+    saving={itemState.saving}
     bind:editor={itemState.editor}
     selectedItem={itemState.selected}
     folders={vault.folders}
@@ -249,21 +297,27 @@
     isSyncing={vault.isSyncing}
     onBack={() => {
       if (itemState.isCreating || itemState.isEditing) itemManager.cancelEdit();
-      else mobileDetailOpen = false;
+      else {
+        itemManager.select(null);
+        mobileDetailOpen = false;
+      }
     }}
     onSave={itemManager.save}
-    onDelete={itemManager.requestDelete}
+    onDelete={() => withSelectedItem(itemManager.requestDelete)}
     onCancel={itemManager.cancelEdit}
     onFavorite={itemManager.toggleFavorite}
-    onArchive={itemManager.toggleArchive}
-    onRestore={itemManager.restore}
-    onEdit={itemManager.startEdit}
-    onCloneToPersonal={itemManager.cloneToPersonal}
+    onArchive={() => withSelectedItem(itemManager.toggleArchive)}
+    onRestore={() => withSelectedItem(itemManager.restore)}
+    onEdit={() => withSelectedItem(itemManager.startEdit)}
+    onCloneToPersonal={() => withSelectedItem(itemManager.cloneToPersonal)}
     onAttachmentUpload={attachmentManager.upload}
-    onAttachmentDownload={attachmentManager.download}
-    onAttachmentDelete={attachmentManager.requestDelete}
+    onAttachmentDownload={(attachment) => withSelectedItem(() => attachmentManager.download(attachment))}
+    onAttachmentUpgrade={(attachment) => withSelectedItem(() => attachmentManager.upgrade(attachment))}
+    onAttachmentDelete={(attachment) => withSelectedItem(() => attachmentManager.requestDelete(attachment))}
   />
 </div>
+
+{#if repromptResult}<VaultRepromptDialog onResult={resolveReprompt} />{/if}
 
 <VaultDialogs
   bind:deleteOpen={itemState.deleteDialogOpen}

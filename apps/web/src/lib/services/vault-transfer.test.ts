@@ -1,8 +1,13 @@
 import { createHash } from "node:crypto";
-import { CipherType } from "@edgewarden/shared";
+import {
+  CipherImportSchema,
+  type CipherResponse,
+  CipherType,
+} from "@edgewarden/shared";
 import { argon2id } from "hash-wasm";
+import { parse } from "valibot";
 import { describe, expect, it } from "vitest";
-import { decryptCipher } from "./cipher-crypto";
+import { decryptCipher, decryptSealedCipher } from "./cipher-crypto";
 import {
   decryptPasswordProtectedExport,
   encryptPasswordProtectedExport,
@@ -17,6 +22,7 @@ import {
   parseVaultImport,
   parseVaultImportFile,
 } from "./vault-transfer";
+import { decryptV2VaultText, makeV2AccountKey } from "./vault-v2-crypto";
 
 describe("vault import and export", () => {
   it("creates a portable Bitwarden password-protected export", async () => {
@@ -292,6 +298,67 @@ describe("vault import and export", () => {
     expect(document.items[0]).not.toHaveProperty("key");
   });
 
+  it("round-trips a V2 item, its folder, and archive status through portable JSON", async () => {
+    const key = makeV2AccountKey();
+    const source = {
+      id: "sample-item",
+      folderId: "sample-folder",
+      type: CipherType.Login,
+      name: "Private item",
+      notes: "Private notes",
+      favorite: true,
+      reprompt: 1,
+      archivedDate: "2026-07-08T09:10:11.000Z",
+      login: { username: "alice", password: "sample-password" },
+      fields: [{ type: 0, name: "sample key", value: "sample value" }],
+    };
+    const payload = parse(
+      CipherImportSchema,
+      await encryptTransferDocument(
+        {
+          folders: [{ id: "sample-folder", name: "Private folder" }],
+          items: [source],
+          warnings: [],
+        },
+        key,
+      ),
+    );
+    expect(payload.folderRelationships).toEqual([{ key: 0, value: 0 }]);
+    expect(payload.folders[0].name).toMatch(/^7\./);
+    expect(payload.ciphers[0].key).toMatch(/^7\./);
+    expect(payload.ciphers[0].archivedDate).toBe(source.archivedDate);
+    expect(JSON.stringify(payload)).not.toMatch(
+      /Private|alice|sample-password|sample value/,
+    );
+    const raw = {
+      ...payload.ciphers[0],
+      id: source.id,
+      folderId: source.folderId,
+      name: null,
+    } as CipherResponse;
+    expect(() => buildPlainExportDocument([], [raw])).toThrow();
+    const opened = await decryptSealedCipher(raw, key);
+    const folderName = await decryptV2VaultText(payload.folders[0].name, key);
+    const document = buildPlainExportDocument(
+      [
+        {
+          object: "folder",
+          id: source.folderId,
+          name: folderName,
+          revisionDate: source.archivedDate,
+        },
+      ],
+      [opened],
+    );
+    const imported = parseVaultImport(buildBitwardenJson(document));
+    expect(imported.folders).toEqual([
+      { id: source.folderId, name: "Private folder" },
+    ]);
+    expect(imported.items[0]).toMatchObject(source);
+    expect(document.items[0]).not.toHaveProperty("key");
+    expect(document.items[0]).not.toHaveProperty("data");
+  });
+
   it("parses quoted browser CSV fields and folder relationships", () => {
     const parsed = parseVaultImport(
       'name,url,username,password,folder,extra\r\n"Example, Inc",https://example.com,me,"p""ass",Work,"line 1\nline 2"',
@@ -527,8 +594,7 @@ describe("vault import and export", () => {
           },
         ],
       },
-      encKey,
-      macKey,
+      { algorithm: "legacy", encKey, macKey },
       (update) => progress.push(update),
     );
     const serialized = JSON.stringify(payload);
@@ -584,7 +650,51 @@ describe("vault import and export", () => {
     ]);
   });
 
-  it("reuses an existing folder and coalesces duplicate incoming folder names", async () => {
+  it("preserves distinct same-named folders in a Bitwarden JSON import", async () => {
+    const incoming = parseVaultImport(
+      JSON.stringify({
+        folders: [
+          { id: "source-a", name: "Work" },
+          { id: "source-b", name: "Work" },
+        ],
+        items: ["source-a", "source-b"].map((folderId) => ({
+          folderId,
+          type: CipherType.Login,
+          name: "Same name and credentials",
+          login: { username: "alice", password: "secret" },
+        })),
+      }),
+      "json",
+    );
+    const result = deduplicateTransferDocument(incoming, {
+      folders: [{ id: "existing-work", name: "Work" }],
+      items: [{ ...incoming.items[0], folderId: "existing-work" }],
+      warnings: [],
+    });
+    expect(result.duplicateItems).toBe(0);
+    expect(result.duplicateFolders).toBe(0);
+    const encKey = crypto.getRandomValues(new Uint8Array(32));
+    const macKey = crypto.getRandomValues(new Uint8Array(32));
+    for (const document of [result.document, result.completeDocument]) {
+      const payload = await encryptTransferDocument(document, {
+        algorithm: "legacy",
+        encKey,
+        macKey,
+      });
+      expect(payload.folders).toHaveLength(2);
+      expect(payload.folders.map(({ id }) => id)).toEqual([
+        undefined,
+        undefined,
+      ]);
+      expect(payload.folderRelationships).toEqual([
+        { key: 0, value: 0 },
+        { key: 1, value: 1 },
+      ]);
+      expect(payload.ciphers).toHaveLength(2);
+    }
+  });
+
+  it("coalesces folder rows that explicitly reuse the same destination ID", async () => {
     const encKey = crypto.getRandomValues(new Uint8Array(32));
     const macKey = crypto.getRandomValues(new Uint8Array(32));
     const payload = await encryptTransferDocument(
@@ -599,8 +709,7 @@ describe("vault import and export", () => {
           { folderId: "source-b", type: CipherType.Login, name: "Two" },
         ],
       },
-      encKey,
-      macKey,
+      { algorithm: "legacy", encKey, macKey },
     );
 
     expect(payload.folders).toHaveLength(1);

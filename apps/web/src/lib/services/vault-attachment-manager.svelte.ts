@@ -3,12 +3,14 @@ import { toast } from "svelte-sonner";
 import { deleteAttachmentApi } from "./api-vault";
 import {
   downloadVaultAttachment,
+  saveVaultAttachment,
+  upgradeLegacyVaultAttachment,
   uploadVaultAttachment,
 } from "./vault-attachments";
 import type { VaultAttachment, VaultCipher } from "./vault-types";
 import {
   applyVaultResourceUpdate,
-  getOrganizationKey,
+  getVaultOwnerKey,
   syncVaultData,
   vault,
 } from "#lib/stores/vault.svelte.ts";
@@ -32,7 +34,8 @@ export function createVaultAttachmentManager(options: {
     } catch {
       await syncVaultData();
     }
-    options.select(vault.ciphers.find((cipher) => cipher.id === id) ?? null);
+    if (options.selected()?.id === id)
+      options.select(vault.ciphers.find((cipher) => cipher.id === id) ?? null);
   }
 
   return {
@@ -45,18 +48,20 @@ export function createVaultAttachmentManager(options: {
       const cipher = options.selected();
       input.value = "";
       if (!file || !cipher || cipher.deletedDate || cipher.readOnly) return;
-      const ownerKey = cipher.organizationId
-        ? getOrganizationKey(cipher.organizationId)
-        : vault.symEncKey && vault.symMacKey
-          ? { encKey: vault.symEncKey, macKey: vault.symMacKey }
-          : null;
+      const ownerKey = getVaultOwnerKey(cipher.organizationId);
       if (!ownerKey) {
         toast.error(m.ui_keys_are_not_ready_unlock_your_vault_again());
         return;
       }
       busy = "upload";
       try {
-        await uploadVaultAttachment(cipher, file, ownerKey);
+        await uploadVaultAttachment(
+          cipher,
+          file,
+          ownerKey.algorithm === "legacy"
+            ? { encKey: ownerKey.encKey, macKey: ownerKey.macKey }
+            : ownerKey,
+        );
         await refresh(cipher.id);
       } catch (caught) {
         toast.error(
@@ -73,20 +78,50 @@ export function createVaultAttachmentManager(options: {
       if (!cipher) return;
       busy = attachment.id;
       try {
-        const downloaded = await downloadVaultAttachment(cipher.id, attachment);
-        const bytes = downloaded.bytes.buffer.slice(
-          downloaded.bytes.byteOffset,
-          downloaded.bytes.byteOffset + downloaded.bytes.byteLength,
-        ) as ArrayBuffer;
-        const url = URL.createObjectURL(new Blob([bytes]));
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = downloaded.fileName;
-        anchor.click();
-        setTimeout(() => URL.revokeObjectURL(url), 0);
+        saveVaultAttachment(await downloadVaultAttachment(cipher.id, attachment));
       } catch (caught) {
         toast.error(
           m.ui_unable_to_download_attachment_value({
+            value0: errorDetail(caught),
+          }),
+        );
+      } finally {
+        busy = null;
+      }
+    },
+    async upgrade(attachment: VaultAttachment) {
+      const cipher = options.selected();
+      if (
+        busy ||
+        !cipher ||
+        cipher.deletedDate ||
+        cipher.readOnly ||
+        !cipher.attachments?.some(
+          ({ id, key }) => id === attachment.id && key === null,
+        )
+      )
+        return;
+      const ownerKey = getVaultOwnerKey(cipher.organizationId);
+      if (!ownerKey) {
+        toast.error(m.ui_keys_are_not_ready_unlock_your_vault_again());
+        return;
+      }
+      busy = `upgrade:${attachment.id}`;
+      try {
+        const replacementId = await upgradeLegacyVaultAttachment(
+          cipher,
+          attachment,
+          ownerKey.algorithm === "legacy"
+            ? { encKey: ownerKey.encKey, macKey: ownerKey.macKey }
+            : ownerKey,
+        );
+        if (replacementId)
+          toast.success(m.ui_attachment_encryption_upgraded());
+        else toast.warning(m.ui_attachment_upgrade_original_not_removed());
+        await refresh(cipher.id);
+      } catch (caught) {
+        toast.error(
+          m.ui_unable_to_upgrade_attachment_value({
             value0: errorDetail(caught),
           }),
         );

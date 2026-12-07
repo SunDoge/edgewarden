@@ -1,6 +1,10 @@
 import { type Kysely, type Selectable, sql } from "kysely";
 import type { DB, Devices } from "../../types/db";
 import { now } from "../../utils/time";
+import {
+  AUTH_REQUEST_TTL_SECONDS,
+  latestUserAuthRequestId,
+} from "./auth-requests";
 
 export async function getDevice(
   db: Kysely<DB>,
@@ -41,6 +45,38 @@ export async function getDevicesByUserId(
     .selectAll()
     .where("user_id", "=", userId)
     .orderBy("updated_at", "desc")
+    .execute();
+}
+
+export function getDevicesWithPendingAuthRequests(
+  db: Kysely<DB>,
+  userId: string,
+) {
+  const cutoff = now() - AUTH_REQUEST_TTL_SECONDS;
+  return db
+    .selectFrom("devices as device")
+    .leftJoin("auth_requests as pending", (join) =>
+      join
+        .on(
+          "pending.id",
+          "=",
+          latestUserAuthRequestId(
+            db,
+            sql.ref<string>("device.user_id"),
+            sql.ref<string>("device.device_identifier"),
+            cutoff,
+          ),
+        )
+        .on("pending.approved", "is", null)
+        .on("pending.response_date", "is", null),
+    )
+    .where("device.user_id", "=", userId)
+    .selectAll("device")
+    .select([
+      "pending.id as pending_request_id",
+      "pending.creation_date as pending_request_created_at",
+    ])
+    .orderBy("device.updated_at", "desc")
     .execute();
 }
 

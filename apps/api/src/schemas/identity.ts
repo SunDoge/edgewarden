@@ -1,7 +1,42 @@
 import * as v from "valibot";
 
+// The Rust SDK sends enum names. Other official clients send the byte value.
+const deviceTypeNames = [
+  "Android",
+  "iOS",
+  "ChromeExtension",
+  "FirefoxExtension",
+  "OperaExtension",
+  "EdgeExtension",
+  "WindowsDesktop",
+  "MacOsDesktop",
+  "LinuxDesktop",
+  "ChromeBrowser",
+  "FirefoxBrowser",
+  "OperaBrowser",
+  "EdgeBrowser",
+  "IEBrowser",
+  "UnknownBrowser",
+  "AndroidAmazon",
+  "UWP",
+  "SafariBrowser",
+  "VivaldiBrowser",
+  "VivaldiExtension",
+  "SafariExtension",
+  "SDK",
+  "Server",
+  "WindowsCLI",
+  "MacOsCLI",
+  "LinuxCLI",
+  "DuckDuckGoBrowser",
+];
+
 const deviceTypeFormValue = v.pipe(
   v.string(),
+  v.transform((value) => {
+    const type = deviceTypeNames.indexOf(value);
+    return type === -1 ? value : String(type);
+  }),
   v.regex(/^(?:0|[1-9]\d{0,2})$/, "Device type must be an integer"),
   v.check(
     (value) => Number(value) <= 255,
@@ -33,6 +68,8 @@ export const TokenFormSchema = v.object({
   TwoFactorProvider: v.optional(v.string()),
   twoFactorRemember: v.optional(v.string()),
   TwoFactorRemember: v.optional(v.string()),
+  newDeviceOtp: v.optional(v.pipe(v.string(), v.maxLength(32))),
+  NewDeviceOtp: v.optional(v.pipe(v.string(), v.maxLength(32))),
   // Device fields
   deviceIdentifier: v.optional(v.pipe(v.string(), v.maxLength(50))),
   DeviceIdentifier: v.optional(v.pipe(v.string(), v.maxLength(50))),
@@ -46,13 +83,14 @@ export const TokenFormSchema = v.object({
   authRequest: v.optional(v.pipe(v.string(), v.maxLength(36))),
   AuthRequest: v.optional(v.pipe(v.string(), v.maxLength(36))),
   // Client creds
-  client_id: v.optional(v.string()),
+  client_id: v.optional(v.pipe(v.string(), v.trim(), v.maxLength(128))),
   client_secret: v.optional(v.string()),
+  scope: v.optional(v.pipe(v.string(), v.trim(), v.maxLength(256))),
   // Anonymous Send access grant
   send_id: v.optional(v.string()),
   password_hash_b64: v.optional(v.string()),
-  email: v.optional(v.string()),
-  otp: v.optional(v.string()),
+  email: v.optional(v.pipe(v.string(), v.maxLength(254))),
+  otp: v.optional(v.pipe(v.string(), v.maxLength(32))),
   // Passkey grant
   token: v.optional(v.string()),
   deviceResponse: v.optional(v.unknown()),
