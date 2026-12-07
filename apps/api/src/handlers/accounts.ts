@@ -18,7 +18,10 @@ import {
 import { isPasswordWrappedV2Key } from "../schemas/registration";
 import { rotateUserApiKey } from "../services/account-api-key";
 import { verifyAccountActionSecret } from "../services/account-action-verification";
-import { notifyAccountLogout } from "../services/account-logout";
+import {
+  notifyAccountLogout,
+  notifyRevokedAccountSessions,
+} from "../services/account-logout";
 import { newDeviceVerificationEnabled } from "../services/login-email-codes";
 import {
   hashPasswordServer,
@@ -437,7 +440,8 @@ async function rewrapMasterPasswordKey(
   if (updated.numAffectedRows !== 1n)
     return errorResponse("Password was changed by another request.", 409);
 
-  notifyAccountLogout(c);
+  if (data.kdf) notifyRevokedAccountSessions(c, user.id, user.security_stamp);
+  else notifyAccountLogout(c);
   return new Response(null, { status: 200 });
 }
 

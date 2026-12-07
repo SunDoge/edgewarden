@@ -58,6 +58,7 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
       }),
     });
     assert.equal(registration.status, 204, await registration.clone().text());
+    const deviceIdentifier = crypto.randomUUID();
     const login = async (password = MASTER_PASSWORD_HASH) => {
       const response = await request("/identity/connect/token", {
         method: "POST",
@@ -66,6 +67,8 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
           grant_type: "password",
           username: email,
           password,
+          deviceIdentifier,
+          deviceType: "0",
         }),
       });
       assert.equal(response.status, 200, await response.clone().text());
@@ -159,9 +162,9 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
           key: "rewrapped-same-user-key",
         }),
       });
-    const broadcasts: unknown[] = [];
+    const broadcasts: { type: string; contextId: string | null }[] = [];
     const originalRealtime = context.bindings.REALTIME;
-    context.bindings.REALTIME = {
+    const captureRealtime = {
       getByName: () => ({
         fetch: async (_input: RequestInfo, init: RequestInit) => {
           broadcasts.push(JSON.parse(String(init.body)));
@@ -169,13 +172,15 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
         },
       }),
     } as unknown as CloudflareBindings["REALTIME"];
+    context.bindings.REALTIME = captureRealtime;
     try {
       assert.equal((await changePassword("incorrect-password")).status, 400);
-      assert.deepEqual(broadcasts, []);
+      assert.equal(broadcasts.length, 0);
       const changed = await changePassword(MASTER_PASSWORD_HASH);
       assert.equal(changed.status, 200, await changed.clone().text());
       assert.equal(broadcasts.length, 1);
-      assert.equal((broadcasts[0] as { type: string }).type, "logout");
+      assert.equal(broadcasts[0].type, "logout");
+      assert.equal(broadcasts[0].contextId, deviceIdentifier);
     } finally {
       context.bindings.REALTIME = originalRealtime;
     }
@@ -251,8 +256,17 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
       /malformed-wrapped-key|new-client-password-hash|argon2-client-password-hash/,
     );
     assert.equal((await sync()).userDecryption.userKeyId, recorded);
-    const kdfUpdated = await updateKdf(kdfChange);
-    assert.equal(kdfUpdated.status, 200, await kdfUpdated.clone().text());
+    broadcasts.length = 0;
+    context.bindings.REALTIME = captureRealtime;
+    try {
+      const kdfUpdated = await updateKdf(kdfChange);
+      assert.equal(kdfUpdated.status, 200, await kdfUpdated.clone().text());
+      assert.equal(broadcasts.length, 1);
+      assert.equal(broadcasts[0].type, "logout");
+      assert.equal(broadcasts[0].contextId, null);
+    } finally {
+      context.bindings.REALTIME = originalRealtime;
+    }
     const invalidSession = await request("/api/sync", {
       headers: { authorization: `Bearer ${token}` },
     });
