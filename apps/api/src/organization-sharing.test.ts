@@ -666,15 +666,37 @@ test("single-item archive and unarchive preserve the member's other view setting
 test("bulk lifecycle operations include writable shared items and return restored revisions", async () => {
   const client = h.authenticated(manager.accessToken);
   const ownerClient = h.authenticated(owner.accessToken);
-  const ids = [manager.cipherId, shared, owner.cipherId];
+  const readOnly = crypto.randomUUID();
+  await run(
+    "INSERT INTO collection_members (collection_id,org_member_id,org_id,read_only,hide_passwords) VALUES (?,?,?,1,1)",
+    hidden,
+    managerMember,
+    org,
+  );
+  await run(
+    "INSERT INTO ciphers (id,org_id,type,name,data,created_at,updated_at) VALUES (?,?,1,'encrypted-read-only','{}',1,1)",
+    readOnly,
+    org,
+  );
+  await run(
+    "INSERT INTO cipher_collections (cipher_id,collection_id,org_id) VALUES (?,?,?)",
+    readOnly,
+    hidden,
+    org,
+  );
+  const ids = [manager.cipherId, shared, owner.cipherId, readOnly];
   const read = async (actor: typeof client, id: string) =>
-    expectJson<{ id: string; deletedDate: string | null; revisionDate: string }>(
-      await actor.request(`/api/ciphers/${id}`),
-    );
+    expectJson<{
+      id: string;
+      deletedDate: string | null;
+      revisionDate: string;
+    }>(await actor.request(`/api/ciphers/${id}`));
   const trash = () =>
     client.json("/api/ciphers/delete", { ids }, { method: "PUT" });
   const ownerRevision = async () =>
-    expectJson<number>(await ownerClient.request("/api/accounts/revision-date"));
+    expectJson<number>(
+      await ownerClient.request("/api/accounts/revision-date"),
+    );
   const push = vi
     .spyOn(pushRelay, "publishUserVaultPushes")
     .mockResolvedValue(undefined);
@@ -686,8 +708,9 @@ test("bulk lifecycle operations include writable shared items and return restore
   expect(await ownerRevision()).toBe(before);
 
   await run(
-    "UPDATE collection_members SET read_only=0 WHERE org_member_id=?",
+    "UPDATE collection_members SET read_only=0 WHERE org_member_id=? AND collection_id=?",
     managerMember,
+    allowed,
   );
   expect((await trash()).status).toBe(200);
   expect((await read(ownerClient, shared)).deletedDate).not.toBeNull();
@@ -700,7 +723,12 @@ test("bulk lifecycle operations include writable shared items and return restore
     ]),
   );
   const trashedRevision = (await read(ownerClient, shared)).revisionDate;
-  const restore = async () =>
+  const personal = await expectJson<Cipher>(
+    await client.request(`/api/ciphers/${manager.cipherId}/restore`, {
+      method: "PUT",
+    }),
+  );
+  const restore = async (selection = ids) =>
     expectJson<{
       object: string;
       continuationToken: null;
@@ -710,7 +738,13 @@ test("bulk lifecycle operations include writable shared items and return restore
         revisionDate: string;
         deletedDate: string | null;
       }[];
-    }>(await client.json("/api/ciphers/restore", { ids }, { method: "PUT" }));
+    }>(
+      await client.json(
+        "/api/ciphers/restore",
+        { ids: selection },
+        { method: "PUT" },
+      ),
+    );
   const restored = await restore();
   expect(restored).toMatchObject({ object: "list", continuationToken: null });
   expect(restored.data.map(({ id }) => id).sort()).toEqual(
@@ -724,13 +758,36 @@ test("bulk lifecycle operations include writable shared items and return restore
     deletedDate: null,
     revisionDate: sharedRestored.revisionDate,
   });
-  expect((await restore()).data).toEqual([]);
+  expect(restored.data.find(({ id }) => id === manager.cipherId)).toMatchObject(
+    {
+      deletedDate: null,
+      revisionDate: personal.revisionDate,
+    },
+  );
+  const restoredRevision = await ownerRevision();
+  const actorRevision = async () =>
+    expectJson<number>(await client.request("/api/accounts/revision-date"));
+  const restoredActorRevision = await actorRevision();
+  push.mockClear();
+  expect((await restore()).data).toEqual(restored.data);
+  expect(await restore([])).toEqual({
+    data: [],
+    object: "list",
+    continuationToken: null,
+  });
+  expect(await ownerRevision()).toBe(restoredRevision);
+  expect(await actorRevision()).toBe(restoredActorRevision);
+  expect(push).not.toHaveBeenCalled();
 
   expect(
     (await client.json("/api/ciphers", { ids }, { method: "DELETE" })).status,
   ).toBe(200);
-  expect((await ownerClient.request(`/api/ciphers/${shared}`)).status).toBe(404);
+  expect((await ownerClient.request(`/api/ciphers/${shared}`)).status).toBe(
+    404,
+  );
   expect((await read(ownerClient, owner.cipherId)).deletedDate).toBeNull();
+  expect((await read(client, readOnly)).deletedDate).toBeNull();
+  expect((await restore()).data).toEqual([]);
   const retained = await h.database
     .prepare("SELECT deleted_at, purge_after FROM ciphers WHERE id=?")
     .bind(shared)

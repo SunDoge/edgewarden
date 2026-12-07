@@ -2,7 +2,11 @@ import { vValidator } from "@hono/valibot-validator";
 import { sql } from "kysely";
 import { LIMITS } from "../config";
 import { factory } from "../http/factory";
-import { BulkIdsSchema, MoveCiphersSchema } from "../schemas/ciphers";
+import {
+  BulkIdsSchema,
+  MoveCiphersSchema,
+  RestoreCiphersSchema,
+} from "../schemas/ciphers";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
 import { sessionIdentityQuery } from "../services/auth";
 import { writableOrganizationCipherMembership } from "../services/ciphers/access";
@@ -13,15 +17,15 @@ import { loadCipherResponses } from "./ciphers/response";
 import { updateCipherViews } from "./ciphers/view-state";
 
 function bulkCipherLifecycle(operation: "trash" | "restore" | "delete") {
+  const restoring = operation === "restore";
   return factory.createHandlers(
-    vValidator("json", BulkIdsSchema),
+    vValidator("json", restoring ? RestoreCiphersSchema : BulkIdsSchema),
     async (c) => {
       const { ids } = c.req.valid("json");
       const user = c.get("user");
       const db = c.get("db");
       const timestamp = now();
       const mutationToken = crypto.randomUUID();
-      const restoring = operation === "restore";
       const session = sessionIdentityQuery(db, c.get("payload")).select("id");
       const membership = writableOrganizationCipherMembership(
         db,
@@ -29,12 +33,25 @@ function bulkCipherLifecycle(operation: "trash" | "restore" | "delete") {
         sql<string>`ciphers.org_id`,
         sql<string>`ciphers.id`,
       );
+      const selectedIds = textColumnInJson("id", ids);
+      const writable = sql<boolean>`(ciphers.user_id = ${user.id} OR EXISTS ${membership})`;
+      const recoverable = sql<boolean>`(purge_after IS NULL OR purge_after > ${timestamp})`;
       const committed = db
         .selectFrom("ciphers")
         .select(["id", "user_id", "org_id"])
-        .where(textColumnInJson("id", ids))
+        .where(selectedIds)
         .where("mutation_token", "=", mutationToken);
-      const [changed, , , checkedSession] = await c.get("dbDialect").batch([
+      // Read the writable selection after the update, including prior restores.
+      const restoredItems = db
+        .selectFrom("ciphers")
+        .select("id")
+        .where(selectedIds)
+        .where(writable)
+        .where(recoverable)
+        .where("deleted_at", "is", null)
+        .where("purge_token", "is", null);
+      const dialect = c.get("dbDialect");
+      const [changed, , , checkedSession, restored] = await dialect.batch([
         db
           .updateTable("ciphers")
           .set({
@@ -47,17 +64,10 @@ function bulkCipherLifecycle(operation: "trash" | "restore" | "delete") {
             updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
             mutation_token: mutationToken,
           })
-          .where(textColumnInJson("id", ids))
+          .where(selectedIds)
           .where(({ exists }) => exists(session))
-          .where((eb) =>
-            eb.or([eb("user_id", "=", user.id), eb.exists(membership)]),
-          )
-          .where((eb) =>
-            eb.or([
-              eb("purge_after", "is", null),
-              eb("purge_after", ">", timestamp),
-            ]),
-          )
+          .where(writable)
+          .where(recoverable)
           .$if(operation === "trash", (query) =>
             query.where("deleted_at", "is", null),
           )
@@ -66,7 +76,7 @@ function bulkCipherLifecycle(operation: "trash" | "restore" | "delete") {
               .where("deleted_at", "is not", null)
               .where("purge_token", "is", null),
           )
-          .returning(["id", "org_id"]),
+          .returning("org_id"),
         sql`
           INSERT INTO user_revisions (user_id, revision_date)
           SELECT changed.user_id, ${timestamp}
@@ -98,6 +108,7 @@ function bulkCipherLifecycle(operation: "trash" | "restore" | "delete") {
           timestamp,
         ),
         session,
+        ...(restoring && ids.length ? [restoredItems] : []),
       ]);
       if (!checkedSession.rows.length)
         return errorResponse("Invalid or expired session", 401);
@@ -107,12 +118,14 @@ function bulkCipherLifecycle(operation: "trash" | "restore" | "delete") {
       if (organizations.size)
         c.set("organizationVaultMutationIds", [...organizations]);
       if (!restoring) return c.body(null, 200);
+      const responses = await loadCipherResponses(
+        c,
+        restored?.rows.map(({ id }) => id) ?? [],
+        "cipherMini",
+      );
       return c.json({
-        data: await loadCipherResponses(
-          c,
-          changed.rows.map(({ id }) => id),
-          "cipherMini",
-        ),
+        // A collection grant may change between the write and presentation.
+        data: responses.filter(({ edit }) => edit),
         object: "list",
         continuationToken: null,
       });

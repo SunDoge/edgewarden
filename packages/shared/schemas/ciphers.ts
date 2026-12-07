@@ -296,9 +296,13 @@ export const CipherPurgeQuerySchema = v.object({
   organizationId: v.optional(v.pipe(v.string(), v.uuid())),
 });
 
+const CipherIdsSchema = v.array(v.pipe(v.string(), v.minLength(1)));
+
 export const BulkIdsSchema = v.object({
-  ids: v.pipe(v.array(v.pipe(v.string(), v.minLength(1))), v.minLength(1)),
+  ids: v.pipe(CipherIdsSchema, v.minLength(1)),
 });
+
+export const RestoreCiphersSchema = v.object({ ids: CipherIdsSchema });
 
 export const MoveCiphersSchema = v.object({
   ids: v.pipe(v.array(v.pipe(v.string(), v.minLength(1))), v.minLength(1)),

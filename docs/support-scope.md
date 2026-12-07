@@ -397,8 +397,9 @@ Basic organization support includes:
   collection permissions. Editing, deleting, and restoring shared ciphers
   recheck write access when committing the change. Bulk trash, restore, and
   permanent deletion honor writable collection access when personal and shared
-  items are selected together. Bulk restore returns the restored items and
-  their new revisions.
+  items are selected together. Bulk restore from a user's vault returns
+  writable selected items, including items already restored, with the revision
+  each item has in the vault. An empty selection leaves the vault unchanged.
   Edgewarden Web can share and edit sealed V2 items
   with the organization's key. With hidden-password access, the web editor
   supports the item name, notes, and favorite state while preserving protected
