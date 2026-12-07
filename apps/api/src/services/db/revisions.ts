@@ -1,17 +1,12 @@
 import { type Kysely, sql } from "kysely";
 import type { DB } from "../../types/db";
-import { now } from "../../utils/time";
+import { accountRevisionMillis, now } from "../../utils/time";
 
 export async function getRevisionDate(
   db: Kysely<DB>,
   userId: string,
 ): Promise<number> {
-  const row = await db
-    .selectFrom("user_revisions")
-    .select("revision_date")
-    .where("user_id", "=", userId)
-    .executeTakeFirst();
-  return (row?.revision_date ?? 0) * 1000;
+  return accountRevisionMillis(await getRevisionValue(db, userId));
 }
 
 export async function getRevisionValue(

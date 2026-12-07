@@ -27,7 +27,7 @@ import {
 import { sendToResponse } from "../services/sends/presentation";
 import type { Folders } from "../types/db";
 import { buildWebAuthnPrfOption } from "../utils/account-passkeys";
-import { now, toIso } from "../utils/time";
+import { accountRevisionMillis, now, toIso } from "../utils/time";
 import {
   buildAccountKeys,
   buildUserDecryptionCompat,
@@ -545,7 +545,9 @@ export const sync = factory.createHandlers(async (c) => {
     const responseStartedAt = performance.now();
     telemetry.currentStage = "response";
     const response = c.json(snapshot.payload, 200, {
-      "X-Edgewarden-Vault-Revision": String(snapshot.revision * 1000),
+      "X-Edgewarden-Vault-Revision": String(
+        accountRevisionMillis(snapshot.revision),
+      ),
     });
     telemetry.durationsMs.response = Number(
       (performance.now() - responseStartedAt).toFixed(1),

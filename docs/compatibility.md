@@ -49,6 +49,8 @@ that member an administrator exposes unassigned collection names in the
 organization catalog while keeping the member's item access scoped to their
 existing grants. The probe then revokes,
 restores, and removes the membership through the documented server endpoints.
+The CLI also picks up a collection grant restored immediately after revocation
+through normal `bw sync`, including changes made within the same second.
 Both revocation and removal must hide the shared item on the next sync and
 block an already issued download link while leaving the member's personal
 vault accessible. Restoration must return the original read-only grant and

@@ -27,7 +27,7 @@ import {
   verifySendFileDownloadToken,
 } from "../utils/jwt";
 import { errorResponse } from "../utils/response";
-import { toIso } from "../utils/time";
+import { accountRevisionMillis, toIso } from "../utils/time";
 
 // ── Public sends router (unauthenticated APIs) ───────────────────────────────
 
@@ -60,7 +60,7 @@ async function recordSendAccess(c: Context<HonoEnv>, send: Selectable<Sends>) {
       operation: "update",
       id: accessed.id,
       resourceRevisionDate: toIso(accessed.updated_at),
-      accountRevision: accountRevision * 1000,
+      accountRevision: accountRevisionMillis(accountRevision),
     } as const;
     c.executionCtx.waitUntil(
       Promise.all([

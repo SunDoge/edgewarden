@@ -628,6 +628,12 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
     assert.equal(revision.status, 200);
     const accountRevision = await revision.json();
     assert.equal(typeof accountRevision, "number");
+    const storedRevision = await context.database
+      .prepare("SELECT revision_date FROM user_revisions WHERE user_id = ?")
+      .bind(syncBody.profile.id)
+      .first<number>("revision_date");
+    assert.ok(storedRevision);
+    assert.ok(accountRevision > storedRevision * 1000 + 999);
     assert.equal(
       sync.headers.get("X-Edgewarden-Vault-Revision"),
       String(accountRevision),
@@ -751,7 +757,7 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
         userId: original.id,
         message: {
           type: "vault-revision",
-          revisionDate: revisionDate / 1000,
+          revisionDate: revisionDate / 1000 - 1,
           userId: original.id,
           syncSettings: true,
         },

@@ -18,6 +18,7 @@ import {
   type VaultResourceKind,
   type VaultResourceMessage,
 } from "../services/realtime";
+import { accountRevisionMillis } from "../utils/time";
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const SYNC_STATE_PATH =
@@ -253,7 +254,9 @@ export const realtimeMutationMiddleware = createMiddleware<HonoEnv>(
                 resourceRevisionDate: resourceChange.resourceRevisionDate,
                 contextId,
                 accountRevision:
-                  revisionAfter !== null ? revisionAfter * 1000 : undefined,
+                  revisionAfter !== null
+                    ? accountRevisionMillis(revisionAfter)
+                    : undefined,
               }
             : undefined,
         );

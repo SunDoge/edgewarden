@@ -492,7 +492,7 @@ export function registerSendScenarios(context: SendScenarioContext): void {
           operation: "update",
           id: send.id,
           resourceRevisionDate: new Date(row.updated_at * 1000).toISOString(),
-          accountRevision: after * 1000,
+          accountRevision: (after + 1) * 1000,
           revisionDate: after,
           userId: owner,
         },
