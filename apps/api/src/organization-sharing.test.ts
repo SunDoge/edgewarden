@@ -208,6 +208,8 @@ test.each([
   "move items",
   "archive one item",
   "archive items",
+  "edit a personal item's view",
+  "edit a shared item's view",
 ] as const)(
   "rolls back %s when the device is revoked before committing",
   async (operation) => {
@@ -230,8 +232,8 @@ test.each([
         .prepare(`SELECT
       (SELECT COUNT(*) FROM folders WHERE user_id=?) AS folder_count,
       (SELECT json_array(name, updated_at, mutation_token) FROM folders WHERE id=?) AS folder,
-      (SELECT json_array(folder_id, archived_at, updated_at, mutation_token) FROM ciphers WHERE id=?) AS personal,
-      (SELECT json_array(folder_id, archived_at, updated_at) FROM cipher_user_settings WHERE cipher_id=? AND user_id=?) AS shared_view,
+      (SELECT json_array(folder_id, favorite, archived_at, updated_at, mutation_token) FROM ciphers WHERE id=?) AS personal,
+      (SELECT json_array(folder_id, favorite, archived_at, updated_at) FROM cipher_user_settings WHERE cipher_id=? AND user_id=?) AS shared_view,
       (SELECT revision_date FROM user_revisions WHERE user_id=?) AS revision,
       (SELECT COUNT(*) FROM audit_logs WHERE actor_user_id=?) AS audit_count`)
         .bind(
@@ -291,6 +293,18 @@ test.each([
         client.request(`/api/ciphers/${shared}/archive`, { method: "PUT" }),
       "archive items": () =>
         client.json("/api/ciphers/archive", { ids }, { method: "PUT" }),
+      "edit a personal item's view": () =>
+        client.json(
+          `/api/ciphers/${manager.cipherId}/partial`,
+          { folderId: null, favorite: true },
+          { method: "PUT" },
+        ),
+      "edit a shared item's view": () =>
+        client.json(
+          `/api/ciphers/${shared}/partial`,
+          { folderId: null, favorite: true },
+          { method: "PUT" },
+        ),
     };
     const response = await requests[operation]();
     expect(revoked).toBe(true);
@@ -591,6 +605,58 @@ test("favorite updates preserve item revisions and stay scoped to the current me
     ownerBefore,
   );
 });
+
+test.each(["collection grant", "destination folder"] as const)(
+  "rejects a shared favorite update when its %s is removed before the write",
+  async (removed) => {
+    const client = h.authenticated(manager.accessToken);
+    const { id: folderId } = await expectJson<{ id: string }>(
+      await client.json("/api/folders", { name: "destination" }),
+    );
+    const revision = async () =>
+      expectJson<number>(await client.request("/api/accounts/revision-date"));
+    const before = await revision();
+    const executeBatch = D1Dialect.prototype.batch;
+    let changed = false;
+    vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+      this: D1Dialect,
+      queries,
+    ) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (
+        !changed &&
+        statement?.sql.startsWith('insert into "cipher_user_settings"')
+      ) {
+        changed = true;
+        if (removed === "collection grant")
+          await run(
+            "DELETE FROM collection_members WHERE org_member_id=?",
+            managerMember,
+          );
+        else await run("DELETE FROM folders WHERE id=?", folderId);
+      }
+      return executeBatch.call(this, queries);
+    });
+
+    const response = await client.json(
+      `/api/ciphers/${shared}/partial`,
+      { favorite: true, folderId },
+      { method: "PUT" },
+    );
+    expect(changed).toBe(true);
+    expect(response.status, await response.text()).toBe(409);
+    expect(await revision()).toBe(before);
+    expect(
+      await h.database
+        .prepare(
+          "SELECT favorite FROM cipher_user_settings WHERE cipher_id=? AND user_id=?",
+        )
+        .bind(shared, manager.userId)
+        .first(),
+    ).toBeNull();
+  },
+);
 
 test("concurrent departures leave at least one active owner", async () => {
   const ownerClient = h.authenticated(owner.accessToken);

@@ -7,6 +7,7 @@ import type { HonoEnv } from "../env";
 import { sql } from "kysely";
 import {
   organizationCipherMembership,
+  visibleOrganizationCipherMembership,
   writableOrganizationCipherMembership,
 } from "../services/ciphers/access";
 import * as authRequestsDb from "../services/db/auth-requests";
@@ -83,30 +84,15 @@ export const requireCipher = createMiddleware<HonoEnv>(async (c, next) => {
   }
   if (cipher.user_id !== c.get("user").id) {
     if (!cipher.org_id) return errorResponse("Not found", 404);
-    const member = await organizationCipherMembership(
+    const member = await visibleOrganizationCipherMembership(
       c.get("db"),
       c.get("user"),
       cipher.org_id,
-      false,
+      cipher.id,
     )
       .selectAll("member")
       .executeTakeFirst();
     if (!member) return errorResponse("Not found", 404);
-    if (!member.access_all) {
-      const visible = await c
-        .get("db")
-        .selectFrom("cipher_collections as link")
-        .innerJoin(
-          "collection_members as access",
-          "access.collection_id",
-          "link.collection_id",
-        )
-        .select("link.cipher_id")
-        .where("link.cipher_id", "=", cipher.id)
-        .where("access.org_member_id", "=", member.id)
-        .executeTakeFirst();
-      if (!visible) return errorResponse("Not found", 404);
-    }
     c.set("orgMember", member);
   }
   c.set("cipher", cipher);

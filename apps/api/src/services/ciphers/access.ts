@@ -43,6 +43,32 @@ export function organizationCipherMembership(
     );
 }
 
+export function visibleOrganizationCipherMembership(
+  db: Kysely<DB>,
+  user: Pick<Selectable<Users>, "id" | "security_stamp">,
+  organizationId: string,
+  cipherId: string,
+) {
+  return organizationCipherMembership(db, user, organizationId, false).where(
+    (eb) =>
+      eb.or([
+        eb("member.access_all", "=", 1),
+        eb.exists(
+          eb
+            .selectFrom("cipher_collections as link")
+            .innerJoin(
+              "collection_members as grant",
+              "grant.collection_id",
+              "link.collection_id",
+            )
+            .select("link.cipher_id")
+            .where("link.cipher_id", "=", cipherId)
+            .whereRef("grant.org_member_id", "=", "member.id"),
+        ),
+      ]),
+  );
+}
+
 export function writableOrganizationCipherMembership(
   db: Kysely<DB>,
   user: Pick<Selectable<Users>, "id" | "security_stamp">,

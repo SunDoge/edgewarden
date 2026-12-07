@@ -310,6 +310,8 @@ Basic organization support includes:
   shared cipher. One member's view state does not alter another member's view.
   Edgewarden Web can favorite, archive, and unarchive a read-only shared item
   with the same personal-view behavior as official clients.
+  Single-item favorite and folder changes recheck collection access and the
+  account and device session when committing the member's view.
 - Multiple owners represented through organization membership rather than a
   second owner field on the organization record. In the official member
   editor, an owner can promote a confirmed member, then change their own role
