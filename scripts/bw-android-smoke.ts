@@ -410,17 +410,17 @@ export async function verifyAndroid(
       await device.adb("shell", "input", "keyevent", "KEYCODE_TAB");
       await device.type(recoveryCode);
       await device.adb("shell", "input", "keyevent", "KEYCODE_ENTER");
-      await device.find(
-        ["Log in", "Log in to Edgewarden", "Email address"],
-        30_000,
-      );
+      // Chrome may not expose the redirect to ADB. Verify revocation before
+      // the app signs back in so only recovery can account for the result.
+      const recoveryDeadline = Date.now() + 30_000;
+      let status = await sessionStatus();
+      while (status === 200 && Date.now() < recoveryDeadline) {
+        await delay(500);
+        status = await sessionStatus();
+      }
+      assert.equal(status, 401, "Recovery must revoke the other device session");
       await beginNativeLogin();
       await waitForVault();
-      assert.equal(
-        await sessionStatus(),
-        401,
-        "Recovery must revoke the other device session",
-      );
       console.log(
         "[bw android] Recovered two-step login, revoked the other session, and signed back in",
       );
