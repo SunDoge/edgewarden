@@ -66,6 +66,7 @@ export async function decryptAttachmentMetadata(
   return decryptAttachmentWithItemKey(
     attachment,
     await cipherKeys(cipher, userEnc, userMac),
+    { enc: userEnc, mac: userMac },
   );
 }
 
@@ -74,7 +75,22 @@ export async function decryptAttachmentWithItemKey<
 >(
   attachment: T,
   itemKeys: AttachmentKeys,
+  legacyOwnerKeys?: AttachmentKeys,
 ): Promise<T & { _keys: AttachmentKeys }> {
+  if (attachment.key === null && legacyOwnerKeys) {
+    // Bitwarden encrypted legacy file contents with the user or organization
+    // key, even if the item uses a separate key for the file name.
+    const name = await decryptBw(
+      attachment.fileName,
+      itemKeys.enc,
+      itemKeys.mac,
+    );
+    return {
+      ...attachment,
+      fileName: new TextDecoder().decode(name),
+      _keys: legacyOwnerKeys,
+    };
+  }
   if (!attachment.key)
     throw new Error(m.ui_attachment_encryption_key_is_missing());
   const raw = await decryptBw(attachment.key, itemKeys.enc, itemKeys.mac);

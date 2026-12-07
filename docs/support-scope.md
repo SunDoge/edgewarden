@@ -153,6 +153,9 @@ Core scope includes:
   the updated item so official clients can refresh their local state.
   Publishing or deleting an attachment advances the item's revision and
   rejects competing edits that were already using the earlier item state.
+  Edgewarden Web can read legacy personal and organization attachments
+  encrypted directly with the account or organization key. Before rotating an
+  account vault key, upgrade its legacy attachments in an official client.
   Changing an item key requires pending uploads to finish or be canceled.
   Existing attachment metadata must be encrypted with the replacement key.
 - Text and file Send, including passwords, recipient email verification with a

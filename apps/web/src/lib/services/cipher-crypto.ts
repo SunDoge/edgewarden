@@ -153,7 +153,11 @@ export async function decryptCipher(
   if (cipher.attachments?.length) {
     decrypted.attachments = await Promise.all(
       cipher.attachments.map((attachment) =>
-        decryptAttachmentWithItemKey(attachment, { enc: encKey, mac: macKey }),
+        decryptAttachmentWithItemKey(
+          attachment,
+          { enc: encKey, mac: macKey },
+          { enc: userEncKey, mac: userMacKey },
+        ),
       ),
     );
   }
@@ -298,10 +302,13 @@ export async function decryptSealedCipher(
     itemKey.algorithm === "legacy" && cipher.attachments
       ? await Promise.all(
           cipher.attachments.map((attachment) =>
-            decryptAttachmentWithItemKey(attachment, {
-              enc: itemKey.encKey,
-              mac: itemKey.macKey,
-            }),
+            decryptAttachmentWithItemKey(
+              attachment,
+              { enc: itemKey.encKey, mac: itemKey.macKey },
+              accountKey.algorithm === "legacy"
+                ? { enc: accountKey.encKey, mac: accountKey.macKey }
+                : undefined,
+            ),
           ),
         )
       : null;
