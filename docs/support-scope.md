@@ -402,6 +402,8 @@ Creating or sharing an item rechecks write access to every destination
 collection in the transaction that commits the item and its collection links.
 Changing an item's collections also rechecks its current links and the
 member's permissions before committing the assignment.
+Bulk item collection changes check the selected items together and commit
+their assignments in one transaction.
 
 Individual shared item changes notify accounts with access, with collection
 IDs scoped to each recipient. An account that loses access receives a vault

@@ -325,6 +325,90 @@ test("shares a vault batch larger than D1's per-statement parameter limit", asyn
   }
 });
 
+test("updates large collection assignments with one link read and refreshes members' vaults", async () => {
+  await run(
+    "UPDATE collection_members SET read_only=0, hide_passwords=0 WHERE org_member_id=?",
+    managerMember,
+  );
+  await run(
+    "INSERT INTO collection_members (collection_id,org_member_id,org_id,read_only,hide_passwords) VALUES (?,?,?,0,0)",
+    hidden,
+    managerMember,
+    org,
+  );
+  const targetMember = crypto.randomUUID();
+  await run(
+    "INSERT INTO org_members (id,org_id,user_id,email,key,role,status,access_all,created_at,updated_at) VALUES (?,?,?,?,'test-key','member','confirmed',0,1,1)",
+    targetMember,
+    org,
+    target.userId,
+    email(target),
+  );
+  await run(
+    "INSERT INTO collection_members (collection_id,org_member_id,org_id,read_only,hide_passwords) VALUES (?,?,?,1,0)",
+    allowed,
+    targetMember,
+    org,
+  );
+  const ids = Array.from({ length: 120 }, () => crypto.randomUUID());
+  await run(
+    "INSERT INTO ciphers (id,org_id,type,name,data,created_at,updated_at) SELECT value,?,2,'encrypted-note','{}',1,1 FROM json_each(?)",
+    org,
+    JSON.stringify(ids),
+  );
+  await run(
+    "INSERT INTO cipher_collections (cipher_id,collection_id,org_id) SELECT value,?,? FROM json_each(?)",
+    allowed,
+    org,
+    JSON.stringify(ids),
+  );
+  const editor = h.authenticated(manager.accessToken);
+  const reader = h.authenticated(target.accessToken);
+  const edit = (collectionId: string, removeCollections: boolean) =>
+    editor.json("/api/ciphers/bulk-collections", {
+      organizationId: org,
+      cipherIds: ids,
+      collectionIds: [collectionId],
+      removeCollections,
+    });
+  const database = h.bindings.DB;
+  const prepare = vi.fn((query: string) => database.prepare(query));
+  h.bindings.DB = new Proxy(database, {
+    get(target, property) {
+      if (property === "prepare") return prepare;
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  try {
+    expect((await edit(hidden, false)).status).toBe(200);
+  } finally {
+    h.bindings.DB = database;
+  }
+  expect(prepare).toHaveBeenCalled();
+  expect(
+    prepare.mock.calls.filter(([query]) =>
+      /^select .* from "cipher_collections"/i.test(query),
+    ).length,
+  ).toBeLessThanOrEqual(1);
+  const selected = new Set(ids);
+  const read = (client: typeof reader) =>
+    client
+      .request("/api/sync")
+      .then(expectJson<{ ciphers: Cipher[] }>)
+      .then(({ ciphers }) => ciphers.filter(({ id }) => selected.has(id)));
+  expect(await read(reader)).toHaveLength(ids.length);
+  const previousRevision = await expectJson<number>(
+    await reader.request("/api/accounts/revision-date"),
+  );
+  expect((await edit(allowed, true)).status).toBe(200);
+  expect(await read(reader)).toEqual([]);
+  expect(await read(editor)).toHaveLength(ids.length);
+  expect(
+    await expectJson<number>(await reader.request("/api/accounts/revision-date")),
+  ).toBeGreaterThan(previousRevision);
+});
+
 test("moves personal and shared items in one transaction without changing item revisions", async () => {
   const memberClient = h.authenticated(manager.accessToken);
   const ownerClient = h.authenticated(owner.accessToken);

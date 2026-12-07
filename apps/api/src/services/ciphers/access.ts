@@ -6,7 +6,13 @@ import {
   type Selectable,
   sql,
 } from "kysely";
-import type { Ciphers, DB, OrgMembers, Users } from "../../types/db";
+import type {
+  Ciphers,
+  CollectionMembers,
+  DB,
+  OrgMembers,
+  Users,
+} from "../../types/db";
 import { now } from "../../utils/time";
 import { organizationRevisionQuery, revisionQuery } from "../db/batch";
 import { textColumnInJson } from "../db/json-array";
@@ -201,29 +207,40 @@ export async function resolveOrganizationCipherCollectionsForUpdate(
     .where("org_member_id", "=", member.id)
     .where(textColumnInJson("collection_id", candidateIds))
     .execute();
-  const writableIds = new Set(
-    access.filter((row) => row.read_only !== 1).map((row) => row.collection_id),
+  return resolveRestrictedCipherCollections(
+    currentCollectionIds,
+    requestedIds,
+    new Map(access.map((grant) => [grant.collection_id, grant])),
   );
-  if (!currentCollectionIds.some((id) => writableIds.has(id)))
+}
+
+export function resolveRestrictedCipherCollections(
+  currentCollectionIds: string[],
+  requestedIds: string[],
+  access: ReadonlyMap<
+    string,
+    Pick<Selectable<CollectionMembers>, "read_only" | "hide_passwords">
+  >,
+): { collectionIds: string[] } | { error: string } {
+  const writable = (id: string) => access.get(id)?.read_only === 0;
+  if (!currentCollectionIds.some(writable))
     return { error: "Collection is read-only" };
   const currentIds = new Set(currentCollectionIds);
-  if (requestedIds.some((id) => !currentIds.has(id) && !writableIds.has(id)))
+  if (requestedIds.some((id) => !currentIds.has(id) && !writable(id)))
     return { error: "Collection is read-only" };
 
   // Only writable assignments are replaceable by this member. Preserve every
   // existing read-only or inaccessible assignment, matching the official
   // CollectionCipher_UpdateCollections behavior.
-  const retainedIds = currentCollectionIds.filter((id) => !writableIds.has(id));
-  const requestedWritableIds = requestedIds.filter((id) => writableIds.has(id));
+  const retainedIds = currentCollectionIds.filter((id) => !writable(id));
+  const requestedWritableIds = requestedIds.filter(writable);
   const collectionIds = [...new Set([...retainedIds, ...requestedWritableIds])];
   const changesAssignment =
     collectionIds.length !== currentIds.size ||
     collectionIds.some((id) => !currentIds.has(id));
   if (
     changesAssignment &&
-    !access.some(
-      (row) => currentIds.has(row.collection_id) && row.hide_passwords !== 1,
-    )
+    !currentCollectionIds.some((id) => access.get(id)?.hide_passwords === 0)
   )
     return {
       error: "Hidden password access cannot change collection assignments",

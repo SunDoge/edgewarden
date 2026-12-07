@@ -16,9 +16,9 @@ import {
   bulkCipherMutationClaimQuery,
   conditionalCipherRevisionQuery,
   getCipherCollectionIds,
-  getCipherPermissions,
   organizationCipherCollectionWriteGuard,
   resolveOrganizationCipherCollectionsForUpdate,
+  resolveRestrictedCipherCollections,
   validateOrganizationCollections,
 } from "../../services/ciphers/access";
 import { readCipherAudience } from "../../services/ciphers/notifications";
@@ -153,103 +153,102 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
         access.error.includes("not found") ? 404 : 403,
       );
     const cipherIds = [...new Set(body.cipherIds)];
-    const ciphers = await db
-      .selectFrom("ciphers")
-      .selectAll()
-      .where("org_id", "=", body.organizationId)
-      .where(textColumnInJson("id", cipherIds))
-      .where("deleted_at", "is", null)
-      .execute();
+    const [selected, links, grants] = await c
+      .get("dbDialect")
+      .batch([
+        db
+          .selectFrom("ciphers")
+          .select(["id", "mutation_token"])
+          .where("org_id", "=", body.organizationId)
+          .where(textColumnInJson("id", cipherIds))
+          .where("deleted_at", "is", null),
+        db
+          .selectFrom("cipher_collections")
+          .select(["cipher_id", "collection_id"])
+          .where("org_id", "=", body.organizationId)
+          .where(textColumnInJson("cipher_id", cipherIds)),
+        db
+          .selectFrom("collection_members")
+          .select(["collection_id", "read_only", "hide_passwords"])
+          .where("org_member_id", "=", access.member.id),
+      ]);
+    const ciphers = selected.rows;
     if (ciphers.length !== cipherIds.length)
       return errorResponse("Cipher not found", 404);
 
+    const linksByCipher = Map.groupBy(links.rows, (link) => link.cipher_id);
+    const grantsByCollection = new Map(
+      grants.rows.map((grant) => [grant.collection_id, grant]),
+    );
+    const requestedCollections = new Set(access.collectionIds);
     const updates: Array<{
-      cipher: (typeof ciphers)[number];
+      id: string;
       current: string[];
       collectionIds: string[];
     }> = [];
     for (const cipher of ciphers) {
-      const current = await getCipherCollectionIds(db, cipher.id);
-      const permissions = await getCipherPermissions(
-        db,
-        cipher,
-        access.member,
-        current,
+      const current = (linksByCipher.get(cipher.id) ?? []).map(
+        ({ collection_id }) => collection_id,
       );
-      if (!permissions.edit) return errorResponse("Cipher not found", 404);
       const requested = body.removeCollections
-        ? current.filter((id) => !body.collectionIds.includes(id))
-        : [...new Set([...current, ...body.collectionIds])];
-      const resolved = await resolveOrganizationCipherCollectionsForUpdate(
-        db,
-        access.member,
-        body.organizationId,
+        ? current.filter((id) => !requestedCollections.has(id))
+        : [...new Set([...current, ...requestedCollections])];
+      if (access.member.access_all === 1) {
+        updates.push({ id: cipher.id, current, collectionIds: requested });
+        continue;
+      }
+      if (!current.some((id) => grantsByCollection.get(id)?.read_only === 0))
+        return errorResponse("Cipher not found", 404);
+      const resolved = resolveRestrictedCipherCollections(
         current,
         requested,
+        grantsByCollection,
       );
-      if ("error" in resolved)
-        return errorResponse(
-          resolved.error,
-          resolved.error.includes("not found") ? 404 : 403,
-        );
-      updates.push({ cipher, current, collectionIds: resolved.collectionIds });
+      if ("error" in resolved) return errorResponse(resolved.error, 403);
+      updates.push({
+        id: cipher.id,
+        current,
+        collectionIds: resolved.collectionIds,
+      });
     }
 
     const firstCipher = ciphers.at(0);
     if (!firstCipher) return errorResponse("Cipher not found", 404);
     const timestamp = now();
     const mutationToken = crypto.randomUUID();
+    const committed = db
+      .selectFrom("ciphers")
+      .select("id")
+      .where(textColumnInJson("id", cipherIds))
+      .where("org_id", "=", body.organizationId)
+      .where("mutation_token", "=", mutationToken);
+    const assignments = JSON.stringify(
+      updates.map(({ id, collectionIds }) => ({ id, collectionIds })),
+    );
     // Claim the complete snapshot before changing any links. The shared token
     // fences every follow-up statement in the same transactional D1 batch.
     const [claimed] = await c.get("dbDialect").batch([
       bulkCipherMutationClaimQuery(db, ciphers, mutationToken, {
         organizationId: body.organizationId,
       })
+        .set({ updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})` })
         .where(access.writeGuard)
         .where(
           organizationCipherCollectionWriteGuard(
             db,
             c.get("user"),
             body.organizationId,
-            updates.map(({ cipher, current, collectionIds }) => ({
-              id: cipher.id,
-              current,
-              collectionIds,
-            })),
+            updates,
           ),
         ),
-      ...updates.flatMap(({ cipher, collectionIds }) => {
-        const committed = db
-          .selectFrom("ciphers")
-          .select("id")
-          .where("id", "=", cipher.id)
-          .where("mutation_token", "=", mutationToken);
-        return [
-          db
-            .updateTable("ciphers")
-            .set({ updated_at: Math.max(timestamp, cipher.updated_at + 1) })
-            .where("id", "=", cipher.id)
-            .where("mutation_token", "=", mutationToken),
-          db
-            .deleteFrom("cipher_collections")
-            .where("cipher_id", "=", cipher.id)
-            .where(({ exists }) => exists(committed)),
-          ...collectionIds.map((collectionId) =>
-            db
-              .insertInto("cipher_collections")
-              .columns(["cipher_id", "collection_id", "org_id"])
-              .expression(
-                db
-                  .selectNoFrom([
-                    sql<string>`${cipher.id}`.as("cipher_id"),
-                    sql<string>`${collectionId}`.as("collection_id"),
-                    sql<string>`${body.organizationId}`.as("org_id"),
-                  ])
-                  .where(({ exists }) => exists(committed)),
-              ),
-          ),
-        ];
-      }),
+      db.deleteFrom("cipher_collections").where("cipher_id", "in", committed),
+      sql`
+        INSERT INTO cipher_collections (cipher_id, collection_id, org_id)
+        SELECT cipher.id, collection.value, ${body.organizationId}
+        FROM json_each(${assignments}) plan
+        JOIN ${committed} cipher ON cipher.id = json_extract(plan.value, '$.id')
+        CROSS JOIN json_each(plan.value, '$.collectionIds') collection
+      `.compile(db),
       conditionalCipherRevisionQuery(
         db,
         firstCipher.id,
