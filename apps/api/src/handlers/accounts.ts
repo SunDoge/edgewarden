@@ -35,6 +35,7 @@ import {
   hashCredential,
 } from "../services/credential-protection";
 import {
+  conditionalPendingAuthRequestDeletionQuery,
   conditionalRefreshTokenDeletionQuery,
   conditionalUserRevisionQuery,
   isRevisionGuardFailure,
@@ -432,6 +433,7 @@ async function rewrapMasterPasswordKey(
       .where("user_key_id", "is", user.user_key_id)
       .where("master_password_hash", "=", user.master_password_hash),
     conditionalRefreshTokenDeletionQuery(db, user.id, newStamp),
+    conditionalPendingAuthRequestDeletionQuery(db, user.id, newStamp),
     conditionalUserRevisionQuery(db, user.id, newStamp, ts),
   ]);
   if (updated.numAffectedRows !== 1n)

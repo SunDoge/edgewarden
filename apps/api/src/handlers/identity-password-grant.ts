@@ -337,7 +337,11 @@ export async function handlePasswordGrant(
     ) {
       const stamp =
         recoveryCode && matchesTwoFactorRecoveryCode(token, recoveryCode)
-          ? await completeTwoFactorRecovery(c, user)
+          ? await completeTwoFactorRecovery(
+              c,
+              user,
+              validatedAuthRequestId ?? undefined,
+            )
           : null;
       if (!stamp) {
         return identityErrorResponse(
@@ -346,6 +350,8 @@ export async function handlePasswordGrant(
           400,
         );
       }
+      // Recovery used and invalidated the verified approval in its transaction.
+      validatedAuthRequestId = null;
       const updatedUser = await usersDb.getUserById(db, user.id);
       if (
         !updatedUser ||

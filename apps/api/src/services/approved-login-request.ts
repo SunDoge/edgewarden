@@ -4,7 +4,7 @@ import {
   constantTimeCredentialEqual,
   hashCredential,
 } from "./credential-protection";
-import { getAuthRequestById, isAuthRequestExpired } from "./db/auth-requests";
+import { unconsumedApprovedLoginRequestQuery } from "./db/auth-requests";
 
 export async function approvedLoginRequest(
   db: Kysely<DB>,
@@ -12,14 +12,10 @@ export async function approvedLoginRequest(
   id: string,
   accessCode: string,
 ) {
-  const request = await getAuthRequestById(db, id);
+  const request = await unconsumedApprovedLoginRequestQuery(db, userId, id)
+    .selectAll()
+    .executeTakeFirst();
   return request &&
-    request.user_id === userId &&
-    request.type === 0 &&
-    request.approved === 1 &&
-    request.response_date &&
-    !request.authentication_date &&
-    !isAuthRequestExpired(request) &&
     constantTimeCredentialEqual(
       request.access_code_hash,
       await hashCredential(accessCode),

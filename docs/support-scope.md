@@ -114,6 +114,7 @@ Core scope includes:
   that includes the device that made the change.
   Changing the master password replaces or clears its hint. A KDF change
   preserves the current hint, including a profile edit committed concurrently.
+  Both changes cancel outstanding device-login approvals.
   Password and KDF changes and account key rotation recheck the device session
   when committing the change.
   Organization-controlled unlock methods remain outside this workflow.
@@ -252,8 +253,10 @@ Core scope includes:
   after successful two-step login. Remembered devices still authenticate
   normally and require a fresh second factor when trust expires or is revoked.
   Recovering with a two-step recovery code consumes it once, clears remembered
-  two-step devices, and signs out existing vault sessions. This applies to
-  recovery in both Edgewarden Web and the official client's sign-in flow.
+  two-step devices, signs out existing vault sessions, and invalidates
+  outstanding device-login approvals. A device with an approval can finish
+  sign-in using the recovery code. Both proofs are consumed together.
+  This applies to recovery in Edgewarden Web and the official client's sign-in flow.
   With transactional email configured, the registered account address receives
   a security notice without credentials or links.
   Official-client WebAuthn two-step login uses the security-key connector and

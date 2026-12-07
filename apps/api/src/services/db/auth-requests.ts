@@ -71,6 +71,24 @@ export async function getAuthRequestById(
   );
 }
 
+export function unconsumedApprovedLoginRequestQuery(
+  db: Kysely<DB>,
+  userId: string,
+  id: string,
+  timestamp = now(),
+) {
+  return db
+    .selectFrom("auth_requests")
+    .where("id", "=", id)
+    .where("user_id", "=", userId)
+    .where("type", "=", 0)
+    .where("approved", "=", 1)
+    .where("response_date", "is not", null)
+    .where("authentication_date", "is", null)
+    .where("consumption_token", "is", null)
+    .where("creation_date", ">=", timestamp - AUTH_REQUEST_TTL_SECONDS);
+}
+
 export async function getPendingAuthRequestsForDevice(
   db: Kysely<DB>,
   userId: string,

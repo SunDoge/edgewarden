@@ -5,8 +5,10 @@ import { now } from "../utils/time";
 import { serializeYubikeyConfig } from "../utils/yubico";
 import { notifyRevokedAccountSessions } from "./account-logout";
 import { auditEventInsertQuery, auditRequestMetadata } from "./audit";
+import { unconsumedApprovedLoginRequestQuery } from "./db/auth-requests";
 import {
   conditionalDeviceTrustTokenDeletionQuery,
+  conditionalPendingAuthRequestDeletionQuery,
   conditionalRefreshTokenDeletionQuery,
   conditionalTwoFactorCredentialDeletionQuery,
   conditionalUserRevisionQuery,
@@ -32,11 +34,20 @@ export async function completeTwoFactorRecovery(
     security_stamp: string;
     totp_recovery_code: string | null;
   },
+  authRequestId?: string,
 ) {
   if (!user.totp_recovery_code) return null;
   const db = c.get("db");
   const timestamp = now();
   const stamp = crypto.randomUUID();
+  const canRecover = authRequestId
+    ? sql<boolean>`EXISTS ${unconsumedApprovedLoginRequestQuery(
+        db,
+        user.id,
+        authRequestId,
+        timestamp,
+      ).select("id")}`
+    : sql<boolean>`true`;
   const [updated] = await c.get("dbDialect").batch([
     db
       .updateTable("users")
@@ -46,15 +57,17 @@ export async function completeTwoFactorRecovery(
         totp_recovery_code: null,
         yubikey_config: serializeYubikeyConfig({ keys: [], nfc: false }),
         security_stamp: stamp,
-        updated_at: timestamp,
+        updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
       })
       .where("id", "=", user.id)
       .where("security_stamp", "=", user.security_stamp)
       .where("totp_recovery_code", "=", user.totp_recovery_code)
       .where("status", "=", "active")
-      .where("deletion_requested_at", "is", null),
+      .where("deletion_requested_at", "is", null)
+      .where(canRecover),
     conditionalRefreshTokenDeletionQuery(db, user.id, stamp),
     conditionalDeviceTrustTokenDeletionQuery(db, user.id, stamp),
+    conditionalPendingAuthRequestDeletionQuery(db, user.id, stamp),
     conditionalTwoFactorCredentialDeletionQuery(db, user.id, stamp),
     conditionalUserRevisionQuery(db, user.id, stamp, timestamp),
     auditEventInsertQuery(
