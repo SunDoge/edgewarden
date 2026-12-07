@@ -127,7 +127,8 @@ export const moveCiphers = factory.createHandlers(
     const db = c.get("db");
     if (folderId && !(await foldersDb.getFolderById(db, folderId, userId)))
       return errorResponse("Folder not found", 404);
-    await updateCipherViews(c, ids, { folderId }, now());
+    if (!(await updateCipherViews(c, ids, { folderId }, now())))
+      return errorResponse("Invalid or expired session", 401);
     return new Response(null, { status: 200 });
   },
 );
@@ -146,6 +147,7 @@ function bulkArchiveOperation(archive: boolean) {
         },
         timestamp,
       );
+      if (!changed) return errorResponse("Invalid or expired session", 401);
       return c.json({
         object: "list",
         continuationToken: null,

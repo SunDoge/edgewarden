@@ -171,12 +171,13 @@ function cipherArchiveOperation(archive: boolean) {
       );
 
     const timestamp = now();
-    await updateCipherViews(
+    const changed = await updateCipherViews(
       c,
       [cipher.id],
       { archivedAt: archive ? timestamp : null },
       timestamp,
     );
+    if (!changed) return errorResponse("Invalid or expired session", 401);
     const response = await loadCipherResponse(c, cipher.id);
     if (!response || response.deletedDate !== null)
       return errorResponse("Cipher changed while updating archive state", 409);

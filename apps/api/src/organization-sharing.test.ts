@@ -199,6 +199,106 @@ test("moves personal and shared items in one transaction without changing item r
   expect((await read(memberClient, shared)).folderId).toBe(folderId);
 });
 
+test.each([
+  "create",
+  "rename",
+  "delete one",
+  "delete selected",
+  "delete all",
+  "move items",
+  "archive one item",
+  "archive items",
+] as const)(
+  "rolls back %s when the device is revoked before committing",
+  async (operation) => {
+    const client = h.authenticated(manager.accessToken);
+    const { id: folderId } = await expectJson<{ id: string }>(
+      await client.json("/api/folders", { name: "original-folder" }),
+    );
+    const ids = [manager.cipherId, shared];
+    expect(
+      (
+        await client.json(
+          "/api/ciphers/move",
+          { ids, folderId },
+          { method: "PUT" },
+        )
+      ).status,
+    ).toBe(200);
+    const snapshot = () =>
+      h.database
+        .prepare(`SELECT
+      (SELECT COUNT(*) FROM folders WHERE user_id=?) AS folder_count,
+      (SELECT json_array(name, updated_at, mutation_token) FROM folders WHERE id=?) AS folder,
+      (SELECT json_array(folder_id, archived_at, updated_at, mutation_token) FROM ciphers WHERE id=?) AS personal,
+      (SELECT json_array(folder_id, archived_at, updated_at) FROM cipher_user_settings WHERE cipher_id=? AND user_id=?) AS shared_view,
+      (SELECT revision_date FROM user_revisions WHERE user_id=?) AS revision,
+      (SELECT COUNT(*) FROM audit_logs WHERE actor_user_id=?) AS audit_count`)
+        .bind(
+          manager.userId,
+          folderId,
+          manager.cipherId,
+          shared,
+          manager.userId,
+          manager.userId,
+          manager.userId,
+        )
+        .first();
+    const before = await snapshot();
+    const executeBatch = D1Dialect.prototype.batch;
+    let revoked = false;
+    vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+      this: D1Dialect,
+      queries,
+    ) {
+      const writesRevision = queries.some((query) =>
+        /insert into "?user_revisions"?\b/i.test(
+          ("sql" in query ? query : query.compile()).sql,
+        ),
+      );
+      if (!revoked && writesRevision) {
+        revoked = true;
+        await run(
+          "UPDATE devices SET session_stamp=? WHERE user_id=?",
+          crypto.randomUUID(),
+          manager.userId,
+        );
+      }
+      return executeBatch.call(this, queries);
+    });
+
+    const requests = {
+      create: () => client.json("/api/folders", { name: "new-folder" }),
+      rename: () =>
+        client.json(
+          `/api/folders/${folderId}`,
+          { name: "renamed-folder" },
+          { method: "PUT" },
+        ),
+      "delete one": () =>
+        client.request(`/api/folders/${folderId}`, { method: "DELETE" }),
+      "delete selected": () =>
+        client.json("/api/folders", { ids: [folderId] }, { method: "DELETE" }),
+      "delete all": () =>
+        client.request("/api/folders/all", { method: "DELETE" }),
+      "move items": () =>
+        client.json(
+          "/api/ciphers/move",
+          { ids, folderId: null },
+          { method: "PUT" },
+        ),
+      "archive one item": () =>
+        client.request(`/api/ciphers/${shared}/archive`, { method: "PUT" }),
+      "archive items": () =>
+        client.json("/api/ciphers/archive", { ids }, { method: "PUT" }),
+    };
+    const response = await requests[operation]();
+    expect(revoked).toBe(true);
+    expect(response.status, await response.text()).toBe(401);
+    expect(await snapshot()).toEqual(before);
+  },
+);
+
 test("bulk archive responses include the changed items with the current member's permissions", async () => {
   const client = h.authenticated(manager.accessToken);
   const ownerClient = h.authenticated(owner.accessToken);
