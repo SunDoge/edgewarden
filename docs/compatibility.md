@@ -302,12 +302,14 @@ BW_PLAYWRIGHT_PACKAGES=/path/to/playwright-directory \
   pnpm test:compat:bw:local --web-vault
 ```
 
-Two browser profiles open the same disposable account on an isolated Worker.
+Separate browser profiles open the same disposable account on an isolated Worker.
 The probe scans a fixture QR image and checks that the saved login shows a
 TOTP code. It cuts the first browser's network, triggers the inactivity lock,
 and unlocks the cached vault with the master password. After reconnecting, it
 must see an edit made while offline. It also checks that the server rejects
 a stale edit with HTTP 409 and that the web vault keeps the editing draft.
+In a browser set to Hong Kong time, it verifies that renaming a Send preserves
+both its dates and that the owner can reschedule deletion and clear expiration.
 Finally, it downloads a password-protected JSON export and imports it into a
 V2 account, where the saved item must still generate a TOTP code. Use
 `--web-vault-v2` to run the same checks on a V2 source and V1 recipient.

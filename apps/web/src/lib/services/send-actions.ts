@@ -6,7 +6,10 @@ import {
   updateSendApi,
 } from "#lib/services/api-sends.ts";
 import { encryptBw, encryptBwFileData } from "#lib/services/crypto.ts";
-import type { SendEditorDraft } from "#lib/services/send-editor.ts";
+import {
+  sendDateEdits,
+  type SendEditorDraft,
+} from "#lib/services/send-editor.ts";
 import {
   createSendKeys,
   deriveSendPasswordHash,
@@ -15,7 +18,10 @@ import {
   type SendKeys,
   type DecryptedSend,
 } from "#lib/services/send-crypto.ts";
-import type { SendMutationPayload } from "#lib/services/send-types.ts";
+import type {
+  SendMutationPayload,
+  SendUpdatePayload,
+} from "#lib/services/send-types.ts";
 import { authenticatedApiFetch } from "#lib/services/rpc.ts";
 
 export function validateSendDraft(form: SendEditorDraft, isCreating: boolean) {
@@ -73,18 +79,11 @@ export async function saveOwnedSend({
           vaultKeys,
         )
       : await wrapSendKey(keys, vaultKeys.encKey, vaultKeys.macKey));
-  const payload: SendMutationPayload = {
-    type: form.type,
+  const payload: SendUpdatePayload = {
     name: encrypted.name,
     notes: encrypted.notes,
     key: encryptedSendKey,
-    deletionDate: new Date(
-      Date.now() + form.deletionDays * 86_400_000,
-    ).toISOString(),
     maxAccessCount: form.maxAccessCount || null,
-    expirationDate: form.expirationDate
-      ? new Date(form.expirationDate).toISOString()
-      : null,
     disabled: form.disabled,
     hideEmail: form.hideEmail,
   };
@@ -104,14 +103,29 @@ export async function saveOwnedSend({
     );
   }
 
-  if (isCreating && form.type === 0) {
-    payload.text = encrypted.text;
-    await createSendApi(payload);
-  } else if (isCreating && form.type === 1 && form.file) {
-    await createAndUploadFileSend(payload, form.file, keys);
+  if (isCreating) {
+    const createPayload: SendMutationPayload = {
+      ...payload,
+      type: form.type,
+      deletionDate: new Date(
+        Date.now() + form.deletionDays * 86_400_000,
+      ).toISOString(),
+      expirationDate: form.expirationDate
+        ? new Date(form.expirationDate).toISOString()
+        : null,
+    };
+    if (form.type === 0) {
+      createPayload.text = encrypted.text;
+      await createSendApi(createPayload);
+    } else if (form.type === 1 && form.file) {
+      await createAndUploadFileSend(createPayload, form.file, keys);
+    }
   } else if (isEditing && selectedSend) {
     if (form.type === 0) payload.text = encrypted.text;
-    await updateSendApi(selectedSend.id, payload);
+    await updateSendApi(selectedSend.id, {
+      ...payload,
+      ...sendDateEdits(form),
+    });
   }
 }
 

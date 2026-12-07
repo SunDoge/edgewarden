@@ -6,6 +6,7 @@ import type {
   OwnedSend,
   PublicSend,
   SendMutationPayload,
+  SendUpdatePayload,
 } from "./send-types";
 
 type CreateFileSendPayload = InferRequestType<
@@ -42,7 +43,7 @@ export async function createFileSendApi(payload: SendMutationPayload) {
 /**
  * 13. Update a send
  */
-export async function updateSendApi(id: string, payload: SendMutationPayload) {
+export async function updateSendApi(id: string, payload: SendUpdatePayload) {
   const response = await rpc.api.sends[":id"].$put({
     param: { id },
     json: payload as UpdateSendPayload,

@@ -28,6 +28,7 @@
   } = $props();
 
   let showPassword = $state(false);
+  let deletionInput = $state<HTMLInputElement | null>(null);
   const accessLabels = {
     link: m.ui_send_anyone_with_link,
     password: m.ui_require_an_access_password,
@@ -97,22 +98,37 @@
             >{m.ui_the_link_stops_working_when_this_limit_is_reached()}</Field.Description
           ></Field.Field
         >
-        <Field.Field
-          ><Field.Label>{m.ui_deletion_date_2()}</Field.Label><Select.Root
-            type="single"
-            value={String(form.deletionDays)}
-            onValueChange={(value) => (form.deletionDays = Number(value))}
-            ><Select.Trigger class="w-full"
-              >{m.ui_delete_after_value_days({ value0: form.deletionDays })}</Select.Trigger
-            ><Select.Content
-              ><Select.Group
-                >{#each [1, 3, 7, 14, 30] as days}<Select.Item value={String(days)}
-                    >{m.ui_delete_after_value_days({ value0: days })}</Select.Item
-                  >{/each}</Select.Group
-              ></Select.Content
-            ></Select.Root
-          ></Field.Field
-        >
+        <Field.Field>
+          <Field.Label for="send-deletion-date">{m.ui_deletion_date_2()}</Field.Label>
+          {#if isEditing}
+            <Input
+              id="send-deletion-date"
+              type="datetime-local"
+              bind:ref={deletionInput}
+              bind:value={form.deletionDate}
+              required
+            />
+          {:else}
+            <Select.Root
+              type="single"
+              value={String(form.deletionDays)}
+              onValueChange={(value) => (form.deletionDays = Number(value))}
+            >
+              <Select.Trigger id="send-deletion-date" class="w-full">
+                {m.ui_delete_after_value_days({ value0: form.deletionDays })}
+              </Select.Trigger>
+              <Select.Content>
+                <Select.Group>
+                  {#each [1, 3, 7, 14, 30] as days (days)}
+                    <Select.Item value={String(days)}>
+                      {m.ui_delete_after_value_days({ value0: days })}
+                    </Select.Item>
+                  {/each}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+          {/if}
+        </Field.Field>
         <Field.Field
           ><Field.Label for="expiration-date">{m.ui_expiration_date()}</Field.Label><Input
             id="expiration-date"
@@ -179,7 +195,9 @@
       </Field.FieldGroup></Field.FieldSet
     >
   </Field.Group>
-  <Button onclick={onSave} class="w-full"
+  <Button onclick={() => {
+    if (!deletionInput || deletionInput.reportValidity()) onSave();
+  }} class="w-full"
     >{isCreating ? m.ui_create_encrypted_send() : m.ui_save_changes()}</Button
   >
 </div>

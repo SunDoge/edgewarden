@@ -71,6 +71,12 @@ export interface SendMutationPayload {
   fileLength?: number;
 }
 
+export type SendUpdatePayload = Omit<
+  SendMutationPayload,
+  "type" | "deletionDate" | "expirationDate"
+> &
+  Partial<Pick<SendMutationPayload, "deletionDate" | "expirationDate">>;
+
 export interface FileSendUpload {
   url: string;
   fileUploadType?: number;

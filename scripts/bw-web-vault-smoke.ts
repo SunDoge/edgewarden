@@ -181,6 +181,73 @@ export async function verifyWebVault({
     assert.equal(JSON.parse(exported.toString()).passwordProtected, true);
     assert(!exported.includes(serverWinner));
 
+    const sendOwner = await browser.newPage({ timezoneId: "Asia/Hong_Kong" });
+    await signIn(sendOwner);
+    await sendOwner.locator('a[href="/vault/sends"]').click();
+    await sendOwner.locator('button[aria-label="New Send"]').click();
+    const sendName = sendOwner.getByLabel("Send name", { exact: true });
+    const sendExpiration = sendOwner.getByLabel("Expiration date", { exact: true });
+    const sendDeletion = sendOwner.getByLabel("Deletion date", { exact: true });
+    const sendTitle = "Send with an expiration date";
+    const expiresAt = Math.floor(Date.now() / 60_000) * 60_000 + 86_400_000;
+    const hongKongDate = (date: number) =>
+      new Date(date + 8 * 3_600_000).toISOString().slice(0, 16);
+    await sendName.fill(sendTitle);
+    await sendOwner
+      .getByLabel("Text content", { exact: true })
+      .fill("Private text");
+    await sendExpiration.fill(hongKongDate(expiresAt));
+    const waitForSendMutation = (path: string, method: string) =>
+      sendOwner.waitForResponse(
+        (response: { url(): string; request(): { method(): string } }) =>
+          new URL(response.url()).pathname === path &&
+          response.request().method() === method,
+      );
+    const pendingSendCreation = waitForSendMutation("/api/sends", "POST");
+    await sendOwner
+      .getByRole("button", { name: "Create encrypted Send", exact: true })
+      .click();
+    const createdSendResponse = await pendingSendCreation;
+    assert.equal(createdSendResponse.status(), 200);
+    const send = await createdSendResponse.json();
+    assert.equal(send.expirationDate, new Date(expiresAt).toISOString());
+    const openSendEditor = async (title: string) => {
+      await sendOwner.getByText(title, { exact: true }).click();
+      await sendOwner
+        .getByRole("button", { name: "Edit settings", exact: true })
+        .click();
+    };
+    const saveSend = async () => {
+      const update = waitForSendMutation(`/api/sends/${send.id}`, "PUT");
+      await sendOwner
+        .getByRole("button", { name: "Save changes", exact: true })
+        .click();
+      const response = await update;
+      assert.equal(response.status(), 200);
+      return response.json();
+    };
+    await openSendEditor(sendTitle);
+    assert.equal(await sendExpiration.inputValue(), hongKongDate(expiresAt));
+    assert.equal(
+      await sendDeletion.inputValue(),
+      hongKongDate(Date.parse(send.deletionDate)),
+    );
+    const renamedTitle = "Renamed Send with the same dates";
+    await sendName.fill(renamedTitle);
+    const renamed = await saveSend();
+    assert.equal(renamed.expirationDate, send.expirationDate);
+    assert.equal(renamed.deletionDate, send.deletionDate);
+    await openSendEditor(renamedTitle);
+    const deleteAt = expiresAt + 86_400_000;
+    await sendDeletion.fill(hongKongDate(deleteAt));
+    await sendExpiration.fill("");
+    const rescheduled = await saveSend();
+    assert.equal(rescheduled.deletionDate, new Date(deleteAt).toISOString());
+    assert.equal(rescheduled.expirationDate, null);
+    console.log(
+      "[web vault] Edited Send dates in Hong Kong time without shifting saved dates",
+    );
+
     const recipient = await browser.newPage();
     await signIn(recipient, recipientEmail);
     await transfer(recipient);
