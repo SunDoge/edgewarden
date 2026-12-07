@@ -25,8 +25,7 @@ import {
 } from "../services/credential-protection";
 import {
   conditionalAuthenticatorUpdateQuery,
-  conditionalPendingAuthRequestDeletionQuery,
-  conditionalRefreshTokenDeletionQuery,
+  conditionalTwoFactorSessionCleanupQueries,
   conditionalTwoFactorCredentialDeletionQuery,
   conditionalUserRevisionQuery,
 } from "../services/db/batch";
@@ -184,8 +183,7 @@ export const enableAuthenticator = factory.createHandlers(
         ts,
         sql<boolean>`EXISTS ${session}`,
       ),
-      conditionalRefreshTokenDeletionQuery(db, userId, securityStamp),
-      conditionalPendingAuthRequestDeletionQuery(db, userId, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, userId, securityStamp),
       conditionalUserRevisionQuery(db, userId, securityStamp, ts),
       auditEventInsertQuery(
         db,
@@ -252,8 +250,7 @@ export const disableAuthenticator = factory.createHandlers(
         .where("id", "=", user.id)
         .where(({ exists }) => exists(session))
         .where("totp_secret", "=", user.totp_secret),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
-      conditionalPendingAuthRequestDeletionQuery(db, user.id, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(
         db,
@@ -314,8 +311,7 @@ export const disableTwoFactor = factory.createHandlers(
         })
         .where("id", "=", user.id)
         .where(({ exists }) => exists(session)),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
-      conditionalPendingAuthRequestDeletionQuery(db, user.id, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, securityStamp),
       conditionalTwoFactorCredentialDeletionQuery(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(

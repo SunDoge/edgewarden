@@ -65,6 +65,18 @@ export function conditionalPendingAuthRequestDeletionQuery(
     )`);
 }
 
+export function conditionalTwoFactorSessionCleanupQueries(
+  db: Kysely<DB>,
+  userId: string,
+  securityStamp: string,
+) {
+  return [
+    conditionalRefreshTokenDeletionQuery(db, userId, securityStamp),
+    conditionalDeviceTrustTokenDeletionQuery(db, userId, securityStamp),
+    conditionalPendingAuthRequestDeletionQuery(db, userId, securityStamp),
+  ];
+}
+
 export function conditionalAllDevicesDeletionQuery(
   db: Kysely<DB>,
   userId: string,

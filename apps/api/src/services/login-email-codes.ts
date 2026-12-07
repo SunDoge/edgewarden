@@ -1,4 +1,4 @@
-import { type Kysely, type Selectable, sql } from "kysely";
+import { type Expression, type Kysely, type Selectable, sql } from "kysely";
 import { isDemoRuntime } from "../demo/policy";
 import type { DB, LoginEmailCodes, Users } from "../types/db";
 import { generateSixDigitCode } from "../utils/otp-code";
@@ -143,13 +143,14 @@ export async function recordInvalidLoginEmailCode(
   challenge: LoginEmailChallenge,
   proof: string,
   timestamp: number,
+  requires?: Expression<boolean>,
 ) {
-  await db
+  const attempt = db
     .updateTable("login_email_codes")
     .set((eb) => ({ attempts: eb("attempts", "+", 1) }))
     .where(loginEmailCodeMatch(account, challenge, timestamp))
-    .where("proof", "!=", proof)
-    .execute();
+    .where("proof", "!=", proof);
+  await (requires ? attempt.where(requires) : attempt).execute();
 }
 
 export async function consumeLoginEmailCode(

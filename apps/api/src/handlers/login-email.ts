@@ -1,5 +1,6 @@
 import { vValidator } from "@hono/valibot-validator";
 import type { Context } from "hono";
+import { sql } from "kysely";
 import * as v from "valibot";
 import type { HonoEnv } from "../env";
 import { factory } from "../http/factory";
@@ -11,13 +12,13 @@ import { AccountActionVerificationSchema } from "../schemas/accounts";
 import { notifyAccountLogout } from "../services/account-logout";
 import { verifyAccountActionSecret } from "../services/account-action-verification";
 import { approvedLoginRequest } from "../services/approved-login-request";
-import { verifyPassword } from "../services/auth";
+import { sessionIdentityQuery, verifyPassword } from "../services/auth";
 import {
   decryptCredential,
   encryptCredential,
 } from "../services/credential-protection";
 import {
-  conditionalRefreshTokenDeletionQuery,
+  conditionalTwoFactorSessionCleanupQueries,
   conditionalUserRevisionQuery,
 } from "../services/db/batch";
 import { getUserByEmail } from "../services/db/users";
@@ -160,6 +161,7 @@ export const enableEmailTwoFactor = factory.createHandlers(
     );
     const timestamp = now();
     const stamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const recoveryCode = user.totp_recovery_code
       ? await decryptCredential(
           user.totp_recovery_code,
@@ -183,7 +185,7 @@ export const enableEmailTwoFactor = factory.createHandlers(
           updated_at: timestamp,
         })
         .where("id", "=", user.id)
-        .where("security_stamp", "=", user.security_stamp)
+        .where(({ exists }) => exists(session))
         .where((eb) =>
           eb.exists(
             db
@@ -206,11 +208,18 @@ export const enableEmailTwoFactor = factory.createHandlers(
               .where("security_stamp", "=", stamp),
           ),
         ),
-      conditionalRefreshTokenDeletionQuery(db, user.id, stamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, stamp),
       conditionalUserRevisionQuery(db, user.id, stamp, timestamp),
     ]);
     if (updated.numAffectedRows !== 1n) {
-      await recordInvalidLoginEmailCode(db, user, challenge, proof, timestamp);
+      await recordInvalidLoginEmailCode(
+        db,
+        user,
+        challenge,
+        proof,
+        timestamp,
+        sql<boolean>`EXISTS ${session}`,
+      );
       return errorResponse("Invalid or expired setup code.", 400);
     }
     notifyAccountLogout(c);
@@ -233,6 +242,7 @@ export const disableEmailTwoFactor = factory.createHandlers(
     const db = c.get("db");
     const stamp = crypto.randomUUID();
     const timestamp = now();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const [updated] = await c.get("dbDialect").batch([
       db
         .updateTable("users")
@@ -242,8 +252,8 @@ export const disableEmailTwoFactor = factory.createHandlers(
           updated_at: timestamp,
         })
         .where("id", "=", user.id)
-        .where("security_stamp", "=", user.security_stamp),
-      conditionalRefreshTokenDeletionQuery(db, user.id, stamp),
+        .where(({ exists }) => exists(session)),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, stamp),
       conditionalUserRevisionQuery(db, user.id, stamp, timestamp),
     ]);
     if (updated.numAffectedRows !== 1n)

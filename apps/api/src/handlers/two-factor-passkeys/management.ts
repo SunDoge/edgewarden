@@ -19,7 +19,7 @@ import {
   auditEventInsertQuery,
   auditRequestMetadata,
 } from "../../services/audit";
-import { invalidateUserCache } from "../../services/auth";
+import { invalidateUserCache, sessionIdentityQuery } from "../../services/auth";
 import { encryptCredential } from "../../services/credential-protection";
 import {
   webAuthnDetails,
@@ -27,7 +27,7 @@ import {
   webAuthnReadResponse,
 } from "../../services/two-factor-presentation";
 import {
-  conditionalRefreshTokenDeletionQuery,
+  conditionalTwoFactorSessionCleanupQueries,
   conditionalTwoFactorCredentialDeletionQuery,
   conditionalTwoFactorPasskeyClaimQuery,
   conditionalUserRevisionQuery,
@@ -260,6 +260,7 @@ export const createTwoFactorPasskey = factory.createHandlers(
         "totp-recovery",
       ));
     const securityStamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const [claimed, inserted, consumed] = await c.get("dbDialect").batch([
       conditionalTwoFactorPasskeyClaimQuery(
         db,
@@ -271,6 +272,7 @@ export const createTwoFactorPasskey = factory.createHandlers(
         MAX_TWO_FACTOR_PASSKEYS,
         ts,
         { hash: registrationChallengeHash, scope: "register" },
+        sql<boolean>`EXISTS ${session}`,
       ),
       conditionalWebauthnCredentialInsertQuery(db, credential, securityStamp),
       conditionalWebauthnChallengeConsumptionQuery(db, {
@@ -281,7 +283,7 @@ export const createTwoFactorPasskey = factory.createHandlers(
         mutationToken: credential.mutation_token,
         timestamp: ts,
       }),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(
         db,
@@ -353,6 +355,7 @@ export const deleteTwoFactorPasskey = factory.createHandlers(
       );
     const ts = now();
     const securityStamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const [claimed, deleted] = await c.get("dbDialect").batch([
       conditionalWebauthnCredentialDeletionClaimQuery(
         db,
@@ -362,6 +365,7 @@ export const deleteTwoFactorPasskey = factory.createHandlers(
         user.security_stamp,
         securityStamp,
         ts,
+        sql<boolean>`EXISTS ${session}`,
       ),
       conditionalWebauthnCredentialDeletionQuery(
         db,
@@ -370,7 +374,7 @@ export const deleteTwoFactorPasskey = factory.createHandlers(
         "twoFactor",
         securityStamp,
       ),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(
         db,
@@ -423,14 +427,15 @@ export const deleteAllTwoFactorPasskeys = factory.createHandlers(
     const db = c.get("db");
     const ts = now();
     const securityStamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const [claimed] = await c.get("dbDialect").batch([
       db
         .updateTable("users")
         .set({ security_stamp: securityStamp, updated_at: ts })
         .where("id", "=", user.id)
-        .where("security_stamp", "=", user.security_stamp),
+        .where(({ exists }) => exists(session)),
       conditionalTwoFactorCredentialDeletionQuery(db, user.id, securityStamp),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(
         db,

@@ -11,10 +11,14 @@ import {
 } from "../schemas/two-factor";
 import { verifyAccountActionSecret } from "../services/account-action-verification";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
-import { invalidateUserCache, verifyPassword } from "../services/auth";
+import {
+  invalidateUserCache,
+  sessionIdentityQuery,
+  verifyPassword,
+} from "../services/auth";
 import { encryptCredential } from "../services/credential-protection";
 import {
-  conditionalRefreshTokenDeletionQuery,
+  conditionalTwoFactorSessionCleanupQueries,
   conditionalUserRevisionQuery,
   conditionalYubikeyUpdateQuery,
 } from "../services/db/batch";
@@ -130,6 +134,7 @@ export const saveYubikeys = factory.createHandlers(
     const db = c.get("db");
     const ts = now();
     const securityStamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const encryptedRecoveryCode =
       user.totp_recovery_code ??
       (await encryptCredential(
@@ -147,8 +152,9 @@ export const saveYubikeys = factory.createHandlers(
         encryptedRecoveryCode,
         securityStamp,
         ts,
+        sql<boolean>`EXISTS ${session}`,
       ),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(
         db,
@@ -195,6 +201,7 @@ export const disableYubikeys = factory.createHandlers(
       return new Response(null, { status: 204 });
     const ts = now();
     const securityStamp = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const [updated] = await c.get("dbDialect").batch([
       db
         .updateTable("users")
@@ -204,8 +211,9 @@ export const disableYubikeys = factory.createHandlers(
           updated_at: ts,
         })
         .where("id", "=", user.id)
+        .where(({ exists }) => exists(session))
         .where("yubikey_config", "=", user.yubikey_config),
-      conditionalRefreshTokenDeletionQuery(db, user.id, securityStamp),
+      ...conditionalTwoFactorSessionCleanupQueries(db, user.id, securityStamp),
       conditionalUserRevisionQuery(db, user.id, securityStamp, ts),
       auditEventInsertQuery(
         db,

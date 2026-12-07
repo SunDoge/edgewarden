@@ -144,6 +144,7 @@ export function conditionalYubikeyUpdateQuery(
   encryptedRecoveryCode: string,
   securityStamp: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
   return sql`
 		UPDATE users
@@ -157,6 +158,7 @@ export function conditionalYubikeyUpdateQuery(
 		WHERE id = ${userId}
 		  AND security_stamp = ${expectedSecurityStamp}
 		  AND yubikey_config = ${expectedConfig}
+		  ${requires ? sql`AND ${requires}` : sql``}
 	`.compile(db);
 }
 
@@ -170,6 +172,7 @@ export function conditionalTwoFactorPasskeyClaimQuery(
   maximumCredentials: number,
   timestamp = now(),
   challenge?: { hash: string; scope: string },
+  requires?: Expression<boolean>,
 ) {
   return sql`
 		UPDATE users
@@ -181,6 +184,7 @@ export function conditionalTwoFactorPasskeyClaimQuery(
 		    updated_at = ${timestamp}
 		WHERE id = ${userId}
 		  AND security_stamp = ${expectedSecurityStamp}
+		  ${requires ? sql`AND ${requires}` : sql``}
 		  AND NOT EXISTS (
 		    SELECT 1 FROM webauthn_credentials
 		    WHERE credential_id = ${credentialId}
@@ -302,12 +306,14 @@ export function conditionalWebauthnCredentialDeletionClaimQuery(
   expectedSecurityStamp: string,
   securityStamp: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
   return sql`
 		UPDATE users
 		SET security_stamp = ${securityStamp}, updated_at = ${timestamp}
 		WHERE id = ${userId}
 		  AND security_stamp = ${expectedSecurityStamp}
+		  ${requires ? sql`AND ${requires}` : sql``}
 		  AND EXISTS (
 		    SELECT 1 FROM webauthn_credentials
 		    WHERE id = ${credentialId}
