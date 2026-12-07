@@ -123,6 +123,9 @@ Core scope includes:
   push token was cleared is unregistered again.
   When a token changes under the same relay registration ID, Edgewarden
   resends the current token if an older registration completes out of order.
+  Registration includes only confirmed memberships in active organizations.
+  If those memberships change during registration, Edgewarden resends the
+  current organization list under the same device registration ID.
 - Official clients can set or reset the account avatar color. It is shared
   across devices through profile sync and included in instance backups.
 - Sign out all sessions from **Settings → Danger zone** or the Bitwarden

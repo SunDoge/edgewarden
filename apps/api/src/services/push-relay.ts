@@ -578,46 +578,59 @@ export async function pushDeviceRegistrationFromDatabase(
   userId: string,
   deviceIdentifier: string,
 ): Promise<boolean> {
-  const { db } = await createDatabase(env.DB);
+  const { db, dialect } = await createDatabase(env.DB);
   try {
     const deviceQuery = db
       .selectFrom("devices")
       .select(["push_uuid", "push_token", "type"])
       .where("user_id", "=", userId)
       .where("device_identifier", "=", deviceIdentifier);
-    const initial = await deviceQuery.executeTakeFirst();
-    if (!initial?.push_uuid || !initial.push_token) return false;
-    const memberships = await db
-      .selectFrom("org_members")
-      .select("org_id")
-      .where("user_id", "=", userId)
-      .where("status", "=", "confirmed")
-      .execute();
-    const organizationIds = memberships.map(({ org_id }) => org_id);
-    // A delayed relay response can arrive after another request registers a
-    // new token under the same ID. Reconcile changed data with bounded work
-    // so the client can retry if updates continue racing the relay.
-    let device = initial;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const { push_uuid: deviceId, push_token: pushToken, type } = device;
-      if (!deviceId || !pushToken) return false;
-      const registered = await registerPushDevice(env, {
-        deviceId,
-        pushToken,
+    const membershipsQuery = db
+      .selectFrom("org_members as member")
+      .innerJoin("organizations as org", "org.id", "member.org_id")
+      .select("member.org_id")
+      .where("member.user_id", "=", userId)
+      .where("member.status", "=", "confirmed")
+      .where("org.deletion_requested_at", "is", null)
+      .orderBy("member.org_id");
+    const readRegistration = async () => {
+      const [devices, memberships] = await dialect.batch([
+        deviceQuery,
+        membershipsQuery,
+      ]);
+      const device = devices.rows[0];
+      if (!device?.push_uuid || !device.push_token) return null;
+      return {
+        deviceId: device.push_uuid,
+        pushToken: device.push_token,
+        type: device.type,
         userId,
-        type,
         identifier: deviceIdentifier,
-        organizationIds,
-      });
-      if (!registered) return false;
-      const current = await deviceQuery.executeTakeFirst();
-      if (!current || current.push_uuid !== deviceId) {
+        organizationIds: memberships.rows.map(({ org_id }) => org_id),
+      };
+    };
+
+    // The relay can apply an older request after a token or membership changes.
+    // Reconcile with the current registration and let clients retry if it keeps changing.
+    let device = await readRegistration();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (!device || !(await registerPushDevice(env, device))) return false;
+      const { deviceId, pushToken, type, organizationIds } = device;
+      const current = await readRegistration();
+      if (!current || current.deviceId !== deviceId) {
         // Clearing or removal may have completed before the relay wrote
         // this registration. Remove only the superseded ID.
         await unregisterPushDevice(env, deviceId);
         return false;
       }
-      if (current.push_token === pushToken && current.type === type) return true;
+      if (
+        current.pushToken === pushToken &&
+        current.type === type &&
+        current.organizationIds.length === organizationIds.length &&
+        current.organizationIds.every((id, index) => id === organizationIds[index])
+      ) {
+        return true;
+      }
       device = current;
     }
     return false;

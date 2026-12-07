@@ -1173,6 +1173,87 @@ test.each(["accept", "confirm"] as const)(
   },
 );
 
+test("mobile push registration reconciles organization membership changes during relay delivery", async () => {
+  const actor = h.authenticated(owner.accessToken);
+  await run(
+    "UPDATE org_members SET role='owner', access_all=1 WHERE id=?",
+    managerMember,
+  );
+  const deletedOrg = crypto.randomUUID();
+  await run(
+    "INSERT INTO organizations (id,name,created_at,updated_at,deletion_requested_at) VALUES (?,'deleted-organization',1,2,2)",
+    deletedOrg,
+  );
+  await run(
+    "INSERT INTO org_members (id,org_id,user_id,email,key,role,status,access_all,created_at,updated_at) VALUES (?,?,?,?,'test-key','owner','confirmed',1,1,1)",
+    crypto.randomUUID(),
+    deletedOrg,
+    owner.userId,
+    email(owner),
+  );
+  const bindings = h.bindings as CloudflareBindings & {
+    PUSH_INSTALLATION_ID?: string;
+    PUSH_INSTALLATION_KEY?: string;
+  };
+  const { PUSH_INSTALLATION_ID, PUSH_INSTALLATION_KEY } = bindings;
+  Object.assign(bindings, {
+    PUSH_INSTALLATION_ID: "test-push-installation",
+    PUSH_INSTALLATION_KEY: "test-push-key",
+  });
+  vi.stubGlobal("caches", { default: null });
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const registrations: { deviceId: string; organizationIds: string[] }[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    switch (String(input)) {
+      case "https://identity.bitwarden.com/connect/token":
+        return Response.json({ access_token: "relay-token", expires_in: 600 });
+      case "https://push.bitwarden.com/push/register":
+        registrations.push(JSON.parse(String(init?.body)));
+        if (registrations.length === 1) {
+          started.resolve();
+          await resume.promise;
+        }
+        return new Response(null, { status: 200 });
+      case "https://push.bitwarden.com/push/send":
+        return new Response(null, { status: 200 });
+      default:
+        throw new Error(`Unexpected fetch in push registration test: ${input}`);
+    }
+  });
+  const register = actor.json(
+    `/api/devices/identifier/backup-${owner.userId}/token`,
+    { pushToken: "fixture-mobile-token" },
+    { method: "PUT" },
+  );
+  try {
+    await Promise.race([
+      started.promise,
+      register.then((response) => {
+        throw new Error(
+          `Push registration returned ${response.status} before calling the relay`,
+        );
+      }),
+    ]);
+    expect(
+      (await actor.request(`/api/organizations/${org}/leave`, { method: "POST" }))
+        .status,
+    ).toBe(200);
+    resume.resolve();
+    expect((await register).status).toBe(200);
+    expect(registrations.map(({ organizationIds }) => organizationIds)).toEqual([
+      [org],
+      [],
+    ]);
+    expect(new Set(registrations.map(({ deviceId }) => deviceId)).size).toBe(1);
+  } finally {
+    resume.resolve();
+    await register;
+    Object.assign(bindings, { PUSH_INSTALLATION_ID, PUSH_INSTALLATION_KEY });
+    vi.unstubAllGlobals();
+  }
+});
+
 test("a member can leave and immediately lose shared vault access", async () => {
   const client = h.authenticated(manager.accessToken);
   const nonMember = h.authenticated(target.accessToken);
