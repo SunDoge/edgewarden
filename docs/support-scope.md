@@ -387,7 +387,8 @@ to an existing account. An administrator confirms the accepted membership
 and the client wraps the organization key for the recipient. The invitation
 retains the selected role and collection access. Only an existing owner can
 invite or confirm a new owner. Pending invitations can be resent after a
-backup restore.
+backup restore. Sending, accepting, and confirming invitations recheck the
+requesting device session before writing membership changes.
 
 The schema reserves collection-level `manage` permission for protocol
 evolution, but the current administration interface uses the simpler role-based

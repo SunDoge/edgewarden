@@ -1,6 +1,6 @@
 import { vValidator } from "@hono/valibot-validator";
 import type { Context } from "hono";
-import { type Kysely, type Selectable, sql } from "kysely";
+import { sql } from "kysely";
 import { isDemoRuntime } from "../demo/policy";
 import type { HonoEnv } from "../env";
 import { factory } from "../http/factory";
@@ -14,6 +14,7 @@ import {
   OrganizationPublicKeysSchema,
 } from "../schemas/organizations";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
+import { sessionIdentityQuery } from "../services/auth";
 import { hashCredential } from "../services/credential-protection";
 import { type EdgewardenBatchQuery } from "../services/db/d1-dialect";
 import { organizationMemberInvitationRevisionQuery } from "../services/db/batch";
@@ -28,18 +29,17 @@ import {
 } from "../services/invitation-email";
 import { notifyOrganizationMemberChange } from "../services/organizations/notifications";
 import { inviteConsumptionLockKey } from "../services/registration-policy";
-import type { DB, OrgMembers } from "../types/db";
 import { errorResponse } from "../utils/response";
 import { now, toIso } from "../utils/time";
 import {
   canManageRole,
+  confirmedOrganizationActor,
   resolveNativeMemberRole,
   validateCollectionAccess,
 } from "./organization-members";
 
 const INVITATION_TTL = 5 * 86_400;
 const RESEND_INTERVAL = 60;
-type Member = Selectable<OrgMembers>;
 type InvitationAccess = {
   role: "owner" | "admin" | "manager" | "member";
   accessAll: boolean;
@@ -56,23 +56,6 @@ function canManageInvitationRole(actorRole: string, inviteeRole: string) {
     canManageRole(actorRole, inviteeRole) ||
     (actorRole === "owner" && inviteeRole === "owner")
   );
-}
-
-function activeActor(db: Kysely<DB>, actor: Member) {
-  return db
-    .selectFrom("org_members as invite_actor")
-    .innerJoin(
-      "organizations as invite_org",
-      "invite_org.id",
-      "invite_actor.org_id",
-    )
-    .select("invite_actor.id")
-    .where("invite_actor.id", "=", actor.id)
-    .where("invite_actor.org_id", "=", actor.org_id)
-    .where("invite_actor.role", "=", actor.role)
-    .where("invite_actor.status", "=", "confirmed")
-    .where("invite_org.deletion_requested_at", "is", null)
-    .where("invite_actor.mutation_token", "is", actor.mutation_token);
 }
 
 async function createInvitation() {
@@ -172,7 +155,7 @@ async function inviteMembers(
         INSERT INTO org_members (id, org_id, email, role, status, access_all, created_at, updated_at)
         SELECT ${record.id}, ${actor.org_id}, ${record.email}, ${access.role}, 'invited',
                ${access.accessAll ? 1 : 0}, ${timestamp}, ${timestamp}
-        WHERE EXISTS ${activeActor(db, actor)}
+        WHERE EXISTS ${confirmedOrganizationActor(c)}
           AND NOT EXISTS (
             SELECT 1 FROM json_each(${grants}) grant_row
             WHERE NOT EXISTS (
@@ -308,7 +291,7 @@ async function resendInvitation(c: Context<HonoEnv>, memberId: string) {
     INSERT INTO organization_invitations (member_id, code, created_at, expires_at)
     SELECT id, ${code}, ${timestamp}, ${expiresAt} FROM org_members
     WHERE id = ${memberId} AND org_id = ${actor.org_id} AND role = ${member.role}
-      AND status = 'invited' AND EXISTS ${activeActor(db, actor)}
+      AND status = 'invited' AND EXISTS ${confirmedOrganizationActor(c)}
     ON CONFLICT(member_id) DO UPDATE SET
       code = excluded.code, created_at = excluded.created_at, expires_at = excluded.expires_at
     WHERE organization_invitations.created_at <= ${timestamp - RESEND_INTERVAL}
@@ -388,6 +371,10 @@ export const acceptOrganizationInvitation = factory.createHandlers(
     const code = await hashCredential(c.req.valid("json").token);
     const timestamp = now();
     const mutationToken = crypto.randomUUID();
+    const inviteeSession = sessionIdentityQuery(db, c.get("payload"))
+      .select("id")
+      .where("email", "=", user.email)
+      .where("public_key", "is not", null);
     const [accepted, , , , managers] = await c.get("dbDialect").batch([
       db
         .updateTable("org_members")
@@ -402,6 +389,7 @@ export const acceptOrganizationInvitation = factory.createHandlers(
         .where("email", "=", user.email)
         .where("status", "=", "invited")
         .where("user_id", "is", null)
+        .where(({ exists }) => exists(inviteeSession))
         .where((eb) =>
           eb.exists(
             db
@@ -557,7 +545,7 @@ async function confirmInvitation(
       .where("status", "=", "accepted")
       .where("user_id", "=", target.user_id)
       .where("mutation_token", "is", target.mutation_token)
-      .where((eb) => eb.exists(activeActor(db, actor)))
+      .where(({ exists }) => exists(confirmedOrganizationActor(c)))
       .where((eb) =>
         eb.exists(
           db

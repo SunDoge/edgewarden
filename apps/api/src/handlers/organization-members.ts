@@ -13,6 +13,7 @@ import {
   UpdateOrganizationMemberSchema,
 } from "../schemas/organizations";
 import { auditEventInsertQuery, auditRequestMetadata } from "../services/audit";
+import { sessionIdentityQuery } from "../services/auth";
 import {
   conditionalOrganizationMemberRevisionQuery,
   organizationMemberCollectionAccessQuery,
@@ -303,7 +304,6 @@ export const inviteOrganizationMember = factory.createHandlers(
     }
     const ts = now();
     const memberId = crypto.randomUUID();
-    const actor = c.get("orgMember");
     const mutationToken = crypto.randomUUID();
     const collectionIds = JSON.stringify(
       access.collections.map((item) => item.id),
@@ -344,20 +344,7 @@ export const inviteOrganizationMember = factory.createHandlers(
             .where("target_user.email", "=", target.email)
             .where("target_user.status", "=", "active")
             .where("target_user.public_key", "=", target.public_key)
-            .where((eb) =>
-              eb.exists(
-                db
-                  .selectFrom("org_members as current_actor")
-                  .select("current_actor.id")
-                  .where("current_actor.id", "=", actor.id)
-                  .where("current_actor.org_id", "=", orgId)
-                  .where("current_actor.role", "=", actor.role)
-                  .where("current_actor.status", "=", "confirmed")
-                  .where(
-                    sql<boolean>`current_actor.mutation_token IS ${actor.mutation_token}`,
-                  ),
-              ),
-            )
+            .where(({ exists }) => exists(confirmedOrganizationActor(c)))
             .where(sql<boolean>`not exists (
 							select 1 from org_members existing
 							where existing.org_id = ${orgId}
@@ -428,27 +415,24 @@ export const inviteOrganizationMember = factory.createHandlers(
   },
 );
 
-function confirmedOrganizationActor(c: Context<HonoEnv>) {
+export function confirmedOrganizationActor(c: Context<HonoEnv>) {
   const actor = c.get("orgMember");
-  const user = c.get("user");
-  return c
-    .get("db")
+  const db = c.get("db");
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+  return db
     .selectFrom("org_members as current_actor")
     .innerJoin("organizations as org", "org.id", "current_actor.org_id")
-    .innerJoin("users as account", "account.id", "current_actor.user_id")
     .select("current_actor.id")
     .where("current_actor.id", "=", actor.id)
     .where("current_actor.org_id", "=", actor.org_id)
+    .where("current_actor.user_id", "=", c.get("user").id)
     .where("current_actor.role", "=", actor.role)
     .where("current_actor.status", "=", "confirmed")
     .where(
       sql<boolean>`current_actor.mutation_token IS ${actor.mutation_token}`,
     )
     .where("org.deletion_requested_at", "is", null)
-    .where("account.id", "=", user.id)
-    .where("account.status", "=", "active")
-    .where("account.deletion_requested_at", "is", null)
-    .where("account.security_stamp", "=", user.security_stamp);
+    .where(({ exists }) => exists(session));
 }
 
 function otherActiveOrganizationOwners(

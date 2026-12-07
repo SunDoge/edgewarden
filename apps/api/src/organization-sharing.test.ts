@@ -19,7 +19,10 @@ import {
   type ApiTestHarness,
 } from "./test-support/api-harness";
 import { createBackupRestoreFixture } from "./test-support/backup-restore-fixture";
-import { encryptCredential } from "./services/credential-protection";
+import {
+  encryptCredential,
+  hashCredential,
+} from "./services/credential-protection";
 import * as pushRelay from "./services/push-relay";
 import { D1Dialect } from "./services/db/d1-dialect";
 import { runMaintenance } from "./services/maintenance";
@@ -1068,6 +1071,107 @@ test("native member details report account security status without revealing cre
     await expectJson(await admin.request(`${listPath}/${invitedId}`)),
   ).toMatchObject({ hasMasterPassword: false });
 });
+
+test.each(["accept", "confirm"] as const)(
+  "invitation %s leaves the membership pending when the device session ends before commit",
+  async (operation) => {
+    const accepting = operation === "accept";
+    const account = accepting ? target : owner;
+    const status = accepting ? "invited" : "accepted";
+    const memberId = crypto.randomUUID();
+    const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString(
+      "hex",
+    );
+    await run(
+      "INSERT INTO org_members (id,org_id,user_id,email,role,status,created_at,updated_at) VALUES (?,?,?,?,'member',?,1,1)",
+      memberId,
+      org,
+      accepting ? null : target.userId,
+      email(target),
+      status,
+    );
+    if (accepting) {
+      const timestamp = Math.floor(Date.now() / 1000);
+      await run(
+        "INSERT INTO organization_invitations (member_id,code,created_at,expires_at) VALUES (?,?,?,?)",
+        memberId,
+        await hashCredential(token),
+        timestamp,
+        timestamp + 300,
+      );
+    }
+    const executeBatch = D1Dialect.prototype.batch;
+    let revoked = false;
+    vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+      this: D1Dialect,
+      queries,
+    ) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (
+        !revoked &&
+        statement &&
+        /^update "org_members"/i.test(statement.sql)
+      ) {
+        revoked = true;
+        await run(
+          "UPDATE devices SET session_stamp = ? WHERE user_id = ? AND device_identifier = ?",
+          crypto.randomUUID(),
+          account.userId,
+          `backup-${account.userId}`,
+        );
+      }
+      return executeBatch.call(this, queries);
+    });
+    const path = `/api/organizations/${org}/users/${memberId}/${operation}`;
+    const body = accepting ? { token } : { key: "encrypted-organization-key" };
+    const response = await h.authenticated(account.accessToken).json(path, body);
+    expect(revoked).toBe(true);
+    expect(response.status).toBe(accepting ? 404 : 409);
+    const pending = await h.database
+      .prepare("SELECT status, user_id, key FROM org_members WHERE id = ?")
+      .bind(memberId)
+      .first();
+    expect(pending).toEqual({
+      status,
+      user_id: accepting ? null : target.userId,
+      key: null,
+    });
+    if (accepting) {
+      expect(
+        await h.database
+          .prepare(
+            "SELECT member_id FROM organization_invitations WHERE member_id = ?",
+          )
+          .bind(memberId)
+          .first<string>("member_id"),
+      ).toBe(memberId);
+    }
+    const loggedIn = await expectJson<{ access_token: string }>(
+      await h.request("/identity/connect/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "password",
+          username: email(account),
+          password: "sharing-password-hash",
+          deviceIdentifier: `backup-${account.userId}`,
+          deviceName: "Backup Restore Test",
+          deviceType: "0",
+        }),
+      }),
+    );
+    expect(
+      (await h.authenticated(loggedIn.access_token).json(path, body)).status,
+    ).toBe(200);
+    expect(
+      await h.database
+        .prepare("SELECT status FROM org_members WHERE id = ?")
+        .bind(memberId)
+        .first<string>("status"),
+    ).toBe(accepting ? "accepted" : "confirmed");
+  },
+);
 
 test("a member can leave and immediately lose shared vault access", async () => {
   const client = h.authenticated(manager.accessToken);
