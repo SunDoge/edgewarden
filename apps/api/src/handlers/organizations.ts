@@ -14,6 +14,7 @@ import { sessionIdentityQuery } from "../services/auth";
 import {
   conditionalOrganizationRevisionQuery,
   executeBatch,
+  isRevisionGuardFailure,
   revisionQuery,
 } from "../services/db/batch";
 import { organizationAdminToResponse } from "../services/organizations/admin-presentation";
@@ -22,6 +23,7 @@ import { profileOrganizationToResponse } from "../services/organizations/profile
 import type { DB } from "../types/db";
 import { errorResponse } from "../utils/response";
 import { now } from "../utils/time";
+import { confirmedOrganizationActor } from "./organization-members";
 
 interface OrganizationResponseSource {
   id?: string;
@@ -177,7 +179,9 @@ export const createOrganization = factory.createHandlers(
     const memberId = crypto.randomUUID();
     const collectionId = crypto.randomUUID();
     const ts = now();
-    await executeBatch(c.get("dbDialect"), [
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+    const queries = [
+      revisionQuery(db, user.id, ts, sql<boolean>`EXISTS ${session}`),
       db.insertInto("organizations").values({
         id: orgId,
         name: body.name,
@@ -205,7 +209,6 @@ export const createOrganization = factory.createHandlers(
         created_at: ts,
         updated_at: ts,
       }),
-      revisionQuery(db, user.id, ts),
       auditEventInsertQuery(
         db,
         {
@@ -219,7 +222,13 @@ export const createOrganization = factory.createHandlers(
         sql<boolean>`EXISTS (SELECT 1 FROM organizations WHERE id = ${orgId})`,
         ts,
       ),
-    ]);
+    ];
+    try {
+      await executeBatch(c.get("dbDialect"), queries);
+    } catch (error) {
+      if (!isRevisionGuardFailure(error)) throw error;
+      return errorResponse("Session changed during organization creation", 409);
+    }
     const org = await db
       .selectFrom("organizations")
       .selectAll()
@@ -256,6 +265,11 @@ export const updateOrganization = factory.createHandlers(
     const ts = Math.max(now(), existing.updated_at + 1);
     const name = c.req.valid("json").name;
     const mutationToken = crypto.randomUUID();
+    const owner = confirmedOrganizationActor(c).where(
+      "current_actor.role",
+      "=",
+      "owner",
+    );
     const [updated] = await c.get("dbDialect").batch([
       db
         .updateTable("organizations")
@@ -263,20 +277,8 @@ export const updateOrganization = factory.createHandlers(
         .where("id", "=", member.org_id)
         .where("deletion_requested_at", "is", null)
         .where(sql<boolean>`deletion_token IS ${existing.deletion_token}`)
-        .where((eb) =>
-          eb.exists(
-            db
-              .selectFrom("org_members as current_owner")
-              .select("current_owner.id")
-              .where("current_owner.id", "=", member.id)
-              .where("current_owner.org_id", "=", member.org_id)
-              .where("current_owner.role", "=", "owner")
-              .where("current_owner.status", "=", "confirmed")
-              .where(
-                sql<boolean>`current_owner.mutation_token IS ${member.mutation_token}`,
-              ),
-          ),
-        ),
+        .where(({ exists }) => exists(owner))
+        .returning(["id", "name", "public_key", "private_key"]),
       conditionalOrganizationRevisionQuery(
         db,
         member.org_id,
@@ -284,13 +286,8 @@ export const updateOrganization = factory.createHandlers(
         ts,
       ),
     ]);
-    if (updated.numAffectedRows !== 1n)
-      return errorResponse("Organization changed during update", 409);
-    const org = await db
-      .selectFrom("organizations")
-      .selectAll()
-      .where("id", "=", member.org_id)
-      .executeTakeFirstOrThrow();
+    const org = updated.rows[0];
+    if (!org) return errorResponse("Organization changed during update", 409);
     return c.json(organizationAdminToResponse(org, member.access_all === 1));
   },
 );

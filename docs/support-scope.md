@@ -362,8 +362,8 @@ Basic organization support includes:
 
 - Creating, renaming, and deleting an organization.
   Owners can confirm deletion with their master password or, when email is
-  configured, a one-time code. The deletion rechecks the owner's device session
-  before committing.
+  configured, a one-time code. Organization creation, renaming, and deletion
+  recheck the requesting device before committing.
 - Direct membership for existing Edgewarden accounts.
 - Owner, administrator, manager, and member roles.
 - Only owners and administrators manage membership. Managers with all-collection

@@ -1180,6 +1180,68 @@ test("an owner can delete an organization using the official email verification 
   }
 });
 
+test("an organization rename is returned to the owner and advances member sync", async () => {
+  const client = h.authenticated(owner.accessToken);
+  const member = h.authenticated(manager.accessToken);
+  const revision = () =>
+    member.request("/api/accounts/revision-date").then(expectJson<number>);
+  const previousRevision = await revision();
+  const name = "Renamed by the owner";
+  const updated = await expectJson(
+    await client.json(`/api/organizations/${org}`, { name }, { method: "PUT" }),
+  );
+  expect(updated).toMatchObject({ id: org, name });
+  expect(await revision()).toBeGreaterThan(previousRevision);
+  const sync = await expectJson<{
+    profile: { organizations: { id: string; name: string }[] };
+  }>(await member.request("/api/sync"));
+  expect(sync.profile.organizations).toContainEqual(
+    expect.objectContaining({ id: org, name }),
+  );
+});
+
+test.each(["create", "rename"] as const)(
+  "organization %s stops when the requesting device is revoked before commit",
+  async (operation) => {
+    const client = h.authenticated(owner.accessToken);
+    const member = h.authenticated(manager.accessToken);
+    const revision = (account: typeof client) =>
+      account.request("/api/accounts/revision-date").then(expectJson<number>);
+    const previousRevision = await revision(member);
+    const executeBatch = D1Dialect.prototype.batch;
+    const revoke = vi
+      .spyOn(D1Dialect.prototype, "batch")
+      .mockImplementationOnce(async function (this: D1Dialect, queries) {
+        await run("DELETE FROM devices WHERE user_id=?", owner.userId);
+        return executeBatch.call(this, queries);
+      });
+    const path = "/api/organizations";
+    const response =
+      operation === "create"
+        ? await client.json(path, {
+            name: "Revoked device organization",
+            collectionName: "encrypted-fixture-name",
+            key: "encrypted-fixture-key",
+          })
+        : await client.json(
+            `${path}/${org}`,
+            { name: "Revoked device rename" },
+            { method: "PUT" },
+          );
+    expect(revoke).toHaveBeenCalledTimes(1);
+    expect(response.status, await response.text()).toBe(409);
+    expect(await expectJson(await member.request(`${path}/${org}`))).toMatchObject({
+      name: "test-org",
+    });
+    expect(await revision(member)).toBe(previousRevision);
+    const created = await h.database
+      .prepare("SELECT id FROM organizations WHERE name=?")
+      .bind("Revoked device organization")
+      .first();
+    expect(created).toBeNull();
+  },
+);
+
 test.each(["device session", "ownership"] as const)(
   "organization deletion stops when %s changes before commit",
   async (change) => {
