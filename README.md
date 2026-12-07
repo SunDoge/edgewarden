@@ -122,6 +122,8 @@ After deploying, open the web vault and register the first account using your
 `BOOTSTRAP_SECRET` as the deployment password. Confirm login and sync before
 adding optional integrations. Push Relay credentials can be encrypted into D1
 from the administration page, which also tests the Bitwarden identity connection.
+With Worker overrides in place, use **Test saved Push Relay settings** to check
+the region and credentials stored in D1 before removing the old overrides.
 Successful deployment alone does not prove push delivery.
 
 Optional deployment settings are documented in [apps/api/README.md](apps/api/README.md#optional-worker-configuration). Most deployments should leave the WebAuthn RP settings unset so passkeys derive the RP ID and origin from the request hostname.

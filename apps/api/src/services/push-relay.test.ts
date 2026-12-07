@@ -16,6 +16,12 @@ function bindings(values: Partial<WorkerBindings> = {}): WorkerBindings {
   return values as WorkerBindings;
 }
 
+const workerRelayBindings = bindings({
+  PUSH_INSTALLATION_ID: "id",
+  PUSH_INSTALLATION_KEY: "key",
+  PUSH_REGION: "US",
+});
+
 describe("Bitwarden push relay", () => {
   it.each([undefined, 1] as const)(
     "forwards logout reason %s with the originating device excluded",
@@ -27,15 +33,11 @@ describe("Bitwarden push relay", () => {
         )
         .mockResolvedValueOnce(new Response(null, { status: 200 }));
       await expect(
-        publishPushLogout(
-          bindings({
-            PUSH_INSTALLATION_ID: "id",
-            PUSH_INSTALLATION_KEY: "key",
-          }),
-          "user-id",
-          "origin-device",
-          { fetcher, cache: null, reason },
-        ),
+        publishPushLogout(workerRelayBindings, "user-id", "origin-device", {
+          fetcher,
+          cache: null,
+          reason,
+        }),
       ).resolves.toBe(true);
       expect(
         JSON.parse(String(fetcher.mock.calls[1]?.[1]?.body)),
@@ -58,11 +60,10 @@ describe("Bitwarden push relay", () => {
         return new Response(null, { status: 200 });
       },
     ) as typeof fetch;
-    await publishPushOrganizationKeys(
-      bindings({ PUSH_INSTALLATION_ID: "id", PUSH_INSTALLATION_KEY: "key" }),
-      "removed-user",
-      { fetcher, cache: null },
-    );
+    await publishPushOrganizationKeys(workerRelayBindings, "removed-user", {
+      fetcher,
+      cache: null,
+    });
     expect(bodies).toEqual([
       {
         userId: "removed-user",
@@ -170,11 +171,10 @@ describe("Bitwarden push relay", () => {
         .mockResolvedValueOnce(Response.json({ access_token: "relay-token" }))
         .mockResolvedValueOnce(new Response(null, { status }))
         .mockResolvedValueOnce(new Response(null, { status: 200 }));
-      const request = unregisterPushDevice(
-        bindings({ PUSH_INSTALLATION_ID: "id", PUSH_INSTALLATION_KEY: "key" }),
-        "push-id",
-        { fetcher, cache: null },
-      );
+      const request = unregisterPushDevice(workerRelayBindings, "push-id", {
+        fetcher,
+        cache: null,
+      });
       const deleteUrl = "https://push.bitwarden.com/push/delete";
       if (status === 503) {
         await expect(request).rejects.toThrow("Push relay returned 503");
@@ -204,10 +204,7 @@ describe("Bitwarden push relay", () => {
         return new Response(null, { status: 200 });
       },
     ) as typeof fetch;
-    const env = bindings({
-      PUSH_INSTALLATION_ID: "id",
-      PUSH_INSTALLATION_KEY: "key",
-    });
+    const env = workerRelayBindings;
     await publishPushVaultChange(
       env,
       "user-id",
@@ -320,7 +317,7 @@ describe("Bitwarden push relay", () => {
       return new Response(null, { status: 200 });
     });
     await publishUserVaultPushes(
-      bindings({ PUSH_INSTALLATION_ID: "id", PUSH_INSTALLATION_KEY: "key" }),
+      workerRelayBindings,
       [
         {
           userId: "visible-member",
@@ -378,10 +375,7 @@ describe("Bitwarden push relay", () => {
     ) as typeof fetch;
 
     await publishPushAuthRequestResponse(
-      bindings({
-        PUSH_INSTALLATION_ID: "id",
-        PUSH_INSTALLATION_KEY: "key",
-      }),
+      workerRelayBindings,
       "user-id",
       "request-id",
       "approving-device",
@@ -415,10 +409,7 @@ describe("Bitwarden push relay", () => {
     ) as typeof fetch;
 
     await publishPushAuthRequest(
-      bindings({
-        PUSH_INSTALLATION_ID: "id",
-        PUSH_INSTALLATION_KEY: "key",
-      }),
+      workerRelayBindings,
       "user-id",
       "request-id",
       "requesting-device",

@@ -223,8 +223,11 @@
     });
   }
 
-  function testPushRelaySettings() {
-    requestConfirmation("push-relay-test", (hash) => testAdminPushRelaySettingsApi(hash));
+  function testPushRelaySettings(storedOnly = false) {
+    requestConfirmation("push-relay-test", async (hash) => {
+      await testAdminPushRelaySettingsApi(hash, storedOnly);
+      toast.success(m.ui_push_relay_credentials_verified());
+    });
   }
 
   function confirmDeleteUser() {
@@ -635,11 +638,20 @@
             </Button>
             <Button
               variant="outline"
-              onclick={testPushRelaySettings}
+              onclick={() => testPushRelaySettings()}
               disabled={busy !== null || !pushRelay.enabled}
             >
               {m.ui_test_push_relay_connection()}
             </Button>
+            {#if pushRelay.environmentOverrides.length}
+              <Button
+                variant="outline"
+                onclick={() => testPushRelaySettings(true)}
+                disabled={busy !== null}
+              >
+                {m.ui_test_saved_push_relay_settings()}
+              </Button>
+            {/if}
           </Card.Footer>
         {:else}
           <Card.Content>

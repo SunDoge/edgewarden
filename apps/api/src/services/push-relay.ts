@@ -105,7 +105,10 @@ export async function saveStoredPushRelaySettings(
 }
 
 function relayConfig(
-  env: WorkerBindings,
+  env: Pick<
+    WorkerBindings,
+    "PUSH_REGION" | "PUSH_INSTALLATION_ID" | "PUSH_INSTALLATION_KEY"
+  >,
   stored: StoredPushRelaySettings,
 ): PushRelayConfig {
   const environmentOverrides: string[] = [];
@@ -155,6 +158,7 @@ function relayConfig(
 export async function resolvePushRelayConfig(
   db: Kysely<DB>,
   env: WorkerBindings,
+  storedOnly = false,
 ): Promise<PushRelayConfig> {
   let stored = structuredClone(DEFAULT_PUSH_RELAY_SETTINGS);
   try {
@@ -167,7 +171,7 @@ export async function resolvePushRelayConfig(
       }),
     );
   }
-  return relayConfig(env, stored);
+  return relayConfig(storedOnly ? {} : env, stored);
 }
 
 function statusFromConfig(config: PushRelayConfig): PushRelayStatus {
@@ -204,9 +208,12 @@ export async function resolvePushRelayStatus(
 async function requestRelayConfig(
   env: WorkerBindings,
 ): Promise<PushRelayConfig> {
-  // Fully configured Worker secrets are the highest-priority compatibility
-  // path and avoid a D1 read on every notification.
-  if (env.PUSH_INSTALLATION_ID?.trim() && env.PUSH_INSTALLATION_KEY?.trim())
+  // All three overrides are needed to resolve the settings without D1.
+  if (
+    env.PUSH_INSTALLATION_ID?.trim() &&
+    env.PUSH_INSTALLATION_KEY?.trim() &&
+    env.PUSH_REGION?.trim()
+  )
     return relayConfig(env, DEFAULT_PUSH_RELAY_SETTINGS);
   const { db } = await createDatabase(env.DB);
   try {
@@ -279,10 +286,21 @@ async function accessToken(
 export async function testPushRelayConnection(
   db: Kysely<DB>,
   env: WorkerBindings,
-  fetcher: typeof fetch = fetch,
+  {
+    storedOnly = false,
+    fetcher = fetch,
+  }: {
+    storedOnly?: boolean;
+    fetcher?: typeof fetch;
+  } = {},
 ): Promise<void> {
-  const config = await resolvePushRelayConfig(db, env);
-  if (!config.enabled) throw new Error("Push relay credentials are incomplete");
+  const config = await resolvePushRelayConfig(db, env, storedOnly);
+  if (!config.enabled)
+    throw new Error(
+      storedOnly
+        ? "Save both Push Relay credentials in Edgewarden before testing them."
+        : "Push relay credentials are incomplete",
+    );
   await accessToken(config, fetcher, null);
 }
 

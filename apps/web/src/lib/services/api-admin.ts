@@ -82,10 +82,11 @@ export async function updateAdminPushRelaySettingsApi(
 
 export async function testAdminPushRelaySettingsApi(
   masterPasswordHash: string,
+  storedOnly = false,
 ): Promise<void> {
   rpcVoid(
     await rpc.api.admin["push-relay"].test.$post({
-      json: { masterPasswordHash },
+      json: { masterPasswordHash, storedOnly },
     }),
   );
 }

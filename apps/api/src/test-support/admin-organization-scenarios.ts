@@ -8,10 +8,12 @@ import {
 } from "../services/backup/operation-lease";
 import { hashCredential } from "../services/credential-protection";
 import { runMaintenance } from "../services/maintenance";
+import { publishPushLogout } from "../services/push-relay";
 import type {
   RealtimeMessage,
   VaultResourceMessage,
 } from "../services/realtime";
+import type { WorkerBindings } from "../worker-bindings";
 
 export interface AdminOrganizationScenarioContext {
   readonly database: D1Database;
@@ -297,6 +299,103 @@ export function registerAdminOrganizationScenarios(
     await context.database
       .prepare("DELETE FROM config WHERE key = 'system.push-relay.settings.v1'")
       .run();
+  });
+
+  test("uses the saved Push Relay region at runtime and can test saved credentials separately", async () => {
+    const headers = {
+      authorization: `Bearer ${context.accessToken}`,
+      "content-type": "application/json",
+    };
+    const saved = await request("/api/admin/push-relay", {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        masterPasswordHash: MASTER_PASSWORD_HASH,
+        region: "EU",
+        installationId: "stored-installation",
+        installationKey: "stored-key",
+      }),
+    });
+    assert.equal(saved.status, 200, await saved.clone().text());
+    const bindings: WorkerBindings = context.bindings;
+    const {
+      PUSH_REGION: previousRegion,
+      PUSH_INSTALLATION_ID: previousId,
+      PUSH_INSTALLATION_KEY: previousKey,
+    } = bindings;
+    bindings.PUSH_REGION = undefined;
+    bindings.PUSH_INSTALLATION_ID = "worker-installation";
+    bindings.PUSH_INSTALLATION_KEY = "worker-key";
+    const identities: {
+      host: string;
+      id: string | null;
+      key: string | null;
+    }[] = [];
+    const relayHosts: string[] = [];
+    const fetcher = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/connect/token") {
+          const form = new URLSearchParams(String(init?.body));
+          identities.push({
+            host: url.hostname,
+            id: form.get("client_id"),
+            key: form.get("client_secret"),
+          });
+          return Response.json({ access_token: "fixture-access-token" });
+        }
+        relayHosts.push(url.hostname);
+        return new Response(null, { status: 200 });
+      });
+    const testConnection = (storedOnly?: boolean) =>
+      request("/api/admin/push-relay/test", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          masterPasswordHash: MASTER_PASSWORD_HASH,
+          storedOnly,
+        }),
+      });
+    try {
+      assert.equal(
+        await publishPushLogout(bindings, "fixture-user", null, {
+          cache: null,
+        }),
+        true,
+      );
+      bindings.PUSH_REGION = "US";
+      assert.equal((await testConnection()).status, 200);
+      assert.equal((await testConnection(true)).status, 200);
+      assert.deepEqual(relayHosts, ["push.bitwarden.eu"]);
+      assert.deepEqual(identities, [
+        {
+          host: "identity.bitwarden.eu",
+          id: "installation.worker-installation",
+          key: "worker-key",
+        },
+        {
+          host: "identity.bitwarden.com",
+          id: "installation.worker-installation",
+          key: "worker-key",
+        },
+        {
+          host: "identity.bitwarden.eu",
+          id: "installation.stored-installation",
+          key: "stored-key",
+        },
+      ]);
+    } finally {
+      fetcher.mockRestore();
+      bindings.PUSH_REGION = previousRegion;
+      bindings.PUSH_INSTALLATION_ID = previousId;
+      bindings.PUSH_INSTALLATION_KEY = previousKey;
+      await context.database
+        .prepare(
+          "DELETE FROM config WHERE key = 'system.push-relay.settings.v1'",
+        )
+        .run();
+    }
   });
 
   test("manages users and one-time invites with admin password re-verification", async () => {

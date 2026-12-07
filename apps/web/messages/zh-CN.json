@@ -1335,6 +1335,8 @@
   "ui_remove_stored_installation_key": "删除已保存的 Installation Key",
   "ui_save_push_relay_settings": "保存推送中继设置",
   "ui_test_push_relay_connection": "测试连接",
+  "ui_test_saved_push_relay_settings": "测试已保存的推送配置",
+  "ui_push_relay_credentials_verified": "推送凭据验证通过",
   "ui_rotate_account_encryption_key": "同时轮换账户加密密钥",
   "ui_rotate_account_encryption_key_description": "所有已登录的会话都会退出。用旧密钥生成的仅限本账户的加密导出将无法再导入。",
   "ui_rotation_upload_pending": "请先完成或取消正在进行的附件上传，再轮换账户密钥。",
