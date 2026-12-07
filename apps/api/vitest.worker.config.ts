@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import {
   cloudflareTest,
@@ -11,6 +12,8 @@ export default defineConfig({
       wrangler: { configPath: "../../wrangler.jsonc" },
       miniflare: {
         bindings: {
+          JWT_SECRET: randomBytes(32).toString("hex"),
+          DATA_ENCRYPTION_SECRET: randomBytes(32).toString("hex"),
           TEST_MIGRATIONS: await readD1Migrations(
             path.resolve(import.meta.dirname, "migrations"),
           ),
