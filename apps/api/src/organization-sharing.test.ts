@@ -3063,6 +3063,133 @@ test.each(["edit", "trash", "restore", "delete"] as const)(
   },
 );
 
+test.each([
+  "personal-create",
+  "organization-create",
+  "admin-create",
+  "personal-edit",
+  "organization-edit",
+  "admin-edit",
+  "share",
+  "share-many",
+  "assign-collections",
+  "assign-collections-v2",
+  "assign-collections-admin",
+  "assign-collections-bulk",
+] as const)(
+  "rechecks the device session before committing item %s",
+  async (operation) => {
+    const client = h.authenticated(owner.accessToken);
+    const personalBody = { type: 1, name: "encrypted-personal-change" };
+    const sharedIds = [owner.cipherId];
+    if (operation === "share-many") {
+      const second = await expectJson<Cipher>(
+        await client.json("/api/ciphers", personalBody),
+      );
+      sharedIds.push(second.id);
+    }
+    const attachment = crypto.randomUUID();
+    if (operation === "personal-edit") {
+      await run(
+        "INSERT INTO attachments (id,cipher_id,file_name,key,size,size_name,storage_key,created_at) VALUES (?,?,'original-file-name','original-key',3,'3 B',?,1)",
+        attachment,
+        owner.cipherId,
+        `session-fixture-${attachment}`,
+      );
+    }
+    const cipher = itemBody();
+    const collectionIds = [allowed];
+    const personalPath = `/api/ciphers/${owner.cipherId}`;
+    const orgPath = `/api/ciphers/${shared}`;
+    const assignment = { collectionIds: [hidden] };
+    const put = (path: string, body: object) =>
+      client.json(path, body, { method: "PUT" });
+    const requests = {
+      "personal-create": () => client.json("/api/ciphers", personalBody),
+      "organization-create": () =>
+        client.json("/api/ciphers/create", { cipher, collectionIds }),
+      "admin-create": () =>
+        client.json("/api/ciphers/admin", { cipher, collectionIds: [] }),
+      "personal-edit": () =>
+        put(personalPath, {
+          ...personalBody,
+          attachments2: {
+            [attachment]: { fileName: "changed-name", key: "changed-key" },
+          },
+        }),
+      "organization-edit": () => put(orgPath, cipher),
+      "admin-edit": () => put(`${orgPath}/admin`, cipher),
+      share: () => put(`${personalPath}/share`, { cipher, collectionIds }),
+      "share-many": () =>
+        put("/api/ciphers/share", {
+          ciphers: sharedIds.map((id) => ({ ...cipher, id })),
+          collectionIds,
+        }),
+      "assign-collections": () => put(`${orgPath}/collections`, assignment),
+      "assign-collections-v2": () =>
+        put(`${orgPath}/collections_v2`, assignment),
+      "assign-collections-admin": () =>
+        put(`${orgPath}/collections-admin`, assignment),
+      "assign-collections-bulk": () =>
+        client.json("/api/ciphers/bulk-collections", {
+          ...assignment,
+          organizationId: org,
+          cipherIds: [shared],
+        }),
+    };
+    const snapshot = async () =>
+      await h.database
+        .prepare(`SELECT
+      (SELECT json_group_array(json_array(id, user_id, org_id, name, mutation_token, updated_at))
+        FROM ciphers WHERE user_id = ? OR org_id = ?) AS items,
+      (SELECT json_group_array(json_array(cipher_id, collection_id)) FROM cipher_collections
+        WHERE org_id = ?) AS links,
+      (SELECT json_group_array(json_array(cipher_id, user_id, archived_at)) FROM cipher_user_settings
+        WHERE user_id = ?) AS views,
+      (SELECT json_array(file_name, key) FROM attachments WHERE id = ?) AS attachment,
+      (SELECT json_group_array(json_array(user_id, revision_date)) FROM user_revisions
+        WHERE user_id IN (?, ?)) AS revisions`)
+        .bind(
+          owner.userId,
+          org,
+          org,
+          owner.userId,
+          attachment,
+          owner.userId,
+          manager.userId,
+        )
+        .first();
+    const before = await snapshot();
+    const publish = vi
+      .spyOn(pushRelay, "publishUserVaultPushes")
+      .mockResolvedValue(undefined);
+    const batch = D1Dialect.prototype.batch;
+    let revoked = false;
+    vi.spyOn(D1Dialect.prototype, "batch").mockImplementation(async function (
+      this: D1Dialect,
+      queries,
+    ) {
+      const first = queries[0];
+      const statement = first && ("sql" in first ? first : first.compile());
+      if (
+        !revoked &&
+        statement &&
+        /^(insert into|update) "ciphers"/i.test(statement.sql)
+      ) {
+        revoked = true;
+        await run("DELETE FROM devices WHERE user_id = ?", owner.userId);
+      }
+      return batch.call(this, queries);
+    });
+
+    const response = await requests[operation]();
+    expect(revoked).toBe(true);
+    expect(response.status, await response.text()).toBe(401);
+    expect(await snapshot()).toEqual(before);
+    expect(publish).not.toHaveBeenCalled();
+  },
+);
+
 test.each(["create", "share", "share-many"] as const)(
   "checks every destination collection before committing %s",
   async (operation) => {

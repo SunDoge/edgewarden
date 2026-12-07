@@ -7,6 +7,7 @@ import { sql } from "kysely";
 import { factory } from "../../http/factory";
 import { redactedValidationHook } from "../../middleware/validation";
 import { CipherBulkShareSchema } from "../../schemas/ciphers";
+import { sessionIdentityQuery } from "../../services/auth";
 import {
   bulkCipherMutationClaimQuery,
   conditionalCipherRevisionQuery,
@@ -90,6 +91,7 @@ export const shareCiphers = factory.createHandlers(
     if (!firstCipher) return errorResponse("Cipher not found", 409);
     const timestamp = now();
     const mutationToken = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const attachmentMutation = await prepareCipherAttachmentMutations(
       db,
       changes,
@@ -106,12 +108,14 @@ export const shareCiphers = factory.createHandlers(
       .where("org_id", "=", organizationId);
     // Ownership transfer must be atomic across the selected items. The first
     // statement claims the complete personal snapshot or none of it.
-    const [claimed] = await c.get("dbDialect").batch([
+    const [claimed, active] = await c.get("dbDialect").batch([
       bulkCipherMutationClaimQuery(db, existing, mutationToken, {
         userId: user.id,
       })
+        .where(({ exists }) => exists(session))
         .where(access.writeGuard)
         .where(attachmentMutation.guard),
+      session,
       ...attachmentMutation.queries,
       ...changes.flatMap(({ cipher: current, body: cipher }) => {
         const updatedAt = Math.max(timestamp, current.updated_at + 1);
@@ -166,6 +170,8 @@ export const shareCiphers = factory.createHandlers(
         timestamp,
       ),
     ]);
+    if (!active.rows.length)
+      return errorResponse("Invalid or expired session", 401);
     if (claimed.numAffectedRows !== BigInt(existing.length))
       return errorResponse("Ciphers changed during sharing", 409);
     c.set("organizationVaultMutation", organizationId);

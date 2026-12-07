@@ -161,6 +161,9 @@ Core scope includes:
   Retrying an individual restore returns the current item without advancing
   its sync revision again. Trash, restore, and permanent deletion recheck the
   requesting account and device session in the same batch as the mutation.
+  Creating, editing, sharing, and changing collection assignments also
+  recheck the session before committing item, attachment, collection, and
+  sync changes.
   Bulk archive and unarchive return the changed items for the client's
   local vault update, with shared items scoped to the requesting member.
   Archiving or unarchiving recoverable trash changes its archive state without

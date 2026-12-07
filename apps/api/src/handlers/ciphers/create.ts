@@ -6,14 +6,19 @@ import type { HonoEnv } from "../../env";
 import { factory } from "../../http/factory";
 import { redactedValidationHook } from "../../middleware/validation";
 import { CipherCreateSchema, CipherSchema } from "../../schemas/ciphers";
+import { sessionIdentityQuery } from "../../services/auth";
 import {
   organizationCipherMembership,
-  revisionQueriesForCipher,
   validateOrganizationCollections,
 } from "../../services/ciphers/access";
 import { matchesAccountEncryptionKey } from "../../services/ciphers/encryption-context";
 import { buildCipherData } from "../../services/ciphers/presentation";
-import { executeBatch } from "../../services/db/batch";
+import {
+  executeBatch,
+  isRevisionGuardFailure,
+  organizationRevisionQuery,
+  revisionQuery,
+} from "../../services/db/batch";
 import * as ciphersDb from "../../services/db/ciphers";
 import * as foldersDb from "../../services/db/folders";
 import { errorResponse } from "../../utils/response";
@@ -101,10 +106,8 @@ async function createCipherFromBody(
     created_at: ts,
     updated_at: ts,
   };
-  const owner = {
-    user_id: organizationId ? null : user.id,
-    org_id: organizationId,
-  };
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+  const activeSession = sql<boolean>`EXISTS ${session}`;
   try {
     await executeBatch(c.get("dbDialect"), [
       db.insertInto("ciphers").values(values),
@@ -129,9 +132,13 @@ async function createCipherFromBody(
             }),
           )
         : []),
-      ...(await revisionQueriesForCipher(db, owner, ts)),
+      organizationId
+        ? organizationRevisionQuery(db, organizationId, ts, activeSession)
+        : revisionQuery(db, user.id, ts, activeSession),
     ]);
   } catch (error) {
+    if (isRevisionGuardFailure(error))
+      return errorResponse("Invalid or expired session", 401);
     if (
       createGuard &&
       error instanceof Error &&

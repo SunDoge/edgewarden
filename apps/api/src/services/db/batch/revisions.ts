@@ -61,10 +61,14 @@ export function organizationRevisionQuery(
   db: Kysely<DB>,
   organizationId: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
+  const revision = requires
+    ? sql<number>`CASE WHEN ${requires} THEN ${timestamp} ELSE NULL END`
+    : timestamp;
   return sql`
 		INSERT INTO user_revisions (user_id, revision_date)
-		SELECT DISTINCT user_id, ${timestamp}
+		SELECT DISTINCT user_id, ${revision}
 		FROM org_members
 		WHERE org_id = ${organizationId}
 		  AND status = 'confirmed'

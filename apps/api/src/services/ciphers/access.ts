@@ -14,7 +14,6 @@ import type {
   Users,
 } from "../../types/db";
 import { now } from "../../utils/time";
-import { organizationRevisionQuery, revisionQuery } from "../db/batch";
 import { textColumnInJson } from "../db/json-array";
 import type { CipherPermissions } from "./presentation";
 
@@ -324,16 +323,6 @@ export function organizationCipherCollectionWriteGuard(
         ))
     )`);
   return sql<boolean>`EXISTS ${membership}`;
-}
-
-export async function revisionQueriesForCipher(
-  db: Kysely<DB>,
-  cipher: Pick<Selectable<Ciphers>, "user_id" | "org_id">,
-  timestamp = now(),
-): Promise<CompiledQuery[]> {
-  if (cipher.user_id) return [revisionQuery(db, cipher.user_id, timestamp)];
-  if (!cipher.org_id) return [];
-  return [organizationRevisionQuery(db, cipher.org_id, timestamp)];
 }
 
 export function conditionalCipherRevisionQuery(

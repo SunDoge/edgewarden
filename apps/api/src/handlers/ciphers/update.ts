@@ -6,6 +6,7 @@ import type { HonoEnv } from "../../env";
 import { factory } from "../../http/factory";
 import { redactedValidationHook } from "../../middleware/validation";
 import { CipherSchema, CipherShareSchema } from "../../schemas/ciphers";
+import { sessionIdentityQuery } from "../../services/auth";
 import {
   cipherWriteGuard,
   conditionalCipherRevisionQuery,
@@ -131,6 +132,7 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
   // Keep revisions monotonic even when two writes happen in the same second.
   const ts = Math.max(now(), cipher.updated_at + 1);
   const mutationToken = crypto.randomUUID();
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
   const attachmentMutation = await prepareCipherAttachmentMutations(
     db,
     [{ cipher, body }],
@@ -161,6 +163,7 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
       mutation_token: mutationToken,
     })
     .where("id", "=", cipher.id)
+    .where(({ exists }) => exists(session))
     .where(sql<boolean>`mutation_token IS ${cipher.mutation_token}`)
     .where(attachmentMutation.guard)
     .where(adminGuard ?? destinationGuard ?? cipherWriteGuard(db, user, cipher))
@@ -209,9 +212,11 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
     ),
     conditionalCipherRevisionQuery(db, cipher.id, mutationToken, ts),
   ];
-  const [updateResult] = await c
+  const [updateResult, active] = await c
     .get("dbDialect")
-    .batch([updateQuery, ...followupQueries]);
+    .batch([updateQuery, session, ...followupQueries]);
+  if (!active.rows.length)
+    return errorResponse("Invalid or expired session", 401);
   if (updateResult.numAffectedRows === 0n) {
     return errorResponse(
       "Cipher has been modified since it was last retrieved",

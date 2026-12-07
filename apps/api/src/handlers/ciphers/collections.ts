@@ -12,6 +12,7 @@ import {
   CipherBulkCollectionsSchema,
   CipherCollectionsSchema,
 } from "../../schemas/ciphers";
+import { sessionIdentityQuery } from "../../services/auth";
 import {
   bulkCipherMutationClaimQuery,
   conditionalCipherRevisionQuery,
@@ -61,6 +62,7 @@ async function updateCollections(
 
   const timestamp = Math.max(now(), cipher.updated_at + 1);
   const mutationToken = crypto.randomUUID();
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
   // Link replacement is conditional on this exact cipher update winning, so
   // a stale request cannot overwrite links after a newer item edit.
   const committed = db
@@ -68,11 +70,12 @@ async function updateCollections(
     .select("id")
     .where("id", "=", cipher.id)
     .where("mutation_token", "=", mutationToken);
-  const [updated] = await c.get("dbDialect").batch([
+  const [updated, active] = await c.get("dbDialect").batch([
     db
       .updateTable("ciphers")
       .set({ updated_at: timestamp, mutation_token: mutationToken })
       .where("id", "=", cipher.id)
+      .where(({ exists }) => exists(session))
       .where(c.get("organizationCipherAdminGuard") ?? sql<boolean>`true`)
       .where(
         organizationCipherCollectionWriteGuard(
@@ -83,6 +86,7 @@ async function updateCollections(
         ),
       )
       .where(sql<boolean>`mutation_token IS ${cipher.mutation_token}`),
+    session,
     db
       .deleteFrom("cipher_collections")
       .where("cipher_id", "=", cipher.id)
@@ -103,6 +107,8 @@ async function updateCollections(
     ),
     conditionalCipherRevisionQuery(db, cipher.id, mutationToken, timestamp),
   ]);
+  if (!active.rows.length)
+    return errorResponse("Invalid or expired session", 401);
   if (updated.numAffectedRows !== 1n)
     return errorResponse("Cipher changed during collection update", 409);
   c.set("previousCipherRecipients", previousRecipients);
@@ -216,6 +222,7 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
     if (!firstCipher) return errorResponse("Cipher not found", 404);
     const timestamp = now();
     const mutationToken = crypto.randomUUID();
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const committed = db
       .selectFrom("ciphers")
       .select("id")
@@ -227,11 +234,12 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
     );
     // Claim the complete snapshot before changing any links. The shared token
     // fences every follow-up statement in the same transactional D1 batch.
-    const [claimed] = await c.get("dbDialect").batch([
+    const [claimed, active] = await c.get("dbDialect").batch([
       bulkCipherMutationClaimQuery(db, ciphers, mutationToken, {
         organizationId: body.organizationId,
       })
         .set({ updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})` })
+        .where(({ exists }) => exists(session))
         .where(access.writeGuard)
         .where(
           organizationCipherCollectionWriteGuard(
@@ -241,6 +249,7 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
             updates,
           ),
         ),
+      session,
       db.deleteFrom("cipher_collections").where("cipher_id", "in", committed),
       sql`
         INSERT INTO cipher_collections (cipher_id, collection_id, org_id)
@@ -256,6 +265,8 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
         timestamp,
       ),
     ]);
+    if (!active.rows.length)
+      return errorResponse("Invalid or expired session", 401);
     if (claimed.numAffectedRows !== BigInt(ciphers.length))
       return errorResponse("Ciphers changed during collection update", 409);
     c.set("organizationVaultMutation", body.organizationId);
