@@ -1,4 +1,10 @@
-import { type CompiledQuery, type Insertable, type Kysely, sql } from "kysely";
+import {
+  type CompiledQuery,
+  type Expression,
+  type Insertable,
+  type Kysely,
+  sql,
+} from "kysely";
 import type { DB, WebauthnCredentials } from "../../../types/db";
 import { now } from "../../../utils/time";
 
@@ -7,16 +13,30 @@ export function revisionQuery(
   db: Kysely<DB>,
   userId: string,
   timestamp = now(),
+  requires?: Expression<boolean>,
 ) {
+  // A failed predicate violates NOT NULL, aborting the entire D1 batch.
+  const revision = requires
+    ? sql<number>`CASE WHEN ${requires} THEN ${timestamp} ELSE NULL END`
+    : timestamp;
   return db
     .insertInto("user_revisions")
-    .values({ user_id: userId, revision_date: timestamp })
+    .values({ user_id: userId, revision_date: revision })
     .onConflict((oc) =>
       oc.column("user_id").doUpdateSet({
         revision_date: sql<number>`MAX(user_revisions.revision_date + 1, excluded.revision_date)`,
       }),
     )
     .compile();
+}
+
+export function isRevisionGuardFailure(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /NOT NULL constraint failed: user_revisions\.revision_date/i.test(
+      error.message,
+    )
+  );
 }
 
 export function conditionalUserUpdatedAtRevisionQuery(

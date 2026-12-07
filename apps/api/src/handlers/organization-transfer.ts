@@ -13,7 +13,12 @@ import {
   buildCipherData,
   cipherToResponse,
 } from "../services/ciphers/presentation";
-import { insertChunks, organizationRevisionQuery } from "../services/db/batch";
+import {
+  insertChunks,
+  isRevisionGuardFailure,
+  organizationRevisionQuery,
+  revisionQuery,
+} from "../services/db/batch";
 import { textColumnInJson } from "../services/db/json-array";
 import type {
   Ciphers,
@@ -133,12 +138,7 @@ function importAuthorizationQuery(
   const folders = JSON.stringify(args.existingFolders);
   const userId = args.session.sub;
   const session = sessionIdentityQuery(db, args.session).select("id");
-  // Fail the entire D1 batch if the session, membership, grants or folders changed
-  // since validation. Using a NOT NULL revision column makes the guard part
-  // of the same transaction as the inserts, including on D1 retries.
-  return sql`
-    INSERT INTO user_revisions (user_id, revision_date)
-    SELECT ${userId}, CASE WHEN EXISTS ${session} AND EXISTS (
+  const canImport = sql<boolean>`EXISTS ${session} AND EXISTS (
       SELECT 1
       FROM org_members member
       INNER JOIN organizations org ON org.id = member.org_id
@@ -165,11 +165,8 @@ function importAuthorizationQuery(
             WHERE folder.user_id = member.user_id AND folder.id = wanted.value
           )
         )
-    ) THEN ${args.timestamp} ELSE NULL END
-    WHERE true
-    ON CONFLICT(user_id) DO UPDATE SET revision_date =
-      MAX(user_revisions.revision_date + 1, excluded.revision_date)
-  `.compile(db);
+    )`;
+  return revisionQuery(db, userId, args.timestamp, canImport);
 }
 
 export const importOrganizationVault = factory.createHandlers(
@@ -400,12 +397,7 @@ export const importOrganizationVault = factory.createHandlers(
         organizationRevisionQuery(db, organizationId, timestamp),
       ]);
     } catch (error) {
-      if (
-        error instanceof Error &&
-        /NOT NULL constraint failed: user_revisions\.revision_date/i.test(
-          error.message,
-        )
-      ) {
+      if (isRevisionGuardFailure(error)) {
         return errorResponse(
           "Organization access or session changed during import",
           409,

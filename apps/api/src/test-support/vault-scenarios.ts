@@ -1697,6 +1697,76 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
     }
   });
 
+  test("returns a conflict and rolls back import when its device session changes", async () => {
+    const deviceIdentifier = crypto.randomUUID();
+    const login = await expectJson<{ access_token: string }>(
+      await request("/identity/connect/token", {
+        method: "POST",
+        body: new URLSearchParams({
+          grant_type: "password",
+          username: EMAIL,
+          password: MASTER_PASSWORD_HASH,
+          deviceIdentifier,
+          deviceName: "Personal import fixture",
+          deviceType: "0",
+        }),
+      }),
+    );
+    const folderName = `import-session-folder-${crypto.randomUUID()}`;
+    const itemName = `${folderName}-item`;
+    const snapshot = () =>
+      context.database
+        .prepare(`SELECT
+          (SELECT count(*) FROM folders WHERE name = ?) AS folders,
+          (SELECT count(*) FROM ciphers WHERE name = ?) AS items,
+          (SELECT revision_date FROM user_revisions
+            WHERE user_id = (SELECT id FROM users WHERE email = ?)) AS revision`)
+        .bind(folderName, itemName, EMAIL)
+        .first();
+    const before = await snapshot();
+    const executeBatch = D1Dialect.prototype.batch;
+    let changed = false;
+    const batch = vi
+      .spyOn(D1Dialect.prototype, "batch")
+      .mockImplementation(async function (this: D1Dialect, queries) {
+        const first = queries[0];
+        const statement = first && ("sql" in first ? first : first.compile());
+        if (!changed && statement?.sql.startsWith('insert into "folders"')) {
+          changed = true;
+          await context.database
+            .prepare(
+              "UPDATE devices SET session_stamp = ? WHERE device_identifier = ?",
+            )
+            .bind(crypto.randomUUID(), deviceIdentifier)
+            .run();
+        }
+        return executeBatch.call(this, queries);
+      });
+    try {
+      const response = await request("/api/ciphers/import?returnCipherMap=1", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${login.access_token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          folders: [{ name: folderName }],
+          ciphers: [{ type: 1, name: itemName }],
+          folderRelationships: [{ key: 0, value: 0 }],
+        }),
+      });
+      assert.ok(changed);
+      assert.equal(response.status, 409, await response.text());
+      assert.deepEqual(await snapshot(), before);
+    } finally {
+      batch.mockRestore();
+      await context.database
+        .prepare("DELETE FROM devices WHERE device_identifier = ?")
+        .bind(deviceIdentifier)
+        .run();
+    }
+  });
+
   test("returns a conflict and rolls back import when a reused folder is deleted", async () => {
     const headers = {
       authorization: `Bearer ${context.accessToken}`,

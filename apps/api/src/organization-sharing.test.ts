@@ -1058,7 +1058,7 @@ test.each([
       if (
         !changed &&
         statement &&
-        /^\s*INSERT INTO user_revisions/i.test(statement.sql)
+        statement.sql.startsWith('insert into "user_revisions"')
       ) {
         changed = true;
         await changeAccess[change]();

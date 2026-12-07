@@ -1,12 +1,17 @@
 import { vValidator } from "@hono/valibot-validator";
-import type { Insertable } from "kysely";
+import { type Insertable, sql } from "kysely";
 import { LIMITS } from "../config";
 import { factory } from "../http/factory";
 import { redactedValidationHook } from "../middleware/validation";
 import { CipherImportSchema } from "../schemas/ciphers";
+import { sessionIdentityQuery } from "../services/auth";
 import { matchesAccountEncryptionKey } from "../services/ciphers/encryption-context";
 import { buildCipherData } from "../services/ciphers/presentation";
-import { insertChunks, revisionQuery } from "../services/db/batch";
+import {
+  insertChunks,
+  isRevisionGuardFailure,
+  revisionQuery,
+} from "../services/db/batch";
 import type { Ciphers, Folders } from "../types/db";
 import { errorResponse } from "../utils/response";
 import { matchesAccountCiphertextFormat } from "../utils/user-decryption";
@@ -114,6 +119,7 @@ export const importCiphers = factory.createHandlers(
 
     try {
       const dialect = c.get("dbDialect");
+      const session = sessionIdentityQuery(db, c.get("payload")).select("id");
       await dialect.batch([
         ...insertChunks(folderRows, (rows) =>
           db.insertInto("folders").values(rows),
@@ -121,9 +127,11 @@ export const importCiphers = factory.createHandlers(
         ...insertChunks(cipherRows, (rows) =>
           db.insertInto("ciphers").values(rows),
         ),
-        revisionQuery(db, user.id, timestamp),
+        revisionQuery(db, user.id, timestamp, sql<boolean>`EXISTS ${session}`),
       ]);
     } catch (error) {
+      if (isRevisionGuardFailure(error))
+        return errorResponse("Account session changed during import", 409);
       // The composite foreign key verifies folder ownership at commit time.
       if (
         error instanceof Error &&
