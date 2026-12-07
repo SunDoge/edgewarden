@@ -190,6 +190,13 @@ password and decrypt the original fixture item.
 Both the CLI and Chromium probes also check that archive and unarchive
 update the client's local vault immediately after the mutation.
 
+Use `--browser-extension-legacy-attachment` with the same extension and
+Playwright paths to test **Fix encryption** on a V1 account. The local fixture
+uses a file encrypted directly with the account key and no per-file key. The
+probe checks that the extension replaces it with a keyed attachment, that
+another session sees the replacement on sync, and that the extension
+downloads the original filename and bytes.
+
 Use `--browser-extension-device-login` to exercise **Log in with device**
 in the official extension. The fixture registers the extension's device using
 the standard password grant so the server recognizes it. The extension then

@@ -54,12 +54,18 @@ const browserExtensionWebsitePasskey = process.argv.includes(
 const browserExtensionDeviceRevocation = process.argv.includes(
   "--browser-extension-device-revocation",
 );
+const browserExtensionLegacyAttachment = process.argv.includes(
+  "--browser-extension-legacy-attachment",
+);
+if (browserExtensionLegacyAttachment && browserExtensionV2)
+  throw new Error("--browser-extension-legacy-attachment requires a V1 account");
 const browserExtensionTest =
   browserExtensionV2 ||
   browserExtensionDeviceLogin ||
   browserExtensionNewDevice ||
   browserExtensionWebsitePasskey ||
   browserExtensionDeviceRevocation ||
+  browserExtensionLegacyAttachment ||
   process.argv.includes("--browser-extension");
 const desktopV2 = process.argv.includes("--desktop-v2");
 const desktopTest = desktopV2 || process.argv.includes("--desktop");
@@ -719,6 +725,7 @@ try {
         verifyDeviceLogin: browserExtensionDeviceLogin,
         verifyWebsitePasskey: browserExtensionWebsitePasskey,
         verifyDeviceRevocation: browserExtensionDeviceRevocation,
+        verifyLegacyAttachment: browserExtensionLegacyAttachment,
       },
     );
   } else if (desktopTest) {

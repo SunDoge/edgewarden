@@ -15,6 +15,7 @@ import {
   deriveMasterKey,
   deriveMasterPasswordHash,
   encryptBw,
+  encryptBwFileData,
 } from "../apps/web/src/lib/services/crypto.ts";
 import {
   decryptSealedVaultItem,
@@ -107,6 +108,90 @@ async function waitForCondition(
   assert.fail(message);
 }
 
+async function localExplorerResult<T>(server: URL, path: string, body?: object) {
+  const explorer = new URL("/cdn-cgi/local/explorer/api/", server);
+  const response = await fetch(new URL(path, explorer), {
+    method: body ? "POST" : "GET",
+    headers: { "content-type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert(
+    response.ok,
+    `Local Explorer returned HTTP ${response.status} for ${path.split("?")[0]}`,
+  );
+  const { result, success } = (await response.json()) as {
+    result: T;
+    success: boolean;
+  };
+  assert(success, "Local Explorer operation failed");
+  return result;
+}
+
+async function localD1Path(server: URL) {
+  const databases = await localExplorerResult<{ uuid: string }[]>(
+    server,
+    "d1/database",
+  );
+  assert.equal(databases.length, 1, "Expected one isolated D1 database");
+  return `d1/database/${encodeURIComponent(databases[0].uuid)}/raw`;
+}
+
+async function createLegacyAttachmentFixture(
+  server: URL,
+  token: string,
+  cipherId: string,
+  vaultKey: VaultSymmetricKey,
+) {
+  assert(vaultKey.algorithm === "legacy", "Expected a V1 fixture account");
+  const name = "legacy-attachment.txt";
+  const contents = Buffer.from(
+    "Legacy attachment encrypted with the vault key\n",
+  );
+  const { encKey, macKey } = vaultKey;
+  const encrypted = await encryptBwFileData(contents, encKey, macKey);
+  const reservation = await fetch(
+    new URL(`/api/ciphers/${cipherId}/attachment/v2`, server),
+    {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        fileName: await encryptBw(new TextEncoder().encode(name), encKey, macKey),
+        key: await encryptBw(
+          crypto.getRandomValues(new Uint8Array(64)),
+          encKey,
+          macKey,
+        ),
+        fileSize: encrypted.byteLength,
+      }),
+      signal: AbortSignal.timeout(5_000),
+    },
+  );
+  assert.equal(reservation.status, 200, await reservation.clone().text());
+  const { attachmentId, url } = (await reservation.json()) as {
+    attachmentId: string;
+    url: string;
+  };
+  const uploadUrl = new URL(url);
+  assert.equal(uploadUrl.origin, server.origin);
+  const uploaded = await fetch(uploadUrl, {
+    method: "PUT",
+    body: Buffer.from(encrypted),
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(uploaded.status, 201, await uploaded.text());
+  // Current upload endpoints require a wrapped key. Model a restored legacy
+  // attachment by removing the placeholder from the isolated test database.
+  await localExplorerResult(server, await localD1Path(server), {
+    sql: "UPDATE attachments SET key = NULL WHERE id = ? AND cipher_id = ?",
+    params: [attachmentId, cipherId],
+  });
+  return { attachmentId, name, contents };
+}
+
 async function createNewDeviceEmailFixture(
   server: URL,
   email: string,
@@ -135,29 +220,9 @@ async function createNewDeviceEmailFixture(
     "Could not enable local device verification",
   );
 
-  const explorer = new URL("/cdn-cgi/local/explorer/api/", server);
-  async function localResult<T>(path: string, body?: object) {
-    const response = await fetch(new URL(path, explorer), {
-      method: body ? "POST" : "GET",
-      headers: { "content-type": "application/json" },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(5_000),
-    });
-    assert(
-      response.ok,
-      `Local Explorer returned HTTP ${response.status} for ${path.split("?")[0]}`,
-    );
-    const { result, success } = (await response.json()) as {
-      result: T;
-      success: boolean;
-    };
-    assert(success, "Local Explorer operation failed");
-    return result;
-  }
-  const databases = await localResult<{ uuid: string }[]>("d1/database");
-  assert.equal(databases.length, 1, "Expected one isolated D1 database");
-  const d1Path = `d1/database/${encodeURIComponent(databases[0].uuid)}/raw`;
-  const update = (sql: string) => localResult(d1Path, { sql, params: [email] });
+  const d1Path = await localD1Path(server);
+  const update = (sql: string) =>
+    localExplorerResult(server, d1Path, { sql, params: [email] });
   await update("UPDATE users SET created_at = 1 WHERE email = ?");
 
   const delivered = new Set<string>();
@@ -166,13 +231,13 @@ async function createNewDeviceEmailFixture(
     await waitForCondition(async () => {
       const path = "local/email/sending";
       const messages =
-        await localResult<
+        await localExplorerResult<
           {
             messageId: string;
             subject: string;
             to: string[];
           }[]
-        >(path);
+        >(server, path);
       const message = messages.find(
         (message) =>
           message.to.includes(email) &&
@@ -180,7 +245,8 @@ async function createNewDeviceEmailFixture(
           !delivered.has(message.messageId),
       );
       if (!message) return false;
-      const { text } = await localResult<{ text?: string }>(
+      const { text } = await localExplorerResult<{ text?: string }>(
+        server,
         `${path}?${new URLSearchParams({ email_id: message.messageId })}`,
       );
       code = /Your verification code is (\d{6})\./.exec(text ?? "")?.[1];
@@ -214,11 +280,13 @@ export async function verifyBrowserExtension(
     verifyDeviceLogin = false,
     verifyWebsitePasskey = false,
     verifyDeviceRevocation = false,
+    verifyLegacyAttachment = false,
   }: {
     verifyNewDevice?: boolean;
     verifyDeviceLogin?: boolean;
     verifyWebsitePasskey?: boolean;
     verifyDeviceRevocation?: boolean;
+    verifyLegacyAttachment?: boolean;
   } = {},
 ) {
   const url = new URL(server);
@@ -229,6 +297,7 @@ export async function verifyBrowserExtension(
       verifyDeviceLogin,
       verifyWebsitePasskey,
       verifyDeviceRevocation,
+      verifyLegacyAttachment,
     ].filter(Boolean).length <= 1,
     "Run each extension verification mode separately",
   );
@@ -304,6 +373,14 @@ export async function verifyBrowserExtension(
     "Cannot create the encrypted login fixture",
   );
   const originalCipher = await created.json();
+  const legacyAttachment = verifyLegacyAttachment
+    ? await createLegacyAttachmentFixture(
+        url,
+        token,
+        originalCipher.id,
+        vaultKey,
+      )
+    : null;
   const deviceEmail = verifyNewDevice
     ? await createNewDeviceEmailFixture(url, email, token, masterPasswordHash)
     : null;
@@ -535,6 +612,67 @@ export async function verifyBrowserExtension(
         `[bw extension] ${manifest.version} signed in ${verifyDeviceLogin ? "with device" : "with password"} and decrypted the synced ${vaultKey.algorithm === "legacy" ? "V1" : "V2"} item`,
       );
       if (verifyDeviceLogin) return;
+      if (legacyAttachment) {
+        type Attachment = { id: string; key: string | null };
+        const cipherUrl = new URL(`/api/ciphers/${originalCipher.id}`, server);
+        const readAttachments = async () => {
+          const response = await fetch(cipherUrl, {
+            headers: { authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(5_000),
+          });
+          assert.equal(response.status, 200);
+          const { attachments } = (await response.json()) as {
+            attachments: Attachment[];
+          };
+          return attachments;
+        };
+        const before = await readAttachments();
+        assert.equal(before.length, 1);
+        assert.equal(before[0].id, legacyAttachment.attachmentId);
+        assert.equal(before[0].key, null);
+        const attachmentsUrl = `${popup}?uilocation=popout#/attachments?cipherId=${originalCipher.id}`;
+        await page.goto(attachmentsUrl);
+        await page
+          .getByRole("button", { name: "Fix encryption", exact: true })
+          .click();
+        await waitForCondition(async () => {
+          const [attachment, ...duplicates] = await readAttachments();
+          return (
+            attachment?.key != null &&
+            attachment.id !== legacyAttachment.attachmentId &&
+            duplicates.length === 0
+          );
+        }, "The extension did not replace the legacy attachment with a keyed attachment");
+        const synced = await fetch(
+          new URL("/api/sync?excludeDomains=true", server),
+          {
+            headers: { authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(5_000),
+          },
+        );
+        assert.equal(synced.status, 200);
+        const { ciphers } = (await synced.json()) as {
+          ciphers: { id: string; attachments: Attachment[] }[];
+        };
+        const syncedItem = ciphers.find(({ id }) => id === originalCipher.id);
+        assert(syncedItem, "Expected the upgraded item in the second session");
+        assert.deepEqual(syncedItem.attachments, await readAttachments());
+        await page.goto("about:blank");
+        await page.goto(attachmentsUrl);
+        const [download] = await Promise.all([
+          page.waitForEvent("download"),
+          page.locator("app-download-attachment").getByRole("button").click(),
+        ]);
+        assert.equal(download.suggestedFilename(), legacyAttachment.name);
+        assert.deepEqual(
+          await readFile(await download.path()),
+          legacyAttachment.contents,
+        );
+        console.log(
+          `[bw extension] ${manifest.version} upgraded and synced the legacy attachment, then downloaded identical bytes`,
+        );
+        return;
+      }
 
       async function reopenPopup(
         path: string,
