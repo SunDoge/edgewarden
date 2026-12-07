@@ -39,18 +39,17 @@ export function isRevisionGuardFailure(error: unknown): boolean {
   );
 }
 
-export function conditionalUserUpdatedAtRevisionQuery(
+export function userRevisionAfterUpdateQuery(
   db: Kysely<DB>,
   userId: string,
-  updatedAt: number,
-  timestamp = now(),
+  timestamp: number,
+  session: Expression<boolean>,
 ) {
+  // changes() observes the immediately preceding write in this D1 batch.
   return sql`
 		INSERT INTO user_revisions (user_id, revision_date)
-		SELECT id, ${timestamp}
-		FROM users
-		WHERE id = ${userId}
-		  AND updated_at = ${updatedAt}
+		SELECT ${userId}, CASE WHEN ${session} THEN ${timestamp} ELSE NULL END
+		WHERE changes() > 0
 		ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
 			user_revisions.revision_date + 1,
 			excluded.revision_date

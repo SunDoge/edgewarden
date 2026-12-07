@@ -1,6 +1,6 @@
 import { vValidator } from "@hono/valibot-validator";
 import type { Context } from "hono";
-import { sql } from "kysely";
+import { sql, type Updateable } from "kysely";
 import type { HonoEnv } from "../env";
 import { factory } from "../http/factory";
 import { redactedValidationHook } from "../middleware/validation";
@@ -37,12 +37,14 @@ import {
 import {
   conditionalRefreshTokenDeletionQuery,
   conditionalUserRevisionQuery,
-  conditionalUserUpdatedAtRevisionQuery,
+  isRevisionGuardFailure,
+  userRevisionAfterUpdateQuery,
 } from "../services/db/batch";
 import * as revisionsDb from "../services/db/revisions";
 import * as usersDb from "../services/db/users";
 import * as webauthnDb from "../services/db/webauthn";
 import { profileOrganizationToResponse } from "../services/organizations/profile-presentation";
+import type { Users } from "../types/db";
 import { errorResponse } from "../utils/response";
 import { now, toIso } from "../utils/time";
 import { buildAccountKeys } from "../utils/user-decryption";
@@ -168,80 +170,72 @@ export const getProfile = factory.createHandlers(async (c) =>
   c.json(await loadProfileResponse(c, c.get("user"))),
 );
 
+async function saveProfile(
+  c: Context<HonoEnv>,
+  fields: Pick<
+    Updateable<Users>,
+    "name" | "master_password_hint" | "avatar_color"
+  >,
+  comparePrevious = false,
+) {
+  const user = c.get("user");
+  const db = c.get("db");
+  const timestamp = now();
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+  try {
+    const [changed] = await c.get("dbDialect").batch([
+      db
+        .updateTable("users")
+        .set({
+          ...fields,
+          updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
+        })
+        .where("id", "=", user.id)
+        .$if(comparePrevious, (query) =>
+          query
+            .where("updated_at", "=", user.updated_at)
+            .where("name", "is", user.name)
+            .where("master_password_hint", "is", user.master_password_hint),
+        )
+        .returningAll(),
+      userRevisionAfterUpdateQuery(
+        db,
+        user.id,
+        timestamp,
+        sql<boolean>`EXISTS ${session}`,
+      ),
+    ]);
+    const updated = changed.rows[0];
+    if (!updated)
+      return errorResponse("Profile was changed by another request.", 409);
+    invalidateUserCache(user.id);
+    return c.json(await loadProfileResponse(c, updated));
+  } catch (error) {
+    if (isRevisionGuardFailure(error))
+      return errorResponse("Invalid or expired session", 401);
+    throw error;
+  }
+}
+
 // PUT /api/accounts/profile
 export const updateProfile = factory.createHandlers(
   vValidator("json", UpdateProfileSchema),
-  async (c) => {
+  (c) => {
     const body = c.req.valid("json");
-    const user = c.get("user");
-    const db = c.get("db");
-    const updatedAt = Math.max(now(), user.updated_at + 1);
-
-    let query = db
-      .updateTable("users")
-      .set({
-        name: body.name ?? user.name,
-        master_password_hint:
-          body.masterPasswordHint ?? user.master_password_hint,
-        updated_at: updatedAt,
-      })
-      .where("id", "=", user.id)
-      .where("name", "=", user.name)
-      .where("updated_at", "=", user.updated_at);
-    query = user.master_password_hint
-      ? query.where("master_password_hint", "=", user.master_password_hint)
-      : query.where("master_password_hint", "is", null);
-    const [changed] = await c
-      .get("dbDialect")
-      .batch([
-        query,
-        conditionalUserUpdatedAtRevisionQuery(
-          db,
-          user.id,
-          updatedAt,
-          updatedAt,
-        ),
-      ]);
-    if (changed.numAffectedRows !== 1n)
-      return errorResponse("Profile was changed by another request.", 409);
-    invalidateUserCache(user.id);
-
-    const updated = await usersDb.getUserById(db, user.id);
-    if (!updated) return errorResponse("Profile not found", 404);
-    return c.json(await loadProfileResponse(c, updated));
+    return saveProfile(
+      c,
+      {
+        name: body.name,
+        master_password_hint: body.masterPasswordHint,
+      },
+      true,
+    );
   },
 );
 
 export const updateAvatar = factory.createHandlers(
   vValidator("json", UpdateAvatarSchema),
-  async (c) => {
-    const { avatarColor } = c.req.valid("json");
-    const user = c.get("user");
-    const db = c.get("db");
-    const timestamp = now();
-    const [changed] = await c.get("dbDialect").batch([
-      db
-        .updateTable("users")
-        .set({
-          avatar_color: avatarColor,
-          updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})`,
-        })
-        .where("id", "=", user.id)
-        .where("security_stamp", "=", user.security_stamp)
-        .where("status", "=", "active")
-        .where("deletion_requested_at", "is", null)
-        .returningAll(),
-      conditionalUserRevisionQuery(db, user.id, user.security_stamp, timestamp),
-    ]);
-    const updated = changed.rows[0];
-    if (!updated)
-      return c.json(
-        { message: "Profile was changed by another request.", Object: "error" },
-        409,
-      );
-    invalidateUserCache(user.id);
-    return c.json(await loadProfileResponse(c, updated));
-  },
+  (c) => saveProfile(c, { avatar_color: c.req.valid("json").avatarColor }),
 );
 
 // Backfill only: changing an existing id belongs to a full user-key rotation.

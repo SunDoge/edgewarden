@@ -132,6 +132,9 @@ Core scope includes:
   organization's subscriptions on devices already registered with the relay.
 - Official clients can set or reset the account avatar color. It is shared
   across devices through profile sync and included in instance backups.
+  Users can clear their profile name and the Edgewarden password hint.
+  Profile and avatar changes recheck the requesting session at commit time
+  and advance the sync revision only when the update succeeds.
 - Sign out all sessions from **Settings → Danger zone** using the master
   password. The Bitwarden security-stamp endpoint accepts a master password
   hash or a one-time account email code. The operation rechecks the requesting
