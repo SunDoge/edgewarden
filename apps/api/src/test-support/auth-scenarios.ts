@@ -212,7 +212,7 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
     );
   });
 
-  test("retries mobile push registration and clears the same relay device ID", async () => {
+  test("retries mobile push registration and removes late registrations after clearing", async () => {
     const originalFetch = globalThis.fetch;
     const previousInstallationId = context.bindings.PUSH_INSTALLATION_ID;
     const previousInstallationKey = context.bindings.PUSH_INSTALLATION_KEY;
@@ -221,6 +221,9 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
     vi.stubGlobal("caches", { default: null });
     const registrations: { deviceId: string; pushToken: string }[] = [];
     const deletions: { id: string }[] = [];
+    const relayDevices = new Set<string>();
+    const registrationStarted = Promise.withResolvers<string>();
+    const finishRegistration = Promise.withResolvers<void>();
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async (input, init) => {
@@ -232,25 +235,35 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
           });
         }
         if (url === "https://push.bitwarden.com/push/register") {
-          registrations.push(JSON.parse(String(init?.body)));
-          return new Response(null, {
-            status: registrations.length === 1 ? 503 : 200,
-          });
+          const registration = JSON.parse(
+            String(init?.body),
+          ) as (typeof registrations)[number];
+          registrations.push(registration);
+          if (registrations.length === 1)
+            return new Response(null, { status: 503 });
+          if (registration.pushToken === "slow-registration") {
+            registrationStarted.resolve(registration.deviceId);
+            await finishRegistration.promise;
+          }
+          relayDevices.add(registration.deviceId);
+          return new Response(null, { status: 200 });
         }
         if (url === "https://push.bitwarden.com/push/delete") {
-          deletions.push(JSON.parse(String(init?.body)));
+          const deletion = JSON.parse(String(init?.body)) as { id: string };
+          deletions.push(deletion);
+          relayDevices.delete(deletion.id);
           return new Response(null, { status: 200 });
         }
         return originalFetch(input, init);
       });
-    const register = () =>
+    const register = (pushToken = "new-mobile-token") =>
       request("/api/devices/identifier/api-test-device/token", {
         method: "PUT",
         headers: {
           authorization: `Bearer ${context.accessToken}`,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ pushToken: "new-mobile-token" }),
+        body: JSON.stringify({ pushToken }),
       });
     try {
       const failed = await register();
@@ -279,6 +292,31 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
           .first(),
         { push_token: null, push_uuid: null },
       );
+
+      const slowResponse = register("slow-registration");
+      try {
+        const oldId = await Promise.race([
+          registrationStarted.promise,
+          slowResponse.then((result) => {
+            throw new Error(
+              `Slow relay registration finished early with HTTP ${result.status}`,
+            );
+          }),
+        ]);
+        assert.equal((await clear()).status, 200);
+        assert.equal((await register("replacement-token")).status, 200);
+        const replacement = registrations.at(-1);
+        assert.ok(replacement);
+        assert.notEqual(replacement.deviceId, oldId);
+        finishRegistration.resolve();
+        assert.equal((await slowResponse).status, 502);
+        assert.deepEqual([...relayDevices], [replacement.deviceId]);
+        assert.equal(deletions.filter(({ id }) => id === oldId).length, 2);
+        assert.equal((await clear()).status, 200);
+      } finally {
+        finishRegistration.resolve();
+        await slowResponse;
+      }
     } finally {
       fetchMock.mockRestore();
       vi.unstubAllGlobals();

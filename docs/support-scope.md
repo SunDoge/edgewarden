@@ -113,6 +113,8 @@ Core scope includes:
   background sync and device-login approval notifications when the optional
   Bitwarden Push Relay is configured. Explicit mobile push registration reports
   relay failures to the client so it can retry with the same device registration.
+  A relay registration that completes after the device was removed or its
+  push token was cleared is unregistered again.
 - Official clients can set or reset the account avatar color. It is shared
   across devices through profile sync and included in instance backups.
 - Sign out all sessions from **Settings → Danger zone** or the Bitwarden

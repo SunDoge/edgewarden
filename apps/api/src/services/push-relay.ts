@@ -593,7 +593,7 @@ export async function pushDeviceRegistrationFromDatabase(
       .where("user_id", "=", userId)
       .where("status", "=", "confirmed")
       .execute();
-    return registerPushDevice(env, {
+    const registered = await registerPushDevice(env, {
       deviceId: device.push_uuid,
       pushToken: device.push_token,
       userId,
@@ -601,6 +601,18 @@ export async function pushDeviceRegistrationFromDatabase(
       identifier: deviceIdentifier,
       organizationIds: memberships.map(({ org_id }) => org_id),
     });
+    if (!registered) return false;
+    const current = await db
+      .selectFrom("devices")
+      .select("push_uuid")
+      .where("user_id", "=", userId)
+      .where("device_identifier", "=", deviceIdentifier)
+      .executeTakeFirst();
+    if (current?.push_uuid === device.push_uuid) return true;
+    // Token clearing or device removal can finish while the upstream request
+    // is in flight. Remove the old registration after the relay has created it.
+    await unregisterPushDevice(env, device.push_uuid);
+    return false;
   } finally {
     await db.destroy();
   }
