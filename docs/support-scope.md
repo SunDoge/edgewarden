@@ -250,7 +250,9 @@ Core scope includes:
   permits. Pending invitations can be reissued after a backup restore.
   Edgewarden Web can confirm and open emergency grants for V1 and V2 accounts.
   Approved view-only contacts can read personal item details and download
-  attachments. The download endpoint rechecks the grant when the link is used.
+  attachments. The view reads the grant key, items and attachment metadata
+  from one snapshot. Attachment links require an active grantor and contact
+  session both when issued and when used.
   Takeover preserves the grantor's encryption key and uses the account's existing
   PBKDF2 or Argon2id configuration. It revokes existing sessions and remembered
   devices, clears outstanding login requests and challenges, and disables

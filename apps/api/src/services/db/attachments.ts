@@ -70,20 +70,6 @@ export function listVisibleForSyncQuery(
     .orderBy("created_at", "asc");
 }
 
-export async function listByUserId(
-  db: Kysely<DB>,
-  userId: string,
-): Promise<Selectable<Attachments>[]> {
-  return db
-    .selectFrom("attachments as attachment")
-    .innerJoin("ciphers as cipher", "cipher.id", "attachment.cipher_id")
-    .selectAll("attachment")
-    .where("cipher.user_id", "=", userId)
-    .where("attachment.deleted_at", "is", null)
-    .orderBy("attachment.created_at", "asc")
-    .execute();
-}
-
 export async function getById(
   db: Kysely<DB>,
   id: string,

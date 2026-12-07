@@ -15,7 +15,6 @@ import { notifyRevokedAccountSessions } from "../services/account-logout";
 import { safeWriteAuditEvent } from "../services/audit";
 import { hashPasswordServer, sessionIdentityQuery } from "../services/auth";
 import { cipherToResponse } from "../services/ciphers/presentation";
-import * as attachmentsDb from "../services/db/attachments";
 import {
   conditionalDeviceTrustTokenDeletionQuery,
   conditionalPendingAuthRequestDeletionQuery,
@@ -575,94 +574,111 @@ export const deleteEmergencyAccess = factory.createHandlers(async (c) => {
   return new Response(null, { status: 200 });
 });
 
+function approvedAccessQuery(c: Context<HonoEnv>, type: 0 | 1) {
+  const db = c.get("db");
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+  return db
+    .selectFrom("emergency_access as access")
+    .innerJoin("users as grantor", "grantor.id", "access.grantor_id")
+    .where("access.id", "=", c.req.param("id") ?? "")
+    .where("access.grantee_id", "=", c.get("user").id)
+    .where("access.status", "=", Status.Approved)
+    .where("access.type", "=", type)
+    .where("access.key_encrypted", "is not", null)
+    .where("grantor.status", "=", "active")
+    .where("grantor.deletion_requested_at", "is", null)
+    .where(({ exists }) => exists(session));
+}
+
 async function approvedAccess(c: Context<HonoEnv>, type: 0 | 1) {
-  const id = String(c.req.param("id") ?? "");
-  await approveExpired(c, id);
-  const row = await getAccess(c.get("db"), id);
-  return row &&
-    row.grantee_id === c.get("user").id &&
-    row.status === Status.Approved &&
-    row.type === type
-    ? row
-    : null;
+  await approveExpired(c, c.req.param("id") ?? "");
+  return approvedAccessQuery(c, type).selectAll("access").executeTakeFirst();
+}
+
+function emergencyViewCiphers(c: Context<HonoEnv>, timestamp: number) {
+  return c
+    .get("db")
+    .selectFrom("ciphers")
+    .where(
+      "user_id",
+      "in",
+      approvedAccessQuery(c, 0).select("access.grantor_id"),
+    )
+    .where("org_id", "is", null)
+    .where(({ eb, or }) =>
+      or([eb("purge_after", "is", null), eb("purge_after", ">", timestamp)]),
+    );
+}
+
+function emergencyViewAttachments(c: Context<HonoEnv>, timestamp: number) {
+  return c
+    .get("db")
+    .selectFrom("attachments")
+    .selectAll()
+    .where("cipher_id", "in", emergencyViewCiphers(c, timestamp).select("id"))
+    .where("deleted_at", "is", null)
+    .where("storage_key", "!=", "");
 }
 
 export const viewEmergencyAccess = factory.createHandlers(async (c) => {
-  const access = await approvedAccess(c, 0);
-  if (!access)
-    return errorResponse("Emergency access is not approved for viewing.", 403);
-  const db = c.get("db");
+  await approveExpired(c, c.req.param("id") ?? "");
   const timestamp = now();
-  const [ciphers, attachments] = await Promise.all([
-    db
-      .selectFrom("ciphers")
-      .selectAll()
-      .where("user_id", "=", access.grantor_id)
-      .where("org_id", "is", null)
-      .where((eb) =>
-        eb.or([
-          eb("purge_after", "is", null),
-          eb("purge_after", ">", timestamp),
-        ]),
-      )
-      .execute(),
-    attachmentsDb.listByUserId(db, access.grantor_id),
-  ]);
+  // Key rotation changes the grant's wrapped key and vault data together.
+  // Read them from the same snapshot so the contact can decrypt the response.
+  const [access, ciphers, attachments] = await c
+    .get("dbDialect")
+    .batch([
+      approvedAccessQuery(c, 0).select("access.key_encrypted"),
+      emergencyViewCiphers(c, timestamp).selectAll(),
+      emergencyViewAttachments(c, timestamp).orderBy("created_at", "asc"),
+    ]);
+  const grant = access.rows[0];
+  if (!grant)
+    return errorResponse("Emergency access is not approved for viewing.", 403);
   const grouped = Map.groupBy(
-    attachments.filter((attachment) => attachment.storage_key),
+    attachments.rows,
     (attachment) => attachment.cipher_id,
   );
   c.header("Cache-Control", "private, no-store");
   return c.json({
-    ciphers: ciphers.map((cipher) =>
+    ciphers: ciphers.rows.map((cipher) =>
       cipherToResponse(cipher, grouped.get(cipher.id), [], {
         edit: false,
         viewPassword: true,
       }),
     ),
-    keyEncrypted: access.key_encrypted,
+    keyEncrypted: grant.key_encrypted,
     object: "emergencyAccessView",
   });
 });
 
 export const getEmergencyAccessAttachment = factory.createHandlers(
   async (c) => {
-    const access = await approvedAccess(c, 0);
+    await approveExpired(c, c.req.param("id") ?? "");
+    const cipherId = c.req.param("cipherId") ?? "";
+    const attachmentId = c.req.param("attachmentId") ?? "";
+    const [grants, attachments] = await c
+      .get("dbDialect")
+      .batch([
+        approvedAccessQuery(c, 0).select(["access.id", "access.updated_at"]),
+        emergencyViewAttachments(c, now())
+          .where("cipher_id", "=", cipherId)
+          .where("id", "=", attachmentId),
+      ]);
+    const access = grants.rows[0];
     if (!access)
       return errorResponse(
         "Emergency access is not approved for viewing.",
         403,
       );
-    const cipherId = String(c.req.param("cipherId") ?? "");
-    const attachmentId = String(c.req.param("attachmentId") ?? "");
-    const timestamp = now();
-    const cipher = await c
-      .get("db")
-      .selectFrom("ciphers")
-      .select("id")
-      .where("id", "=", cipherId)
-      .where("user_id", "=", access.grantor_id)
-      .where("org_id", "is", null)
-      .where((eb) =>
-        eb.or([
-          eb("purge_after", "is", null),
-          eb("purge_after", ">", timestamp),
-        ]),
-      )
-      .executeTakeFirst();
-    if (!cipher) return errorResponse("Attachment not found.", 404);
-    const attachment = await attachmentsDb.getById(c.get("db"), attachmentId);
-    if (
-      !attachment ||
-      attachment.cipher_id !== cipher.id ||
-      !attachment.storage_key
-    )
+    const attachment = attachments.rows[0];
+    if (!attachment?.storage_key)
       return errorResponse("Attachment not found.", 404);
     const secret = getSafeJwtSecret(c.env);
     if (!secret) return errorResponse("Server configuration error", 500);
     const token = await createAttachmentDownloadToken(
       c.get("payload"),
-      cipher.id,
+      cipherId,
       attachment.id,
       attachment.storage_key,
       secret,
@@ -689,28 +705,27 @@ export const getEmergencyAccessAttachment = factory.createHandlers(
 );
 
 export const takeoverEmergencyAccess = factory.createHandlers(async (c) => {
-  const access = await approvedAccess(c, 1);
-  if (!access)
-    return errorResponse("Emergency access is not approved for takeover.", 403);
-  const grantor = await c
-    .get("db")
-    .selectFrom("users")
+  await approveExpired(c, c.req.param("id") ?? "");
+  const grantor = await approvedAccessQuery(c, 1)
     .select([
-      "kdf_type",
-      "kdf_iterations",
-      "kdf_memory",
-      "kdf_parallelism",
-      "master_password_salt",
-      "email",
+      "access.key_encrypted",
+      "grantor.kdf_type",
+      "grantor.kdf_iterations",
+      "grantor.kdf_memory",
+      "grantor.kdf_parallelism",
+      "grantor.master_password_salt",
+      "grantor.email",
     ])
-    .where("id", "=", access.grantor_id)
-    .executeTakeFirstOrThrow();
+    .executeTakeFirst();
+  if (!grantor)
+    return errorResponse("Emergency access is not approved for takeover.", 403);
+  c.header("Cache-Control", "private, no-store");
   return c.json({
     kdf: grantor.kdf_type,
     kdfIterations: grantor.kdf_iterations,
     kdfMemory: grantor.kdf_memory,
     kdfParallelism: grantor.kdf_parallelism,
-    keyEncrypted: access.key_encrypted,
+    keyEncrypted: grantor.key_encrypted,
     salt: grantor.master_password_salt ?? grantor.email,
     object: "emergencyAccessTakeover",
   });

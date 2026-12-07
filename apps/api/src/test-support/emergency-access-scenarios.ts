@@ -268,25 +268,69 @@ export function registerEmergencyAccessScenarios(context: Context): void {
       env.EMAIL_PROVIDER = originalProvider;
       env.EMAIL_PRIVACY_MODE = originalPrivacy;
     }
-    const view = await context.request(`/api/emergency-access/${id}/view`, {
-      method: "POST",
-      headers: granteeAuth,
-    });
-    const viewText = await view.text();
-    assert.equal(view.status, 200, viewText);
-    const payload = JSON.parse(viewText) as {
+    const view = () =>
+      context.request(`/api/emergency-access/${id}/view`, {
+        method: "POST",
+        headers: granteeAuth,
+      });
+    const readView = async (response: Response) => {
+      assert.equal(response.status, 200, await response.clone().text());
+      return response.json<ViewBody>();
+    };
+    type ViewBody = {
       keyEncrypted: string;
       ciphers: Array<{
         id: string;
+        name: string;
         edit: boolean;
-        attachments: Array<{ id: string }>;
+        attachments: Array<{ id: string; fileName: string }>;
       }>;
     };
+    const payload = await readView(await view());
     assert.equal(payload.keyEncrypted, "4.client-encrypted-user-key");
     assert.ok(Array.isArray(payload.ciphers));
     const cipher = payload.ciphers.find((item) => item.id === cipherId);
     assert.equal(cipher?.edit, false);
     assert.equal(cipher?.attachments[0]?.id, attachmentId);
+    // Change the grant and vault together immediately before the snapshot read.
+    const executeBatch = D1Dialect.prototype.batch;
+    let rotated = false;
+    const batch = vi
+      .spyOn(D1Dialect.prototype, "batch")
+      .mockImplementation(async function (this: D1Dialect, queries) {
+        const first = queries[0];
+        const statement = first && ("sql" in first ? first : first.compile());
+        if (
+          !rotated &&
+          statement?.sql.startsWith('select "access"."key_encrypted"')
+        ) {
+          rotated = true;
+          await context.database.batch([
+            context.database
+              .prepare(
+                "UPDATE emergency_access SET key_encrypted = ?, updated_at = updated_at + 1 WHERE id = ?",
+              )
+              .bind("4.rotated-user-key", id),
+            context.database
+              .prepare("UPDATE ciphers SET name = ? WHERE id = ?")
+              .bind("rotated-note", cipherId),
+            context.database
+              .prepare("UPDATE attachments SET file_name = ? WHERE id = ?")
+              .bind("2.rotated-file-name", attachmentId),
+          ]);
+        }
+        return executeBatch.call(this, queries);
+      });
+    try {
+      const rotatedView = await readView(await view());
+      assert.ok(rotated);
+      assert.equal(rotatedView.keyEncrypted, "4.rotated-user-key");
+      const updated = rotatedView.ciphers.find((item) => item.id === cipherId);
+      assert.equal(updated?.name, "rotated-note");
+      assert.equal(updated?.attachments[0]?.fileName, "2.rotated-file-name");
+    } finally {
+      batch.mockRestore();
+    }
     assert.equal(
       (await context.request(attachmentPath, { headers: grantorAuth })).status,
       403,
@@ -300,6 +344,25 @@ export function registerEmergencyAccessScenarios(context: Context): void {
     const file = await context.request(filePath);
     assert.equal(file.status, 200);
     assert.deepEqual(new Uint8Array(await file.arrayBuffer()), encryptedBytes);
+    const setGrantorStatus = (status: "active" | "banned") =>
+      context.database
+        .prepare(
+          "UPDATE users SET status = ? WHERE id = (SELECT grantor_id FROM emergency_access WHERE id = ?)",
+        )
+        .bind(status, id)
+        .run();
+    await setGrantorStatus("banned");
+    try {
+      assert.equal((await view()).status, 403);
+      assert.equal(
+        (await context.request(attachmentPath, { headers: granteeAuth }))
+          .status,
+        403,
+      );
+      assert.equal((await context.request(filePath)).status, 403);
+    } finally {
+      await setGrantorStatus("active");
+    }
     const missingAttachment = await context.request(
       `/api/emergency-access/${id}/${crypto.randomUUID()}/attachment/${crypto.randomUUID()}`,
       { headers: granteeAuth },
