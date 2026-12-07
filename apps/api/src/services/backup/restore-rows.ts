@@ -366,6 +366,7 @@ export async function importBackupRows(
         "name",
         "notes",
         "deletion_date",
+        "deletion_synced_at",
         "expiration_date",
         "disabled",
         "max_access_count",

@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { test, vi } from "vitest";
+import { createDatabase } from "../middleware/db";
 import { D1Dialect } from "../services/db/d1-dialect";
+import { runMaintenance } from "../services/maintenance";
 import type { WorkerBindings } from "../worker-bindings";
 import { expectJson } from "./api-harness";
+import { createBackupRestoreFixture } from "./backup-restore-fixture";
 
 export interface SendScenarioContext {
   readonly bindings: WorkerBindings;
@@ -43,6 +46,56 @@ export function registerSendScenarios(context: SendScenarioContext): void {
       method: "POST",
       headers: { authorization: `Bearer ${token}` },
     });
+
+  test("advances the owner's sync revision when a Send reaches its deletion date", async () => {
+    const account = await createBackupRestoreFixture({
+      database: context.database,
+      request,
+      masterPasswordHash: MASTER_PASSWORD_HASH,
+    });
+    const deadline = Math.floor(Date.now() / 1000) + 120;
+    const clock = vi
+      .spyOn(Date, "now")
+      .mockReturnValue((deadline - 90) * 1000);
+    const headers = {
+      authorization: `Bearer ${account.accessToken}`,
+      "content-type": "application/json",
+    };
+    const get = (path: string) => request(path, { headers });
+    const revision = () =>
+      get("/api/accounts/revision-date").then(expectJson<number>);
+    const sync = () =>
+      get("/api/sync").then(expectJson<{ sends: { id: string }[] }>);
+    const { db } = await createDatabase(context.database);
+    try {
+      const send = await expectJson<{ id: string }>(
+        await request("/api/sends", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            type: 0,
+            name: "send-expiring-on-next-sync",
+            key: "encrypted-send-key",
+            text: { text: "encrypted-send-text" },
+            deletionDate: new Date(deadline * 1000).toISOString(),
+          }),
+        }),
+      );
+      assert.ok((await sync()).sends.some(({ id }) => id === send.id));
+      const before = await revision();
+      clock.mockReturnValue(deadline * 1000);
+      await runMaintenance(db, context.bindings, deadline);
+      const after = await revision();
+      assert.ok(after > before);
+      assert.equal((await sync()).sends.some(({ id }) => id === send.id), false);
+      await runMaintenance(db, context.bindings, deadline);
+      assert.equal(await revision(), after);
+    } finally {
+      clock.mockRestore();
+      await db.deleteFrom("users").where("id", "=", account.userId).execute();
+      await db.destroy();
+    }
+  });
 
   test("validates Send dates and clears omitted expiration on a full edit", async () => {
     const headers = {

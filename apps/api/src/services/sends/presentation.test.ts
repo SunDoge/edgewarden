@@ -64,6 +64,7 @@ describe("stored Send presentation", () => {
       hide_email: 0,
       expiration_date: null,
       deletion_date: 1,
+      deletion_synced_at: null,
       created_at: 1,
       updated_at: 1,
       purge_token: null,

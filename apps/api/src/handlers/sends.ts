@@ -188,7 +188,7 @@ export const deleteSends = factory.createHandlers(
         ),
         db
           .updateTable("sends")
-          .set({ deletion_date: ts, updated_at: ts })
+          .set({ deletion_date: ts, deletion_synced_at: ts, updated_at: ts })
           .where(textColumnInJson("id", ids))
           .where("user_id", "=", user.id)
           .where("deletion_date", ">", ts),
@@ -279,8 +279,10 @@ export const updateSend = factory.createHandlers(
     const updateData: Updateable<Sends> = {};
     if (name !== undefined) updateData.name = String(name).trim();
     if (key !== undefined) updateData.key = String(key).trim();
-    if (deletionDate !== null && deletionDate !== undefined)
+    if (deletionDate !== null && deletionDate !== undefined) {
       updateData.deletion_date = deletionDate;
+      updateData.deletion_synced_at = null;
+    }
     if (expirationDate !== undefined)
       updateData.expiration_date = expirationDate;
     if (disabled !== undefined) updateData.disabled = disabled;
@@ -425,7 +427,7 @@ export const deleteSend = factory.createHandlers(async (c) => {
       ),
       db
         .updateTable("sends")
-        .set({ deletion_date: ts, updated_at: ts })
+        .set({ deletion_date: ts, deletion_synced_at: ts, updated_at: ts })
         .where("id", "=", sendId)
         .where("user_id", "=", user.id)
         .where("deletion_date", ">", ts),

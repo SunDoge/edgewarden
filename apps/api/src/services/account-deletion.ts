@@ -98,7 +98,11 @@ export async function deleteAccountData(
       .where(({ exists }) => exists(ownsDeletion)),
     db
       .updateTable("sends")
-      .set({ deletion_date: timestamp, updated_at: timestamp })
+      .set({
+        deletion_date: timestamp,
+        deletion_synced_at: timestamp,
+        updated_at: timestamp,
+      })
       .where("user_id", "=", userId)
       .where(({ exists }) => exists(ownsDeletion)),
     db

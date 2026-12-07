@@ -19,7 +19,7 @@ import {
 const LOGIN_ATTEMPT_RETENTION_SECONDS = 24 * 60 * 60;
 // Keep expired device challenges briefly so the resend endpoint can still find the device.
 const LOGIN_EMAIL_CODE_RETENTION_SECONDS = 24 * 60 * 60;
-const TRASH_EXPIRATIONS_PER_RUN = 250;
+const EXPIRATIONS_PER_RUN = 250;
 
 export interface MaintenanceResult {
   refreshTokens: number;
@@ -54,12 +54,12 @@ function affectedRows(result: {
   return Number(result.numDeletedRows ?? result.numUpdatedRows ?? 0n);
 }
 
-async function publishTrashExpirations(
+async function advanceExpirationRevisions(
   db: Kysely<DB>,
   dialect: D1Dialect,
   timestamp: number,
 ) {
-  const expired = db
+  const expiredTrash = db
     .selectFrom("ciphers")
     .select(["id", "user_id", "org_id"])
     .whereRef("purge_after", ">", "deleted_at")
@@ -67,17 +67,28 @@ async function publishTrashExpirations(
     .where("purge_token", "is", null)
     .orderBy("purge_after")
     .orderBy("id")
-    .limit(TRASH_EXPIRATIONS_PER_RUN);
+    .limit(EXPIRATIONS_PER_RUN);
+  const deletedSends = db
+    .selectFrom("sends")
+    .select(["id", "user_id"])
+    .where("deletion_date", "<=", timestamp)
+    .where("deletion_synced_at", "is", null)
+    .where("purge_token", "is", null)
+    .orderBy("deletion_date")
+    .orderBy("id")
+    .limit(EXPIRATIONS_PER_RUN);
 
   // Advance every affected account once, then finalize the same bounded set.
-  // Using the permanent-deletion state prevents revisiting retained ciphertext.
+  // Record completion without removing either kind of retained ciphertext.
   await dialect.batch([
     sql`
-      WITH expired AS ${expired}, audience AS (
-        SELECT user_id FROM expired WHERE user_id IS NOT NULL
+      WITH expired_trash AS ${expiredTrash}, deleted_sends AS ${deletedSends}, audience AS (
+        SELECT user_id FROM expired_trash WHERE user_id IS NOT NULL
+        UNION
+        SELECT user_id FROM deleted_sends WHERE user_id IS NOT NULL
         UNION
         SELECT member.user_id
-        FROM expired cipher
+        FROM expired_trash cipher
         JOIN organizations org ON org.id = cipher.org_id
         JOIN org_members member ON member.org_id = org.id
         WHERE org.deletion_requested_at IS NULL
@@ -104,7 +115,11 @@ async function publishTrashExpirations(
         purge_after: ref("deleted_at"),
         mutation_token: crypto.randomUUID(),
       }))
-      .where("id", "in", expired.clearSelect().select("id")),
+      .where("id", "in", expiredTrash.clearSelect().select("id")),
+    db
+      .updateTable("sends")
+      .set({ deletion_synced_at: timestamp })
+      .where("id", "in", deletedSends.clearSelect().select("id")),
   ]);
 }
 
@@ -187,7 +202,7 @@ export async function runMaintenance(
   );
   await checkpoint?.();
   const dialect = new D1Dialect(env.DB);
-  await publishTrashExpirations(db, dialect, timestamp);
+  await advanceExpirationRevisions(db, dialect, timestamp);
   const approved = await approveDueEmergencyAccess(db, dialect, { timestamp });
   await notifyEmergencyAccessTimeouts(env, approved);
   const emergencyAccessReminders = await remindDueEmergencyAccess(

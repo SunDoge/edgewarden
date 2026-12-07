@@ -186,6 +186,8 @@ Core scope includes:
   Send preserves its password when the client omits it or echoes the status marker.
   Owners can change or clear a Send's expiration date and access limit. A Send
   cannot expire after its deletion date, which can be up to 31 days away.
+  Once a Send reaches its deletion date, scheduled maintenance advances the
+  owner's sync revision so clients remove it from their Send list.
   Edgewarden Web displays these dates in the browser's time zone and preserves
   them when the owner edits other Send fields.
   Lowering the access limit below its current count blocks new access without

@@ -336,6 +336,7 @@ export interface Sends {
   created_at: number;
   data: string;
   deletion_date: number;
+  deletion_synced_at: number | null;
   disabled: Generated<number>;
   emails: string | null;
   expiration_date: number | null;
