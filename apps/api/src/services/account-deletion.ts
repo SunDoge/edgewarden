@@ -3,6 +3,7 @@ import { type Kysely, sql } from "kysely";
 import type { DB } from "../types/db";
 import { now } from "../utils/time";
 import { type AuditEventInput, auditEventInsertQuery } from "./audit";
+import { deletedEmergencyAccessQueries } from "./db/batch/emergency-access";
 
 export interface AccountDeletionResult {
   ciphers: number;
@@ -131,6 +132,7 @@ export async function deleteAccountData(
       .where("user_id", "=", userId)
       .where(({ exists }) => exists(ownsDeletion)),
     deleteDevices.where(({ exists }) => exists(ownsDeletion)),
+    ...deletedEmergencyAccessQueries(db, ownsDeletion, timestamp, true),
     ...(auditEvent
       ? [
           auditEventInsertQuery(

@@ -4,6 +4,7 @@ import { sql } from "kysely";
 import * as v from "valibot";
 import type { HonoEnv } from "../env";
 import { factory } from "../http/factory";
+import { sessionIdentityQuery } from "../services/auth";
 import { hashCredential } from "../services/credential-protection";
 import { emergencyAccessEmail } from "../services/emergency-access-email";
 import {
@@ -60,21 +61,31 @@ export async function createEmergencyInvitation(
   const token = invitationToken();
   const code = await hashCredential(token);
   const timestamp = now();
+  const session = sessionIdentityQuery(db, c.get("payload")).select("id");
   const result = await sql<{ id: string }>`
     INSERT INTO emergency_access_invitations
       (id, grantor_id, recipient_id, email, code, type, wait_time_days, created_at, sent_at, expires_at)
     SELECT ${id}, ${grantor.id}, ${recipientId}, ${body.email}, ${code}, ${body.type},
       ${body.waitTimeDays}, ${timestamp}, ${timestamp}, ${timestamp + invitationLifetime}
-    WHERE NOT EXISTS (
-      SELECT 1 FROM emergency_access access
-      INNER JOIN users recipient ON recipient.id = access.grantee_id
-      WHERE access.grantor_id = ${grantor.id} AND recipient.email = ${body.email}
-    )
+    WHERE EXISTS ${session}
+      AND (${recipientId} IS NULL OR EXISTS (
+        SELECT 1 FROM users
+        WHERE id = ${recipientId} AND email = ${body.email}
+          AND status = 'active' AND deletion_requested_at IS NULL
+      ))
+      AND NOT EXISTS (
+        SELECT 1 FROM emergency_access access
+        INNER JOIN users recipient ON recipient.id = access.grantee_id
+        WHERE access.grantor_id = ${grantor.id} AND recipient.email = ${body.email}
+      )
     ON CONFLICT (grantor_id, email) DO NOTHING
     RETURNING id
   `.execute(db);
   if (!result.rows.length)
-    return errorResponse("This user is already an emergency contact.", 409);
+    return errorResponse(
+      "Emergency contact or device session changed, or the invitation already exists.",
+      409,
+    );
   sendInvitation(c, id, body.email, token);
   return c.body(null, 200);
 }

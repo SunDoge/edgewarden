@@ -1,6 +1,6 @@
 import { vValidator } from "@hono/valibot-validator";
 import type { Context } from "hono";
-import { type Expression, type Kysely, sql } from "kysely";
+import { sql } from "kysely";
 import type { HonoEnv } from "../env";
 import { createEmergencyInvitation } from "./emergency-access-invitations";
 import { factory } from "../http/factory";
@@ -21,6 +21,8 @@ import {
   conditionalRefreshTokenDeletionQuery,
   conditionalTwoFactorCredentialDeletionQuery,
   conditionalUserRevisionQuery,
+  emergencyGrantRevisions,
+  isRevisionGuardFailure,
   revisionQuery,
 } from "../services/db/batch";
 import { emergencyAccessEmail } from "../services/emergency-access-email";
@@ -34,7 +36,7 @@ import {
   scheduleTransactionalEmail,
 } from "../services/email";
 import { loadRegistrationPolicy } from "../services/registration-policy";
-import type { DB, EmergencyAccessInvitations } from "../types/db";
+import type { EmergencyAccessInvitations } from "../types/db";
 import { buildDirectUploadUrl, getSafeJwtSecret } from "../utils/direct-upload";
 import { createAttachmentDownloadToken } from "../utils/jwt";
 import { errorResponse } from "../utils/response";
@@ -112,23 +114,6 @@ function pendingEmergencyGrant(c: Context<HonoEnv>) {
     .where(({ exists }) =>
       exists(sessionIdentityQuery(db, c.get("payload")).select("id")),
     );
-}
-
-function emergencyGrantRevisions(
-  db: Kysely<DB>,
-  participants: Expression<{ grantor_id: string; grantee_id: string }>,
-  timestamp: number,
-) {
-  return sql`
-    WITH affected AS ${participants}
-    INSERT INTO user_revisions (user_id, revision_date)
-    SELECT grantor_id, ${timestamp} FROM affected
-    UNION
-    SELECT grantee_id, ${timestamp} FROM affected WHERE true
-    ON CONFLICT(user_id) DO UPDATE SET revision_date = MAX(
-      user_revisions.revision_date + 1, excluded.revision_date
-    )
-  `.compile(db);
 }
 
 export const listTrustedEmergencyContacts = factory.createHandlers(
@@ -314,8 +299,22 @@ export const inviteEmergencyContact = factory.createHandlers(
       .executeTakeFirst();
     if (pending)
       return errorResponse("This user is already an emergency contact.", 409);
+    const session = sessionIdentityQuery(db, c.get("payload")).select("id");
+    const activeContact = db
+      .selectFrom("users")
+      .select("id")
+      .where("id", "=", grantee.id)
+      .where("email", "=", grantee.email)
+      .where("status", "=", "active")
+      .where("deletion_requested_at", "is", null);
     try {
       await c.get("dbDialect").batch([
+        revisionQuery(
+          db,
+          grantor.id,
+          timestamp,
+          sql<boolean>`EXISTS ${session} AND EXISTS ${activeContact}`,
+        ),
         db.insertInto("emergency_access").values({
           id: crypto.randomUUID(),
           grantor_id: grantor.id,
@@ -328,10 +327,14 @@ export const inviteEmergencyContact = factory.createHandlers(
           created_at: timestamp,
           updated_at: timestamp,
         }),
-        revisionQuery(db, grantor.id, timestamp),
         revisionQuery(db, grantee.id, timestamp),
       ]);
     } catch (error) {
+      if (isRevisionGuardFailure(error))
+        return errorResponse(
+          "Emergency contact or device session changed.",
+          409,
+        );
       if (String(error).toLowerCase().includes("unique"))
         return errorResponse("This user is already an emergency contact.", 409);
       throw error;

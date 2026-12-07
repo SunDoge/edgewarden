@@ -279,6 +279,8 @@ Core scope includes:
   Confirming, editing, removing, requesting, approving or rejecting a grant
   updates both accounts' sync revisions in the same transaction. These operations
   and account takeover require an active device session at commit time.
+  Deleting an account removes its emergency access grants and invitations and
+  advances the affected accounts' sync revisions in the same transaction.
   With transactional email configured, contacts accept an email invitation
   before the grantor confirms access. New contacts can register when policy
   permits. Pending invitations can be reissued after a backup restore.

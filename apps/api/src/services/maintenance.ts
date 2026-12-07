@@ -9,6 +9,7 @@ import {
 import { type BlobGcResult, drainBlobGcQueue } from "./blob-gc";
 import { createBlobStore } from "./blob-store";
 import { AUTH_REQUEST_TTL_SECONDS } from "./db/auth-requests";
+import { deletedEmergencyAccessQueries } from "./db/batch/emergency-access";
 import { D1Dialect } from "./db/d1-dialect";
 import {
   approveDueEmergencyAccess,
@@ -203,6 +204,13 @@ export async function runMaintenance(
   await checkpoint?.();
   const dialect = new D1Dialect(env.DB);
   await advanceExpirationRevisions(db, dialect, timestamp);
+  const deletedAccounts = db
+    .selectFrom("users")
+    .select("id")
+    .where("deletion_requested_at", "is not", null);
+  await dialect.batch(
+    deletedEmergencyAccessQueries(db, deletedAccounts, timestamp),
+  );
   const approved = await approveDueEmergencyAccess(db, dialect, { timestamp });
   await notifyEmergencyAccessTimeouts(env, approved);
   const emergencyAccessReminders = await remindDueEmergencyAccess(
