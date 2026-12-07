@@ -22,7 +22,112 @@ const workerRelayBindings = bindings({
   PUSH_REGION: "US",
 });
 
+function relayCache() {
+  const responses = new Map<string, Response>();
+  const url = (request: RequestInfo | URL) =>
+    request instanceof Request ? request.url : String(request);
+  return {
+    async match(request) {
+      return responses.get(url(request))?.clone();
+    },
+    async put(request, response) {
+      responses.set(url(request), response.clone());
+    },
+    async delete(request) {
+      return responses.delete(url(request));
+    },
+  } satisfies Cache;
+}
+
 describe("Bitwarden push relay", () => {
+  it("authenticates with the new installation key even while the prior token is cached", async () => {
+    const cache = relayCache();
+    const issuedKeys: string[] = [];
+    const sentTokens: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input).endsWith("/connect/token")) {
+        const key = new URLSearchParams(String(init?.body)).get(
+          "client_secret",
+        );
+        issuedKeys.push(key ?? "");
+        return Response.json({ access_token: `token-${key}`, expires_in: 600 });
+      }
+      sentTokens.push(new Headers(init?.headers).get("authorization") ?? "");
+      return new Response(null, { status: 200 });
+    });
+    const send = (key: string) =>
+      publishPushLogout(
+        { ...workerRelayBindings, PUSH_INSTALLATION_KEY: key },
+        "user-id",
+        null,
+        { fetcher, cache },
+      );
+
+    for (const key of ["old", "old", "replacement", "replacement"])
+      await expect(send(key)).resolves.toBe(true);
+    expect(issuedKeys).toEqual(["old", "replacement"]);
+    expect(sentTokens).toEqual([
+      "Bearer token-old",
+      "Bearer token-old",
+      "Bearer token-replacement",
+      "Bearer token-replacement",
+    ]);
+  });
+
+  it("refreshes a rejected cached token once for a batch of push recipients", async () => {
+    const cache = relayCache();
+    let tokenRequests = 0;
+    const delivered: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input).endsWith("/connect/token")) {
+        return Response.json({
+          access_token: `token-${++tokenRequests}`,
+          expires_in: 600,
+        });
+      }
+      if (new Headers(init?.headers).get("authorization") === "Bearer token-1")
+        return new Response(null, { status: 401 });
+      delivered.push(JSON.parse(String(init?.body)).userId);
+      return new Response(null, { status: 200 });
+    });
+    await expect(
+      publishPushLogout(workerRelayBindings, "user-id", null, {
+        cache,
+        fetcher,
+      }),
+    ).rejects.toThrow("Push relay returned 401");
+    expect(tokenRequests).toBe(1);
+    await publishUserVaultPushes(
+      workerRelayBindings,
+      ["first-recipient", "second-recipient"].map((userId) => ({
+        userId,
+        deviceIdentifier: null,
+        revisionDate: 1234,
+      })),
+      { cache, fetcher },
+    );
+    expect(tokenRequests).toBe(2);
+    expect(delivered.sort()).toEqual(["first-recipient", "second-recipient"]);
+  });
+
+  it("does not cache a short-lived token beyond its refresh window", async () => {
+    const cache = relayCache();
+    const put = vi.spyOn(cache, "put");
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json({ access_token: "token", expires_in: 10 }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 200 }));
+    await publishPushLogout(workerRelayBindings, "user-id", null, {
+      cache,
+      fetcher,
+    });
+    expect(put.mock.calls[0]?.[1].headers.get("cache-control")).toBe(
+      "max-age=5",
+    );
+  });
+
   it.each([undefined, 1] as const)(
     "forwards logout reason %s with the originating device excluded",
     async (reason) => {

@@ -2,6 +2,7 @@ import { createDatabase } from "../middleware/db";
 import type { Kysely } from "kysely";
 import type { DB } from "../types/db";
 import type { WorkerBindings } from "../worker-bindings";
+import { keyedCredentialHash } from "./credential-protection";
 import type { VaultResourceMessage } from "./realtime";
 import {
   SIGNALR_SYNC_SETTINGS,
@@ -224,26 +225,28 @@ async function requestRelayConfig(
 }
 
 async function tokenCacheKey(config: PushRelayConfig): Promise<Request> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(`${config.region}:${config.installationId}`),
+  const key = await keyedCredentialHash(config.installationKey, [
+    "push-relay-access-token",
+    config.region,
+    config.installationId,
+  ]);
+  return new Request(
+    `https://push-token.edgewarden.invalid/${encodeURIComponent(key)}`,
   );
-  const key = Array.from(new Uint8Array(digest), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-  return new Request(`https://push-token.edgewarden.invalid/${key}`);
 }
 
 async function accessToken(
   config: PushRelayConfig,
   fetcher: typeof fetch,
   cache: Cache | null,
-): Promise<string> {
-  const cacheKey = await tokenCacheKey(config);
-  const cached = await cache?.match(cacheKey);
-  if (cached) {
-    const value = (await cached.json<{ accessToken?: unknown }>()).accessToken;
-    if (typeof value === "string" && value) return value;
+  forceRefresh = false,
+): Promise<{ value: string; cached: boolean }> {
+  const cacheKey = cache && (await tokenCacheKey(config));
+  if (cache && cacheKey && !forceRefresh) {
+    const cached = await cache.match(cacheKey);
+    const value = (await cached?.json<{ accessToken?: unknown }>())
+      ?.accessToken;
+    if (typeof value === "string" && value) return { value, cached: true };
   }
   const form = new URLSearchParams({
     grant_type: "client_credentials",
@@ -267,9 +270,9 @@ async function accessToken(
     throw new Error("Push identity returned an invalid access token");
   const expiresIn =
     typeof body.expires_in === "number" && Number.isFinite(body.expires_in)
-      ? Math.max(60, Math.floor(body.expires_in / 2))
-      : 300;
-  if (cache) {
+      ? Math.floor(body.expires_in / 2)
+      : 0;
+  if (cache && cacheKey && expiresIn > 0) {
     await cache.put(
       cacheKey,
       new Response(JSON.stringify({ accessToken: body.access_token }), {
@@ -280,7 +283,7 @@ async function accessToken(
       }),
     );
   }
-  return body.access_token;
+  return { value: body.access_token, cached: false };
 }
 
 export async function testPushRelayConnection(
@@ -326,7 +329,8 @@ async function connectPushRelay(
   if (!config.enabled) return null;
   const fetcher = options.fetcher ?? fetch;
   const cache = options.cache === undefined ? caches.default : options.cache;
-  const token = await accessToken(config, fetcher, cache);
+  let pendingToken = accessToken(config, fetcher, cache);
+  await pendingToken;
   return async (
     path: string,
     body:
@@ -334,16 +338,30 @@ async function connectPushRelay(
       | ((config: PushRelayConfig) => Record<string, unknown>),
     { method = "POST", allowMissingRoute = false } = {},
   ) => {
-    const response = await fetcher(`${config.relayUrl}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-        accept: "application/json",
-      },
-      body: JSON.stringify(typeof body === "function" ? body(config) : body),
-      signal: AbortSignal.timeout(8_000),
-    });
+    const payload = JSON.stringify(
+      typeof body === "function" ? body(config) : body,
+    );
+    const send = (token: string) =>
+      fetcher(`${config.relayUrl}${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: payload,
+        signal: AbortSignal.timeout(8_000),
+      });
+    const originalToken = pendingToken;
+    const token = await originalToken;
+    let response = await send(token.value);
+    if (response.status === 401 && token.cached) {
+      await response.body?.cancel().catch(() => undefined);
+      // Requests in the same batch share a single authentication attempt.
+      if (pendingToken === originalToken)
+        pendingToken = accessToken(config, fetcher, cache, true);
+      response = await send((await pendingToken).value);
+    }
     if (response.ok) return true;
     if (
       allowMissingRoute &&

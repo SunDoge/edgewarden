@@ -119,6 +119,8 @@ Core scope includes:
   background sync and device-login approval notifications when the optional
   Bitwarden Push Relay is configured. Explicit mobile push registration reports
   relay failures to the client so it can retry with the same device registration.
+  Changing the installation key starts a new relay authentication. If the relay
+  rejects a cached token, Edgewarden refreshes it once and retries the request.
   A relay registration that completes after the device was removed or its
   push token was cleared is unregistered again.
   When a token changes under the same relay registration ID, Edgewarden
