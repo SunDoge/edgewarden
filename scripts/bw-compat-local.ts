@@ -400,11 +400,7 @@ async function register(email: string, adminPassword?: string, mismatch = false)
   };
 }
 
-async function prepareOrganization(
-  owner: Awaited<ReturnType<typeof register>>,
-  memberEmail: string,
-) {
-  const member = await register(memberEmail);
+async function fixtureToken(owner: Awaited<ReturnType<typeof register>>) {
   const response = await fetch(`${server}/identity/connect/token`, {
     method: "POST",
     body: new URLSearchParams({
@@ -421,8 +417,16 @@ async function prepareOrganization(
   if (!response.ok)
     throw new Error(`Fixture login returned HTTP ${response.status}`);
   const { access_token } = (await response.json()) as { access_token: string };
+  return access_token;
+}
+
+async function prepareOrganization(
+  owner: Awaited<ReturnType<typeof register>>,
+  memberEmail: string,
+) {
+  const member = await register(memberEmail);
   const headers = {
-    authorization: `Bearer ${access_token}`,
+    authorization: `Bearer ${await fixtureToken(owner)}`,
     "content-type": "application/json",
   };
   const orgKey = crypto.getRandomValues(new Uint8Array(64));
@@ -472,6 +476,45 @@ async function prepareOrganization(
   if (!added.ok)
     throw new Error(`Fixture member creation returned HTTP ${added.status}`);
   return id;
+}
+
+async function prepareLegacyShare(
+  owner: Awaited<ReturnType<typeof register>>,
+  name: string,
+) {
+  const { createLegacyAttachmentFixture } = await import(
+    "./bw-local-attachment-fixture.ts"
+  );
+  const token = await fixtureToken(owner);
+  const vaultKey = {
+    algorithm: "legacy" as const,
+    encKey: owner.vaultKey.slice(0, 32),
+    macKey: owner.vaultKey.slice(32),
+  };
+  const created = await fetch(`${server}/api/ciphers`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      type: 2,
+      name: await encryptBw(
+        new TextEncoder().encode(name),
+        vaultKey.encKey,
+        vaultKey.macKey,
+      ),
+      secureNote: { type: 0 },
+    }),
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (!created.ok)
+    throw new Error(`Legacy share fixture returned HTTP ${created.status}`);
+  const { id } = (await created.json()) as { id: string };
+  return {
+    cipherId: id,
+    ...(await createLegacyAttachmentFixture(new URL(server), token, id, vaultKey)),
+  };
 }
 
 // Keep test bindings and secrets independent of the developer's .dev.vars.
@@ -718,12 +761,23 @@ try {
     const v2Email = webVaultV2 ? email : recipientEmail;
     await openLocalAccount({ server, email: v2Email, password }, { bootstrapSecret });
     if (webVaultV2) await register(recipientEmail);
+    const legacyShare = owner
+      ? async (name: string) => {
+          const memberEmail = `bw-web-member-${crypto.randomUUID()}@example.com`;
+          return {
+            memberEmail,
+            organizationId: await prepareOrganization(owner, memberEmail),
+            ...(await prepareLegacyShare(owner, name)),
+          };
+        }
+      : undefined;
     await verifyWebVault({
       server,
       certificatePath,
       email,
       password,
       recipientEmail,
+      legacyShare,
     });
   } else if (deviceLoginTest && owner) {
     const { verifyDeviceLogin } = await import("./bw-device-login-smoke.ts");

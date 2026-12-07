@@ -10,12 +10,21 @@ export async function verifyWebVault({
   email,
   password,
   recipientEmail,
+  legacyShare,
 }: {
   server: string;
   certificatePath: string;
   email: string;
   password: string;
   recipientEmail: string;
+  legacyShare?(name: string): Promise<{
+    organizationId: string;
+    memberEmail: string;
+    cipherId: string;
+    attachmentId: string;
+    name: string;
+    contents: Buffer;
+  }>;
 }) {
   assert.equal(new URL(server).hostname, "127.0.0.1");
   const packages = process.env.BW_PLAYWRIGHT_PACKAGES;
@@ -197,6 +206,66 @@ export async function verifyWebVault({
     console.log(
       "[web vault] Transferred the saved login and TOTP through password-protected JSON",
     );
+
+    if (legacyShare) {
+      const noteName = "Personal note with a legacy attachment";
+      const legacy = await legacyShare(noteName);
+      const sharingOwner = await browser.newPage();
+      await signIn(sharingOwner);
+      await item(sharingOwner, noteName).click();
+      await sharingOwner
+        .getByRole("button", {
+          name: `Upgrade encryption for ${legacy.name}`,
+          exact: true,
+        })
+        .waitFor();
+      await sharingOwner.getByTitle("Edit", { exact: true }).click();
+      await sharingOwner
+        .locator('[data-slot="field"]')
+        .filter({ has: sharingOwner.getByText("Owner", { exact: true }) })
+        .locator('[data-slot="select-trigger"]')
+        .click();
+      await sharingOwner
+        .getByRole("option", { name: "Edgewarden CLI organization" })
+        .click();
+      await sharingOwner
+        .locator('[data-slot="field"]')
+        .filter({
+          has: sharingOwner.getByText("Initial collection", { exact: true }),
+        })
+        .getByRole("checkbox")
+        .click();
+
+      const shared = sharingOwner.waitForResponse(
+        (response: any) =>
+          new URL(response.url()).pathname ===
+            `/api/ciphers/${legacy.cipherId}` &&
+          response.request().method() === "PUT",
+      );
+      await save(sharingOwner);
+      const result = await shared;
+      assert.equal(result.status(), 200, await result.text());
+      const transferred = await result.json();
+      assert.equal(transferred.organizationId, legacy.organizationId);
+      assert.equal(transferred.attachments.length, 1);
+      const [replacement] = transferred.attachments;
+      assert.notEqual(replacement.id, legacy.attachmentId);
+      assert(replacement.key);
+
+      const member = await browser.newPage();
+      await signIn(member, legacy.memberEmail);
+      await item(member, noteName).click();
+      const memberDownload = member.waitForEvent("download");
+      await member
+        .getByRole("button", { name: `Download ${legacy.name}`, exact: true })
+        .click();
+      const file = await memberDownload;
+      assert.equal(file.suggestedFilename(), legacy.name);
+      assert.deepEqual(await readFile(await file.path()), legacy.contents);
+      console.log(
+        "[web vault] Shared a legacy attachment and verified the organization member's downloaded bytes",
+      );
+    }
   } finally {
     await browser.close();
   }

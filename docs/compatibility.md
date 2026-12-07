@@ -312,6 +312,10 @@ Finally, it downloads a password-protected JSON export and imports it into a
 V2 account, where the saved item must still generate a TOTP code. Use
 `--web-vault-v2` to run the same checks on a V2 source and V1 recipient.
 
+The V1 run also shares a personal note with a legacy attachment from the Web
+editor. It checks that sharing replaces the legacy attachment with a keyed
+copy and that an organization member downloads the original filename and bytes.
+
 ## Release acceptance matrix
 
 Run these checks against staging before publishing a release:
@@ -323,7 +327,7 @@ Run these checks against staging before publishing a release:
 | Desktop | Run both Linux desktop smoke test modes above for password login, TOTP, lock/unlock, sync, and attachments |
 | Android | Run the V1 and V2 Android smoke test modes for password login, sync, SSH-key items, attachment download, TOTP, and recovery |
 | iOS | Password login, sync, attachment download, passkey/2FA |
-| Edgewarden Web | Repeat the offline unlock, reconnect sync, stale-edit conflict, import/export, and QR TOTP scenarios from the Web smoke test with disposable V1 and V2 staging accounts |
+| Edgewarden Web | Repeat the offline unlock, reconnect sync, stale-edit conflict, import/export, and QR TOTP scenarios with disposable V1 and V2 staging accounts. Repeat legacy attachment sharing with a V1 account. |
 
 For mobile clients, also confirm `email_verified`, `amr`, user-decryption options, attachment URLs, and recovery-provider responses remain accepted. Record the tested client versions in the release notes.
 
