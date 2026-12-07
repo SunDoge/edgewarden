@@ -46,10 +46,10 @@ import {
 import {
   buildTokenResponse,
   getWebRememberedDeviceToken,
-  isWebClient,
   readDeviceInfo,
   setWebRememberedDeviceToken,
   setWebRefreshCookie,
+  usesVaultCookies,
   TWO_FACTOR_AUTHENTICATOR,
   TWO_FACTOR_EMAIL,
   TWO_FACTOR_RECOVERY,
@@ -91,9 +91,9 @@ export async function handlePasswordGrant(
     ""
   ).trim();
   const deviceInfo = readDeviceInfo(body);
-  const webClient = isWebClient(body);
+  const vaultCookies = usesVaultCookies(body);
   const twoFactorClient = {
-    native: !webClient,
+    native: !vaultCookies,
     deviceIdentifier: deviceInfo.identifier,
   };
   if (!(await resolvePushRelayStatus(db, c.env)).enabled)
@@ -236,7 +236,7 @@ export async function handlePasswordGrant(
   if (needsTwoFactor) {
     let provider = twoFactorProvider.trim();
     let token = twoFactorToken.trim();
-    if (webClient && !provider && !token) {
+    if (vaultCookies && !provider && !token) {
       const cookie = getWebRememberedDeviceToken(c, user.id);
       if (cookie) {
         provider = String(TWO_FACTOR_REMEMBER);
@@ -263,7 +263,7 @@ export async function handlePasswordGrant(
           rememberedProof = proof;
       }
       if (!rememberedProof) {
-        if (webClient) setWebRememberedDeviceToken(c, user.id, "");
+        if (vaultCookies) setWebRememberedDeviceToken(c, user.id, "");
         return requireTwoFactor(provider);
       }
     } else if (!provider || !token) {
@@ -443,6 +443,7 @@ export async function handlePasswordGrant(
     user,
     device: deviceInfo,
     jwtSecret: c.env.JWT_SECRET,
+    clientId: body.client_id,
     rememberedDeviceProof: rememberedProof,
     newRememberedDeviceProof: newRememberedToken
       ? await rememberedDeviceProof(
@@ -459,7 +460,7 @@ export async function handlePasswordGrant(
   });
   if (!session) {
     if (rememberedProof) {
-      if (webClient) setWebRememberedDeviceToken(c, user.id, "");
+      if (vaultCookies) setWebRememberedDeviceToken(c, user.id, "");
       return requireTwoFactor(String(TWO_FACTOR_REMEMBER));
     }
     return identityErrorResponse(
@@ -486,7 +487,7 @@ export async function handlePasswordGrant(
       ),
     );
   }
-  if (webClient) {
+  if (vaultCookies) {
     setWebRefreshCookie(c, refreshToken);
     if (newRememberedToken)
       setWebRememberedDeviceToken(c, user.id, newRememberedToken);
@@ -496,9 +497,9 @@ export async function handlePasswordGrant(
       accessToken,
       refreshToken,
       user,
-      webClient ? undefined : newRememberedToken,
+      vaultCookies ? undefined : newRememberedToken,
       null,
-      !webClient,
+      !vaultCookies,
     ),
   );
 }

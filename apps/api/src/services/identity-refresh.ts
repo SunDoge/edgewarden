@@ -67,6 +67,7 @@ export async function refreshIdentitySession(args: {
   dialect: D1Dialect;
   rawToken: string;
   jwtSecret: string;
+  clientId?: string;
 }): Promise<RefreshIdentitySessionResult> {
   const record = await refreshTokensDb.getRefreshTokenRecord(
     args.db,
@@ -123,7 +124,12 @@ export async function refreshIdentitySession(args: {
   return {
     ok: true,
     user,
-    accessToken: await generateAccessToken(user, deviceSession, args.jwtSecret),
+    accessToken: await generateAccessToken(
+      user,
+      deviceSession,
+      args.jwtSecret,
+      args.clientId,
+    ),
     refreshToken: args.rawToken,
   };
 }

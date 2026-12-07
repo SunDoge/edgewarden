@@ -61,6 +61,8 @@ Core scope includes:
 
 - Account registration, password login, logout, token refresh, API keys,
   password changes, account deletion, and session revocation.
+  Official OAuth clients receive a refresh token in the response and retain
+  their client ID on refresh. Edgewarden Web uses an HttpOnly refresh cookie.
   The official CLI can sign in with a personal API key and unlock the vault
   with the master password. API-key sign-in returns no refresh token. When
   the client supplies a device identifier, removing that device revokes

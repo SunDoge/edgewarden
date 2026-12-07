@@ -294,6 +294,7 @@ export async function issueIdentitySession(
     user: Selectable<Users>;
     device: LoginDeviceInfo;
     jwtSecret: string;
+    clientId?: string;
     loginFailureIdentifierHash?: string | null;
     authRequest?: AuthRequestConsumption | null;
     rememberedDeviceProof?: string;
@@ -311,6 +312,7 @@ export async function issueIdentitySession(
     args.user,
     deviceSession,
     args.jwtSecret,
+    args.clientId,
   );
   const refreshToken = createRefreshToken();
   const sessionTime = now();

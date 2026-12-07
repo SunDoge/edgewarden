@@ -72,6 +72,7 @@ export async function authenticateApiKey(args: {
       user,
       sessionStamp ? { identifier, sessionStamp } : null,
       args.jwtSecret,
+      args.clientId.trim(),
     ),
     registeredDevice,
   };

@@ -333,6 +333,25 @@ export async function verifyWebVault({
         "[web vault] Shared a legacy attachment and verified the organization member's downloaded bytes",
       );
     }
+
+    const cookieRefresh = other.waitForResponse(
+      (response: { url(): string; request(): { postData(): string | null } }) =>
+        new URL(response.url()).pathname === "/identity/connect/token" &&
+        new URLSearchParams(response.request().postData() ?? "").get(
+          "grant_type",
+        ) === "refresh_token",
+    );
+    // A full navigation discards the in-memory access token.
+    await other.goto(`${server}/vault/unlock`);
+    const refreshed = await cookieRefresh;
+    assert.equal(refreshed.status(), 200);
+    const session = await refreshed.json();
+    assert.equal(typeof session.access_token, "string");
+    assert.equal(Object.hasOwn(session, "refresh_token"), false);
+    await other.getByLabel("Master password", { exact: true }).waitFor();
+    console.log(
+      "[web vault] Restored a session after navigation with the HttpOnly refresh cookie",
+    );
   } finally {
     await browser.close();
   }

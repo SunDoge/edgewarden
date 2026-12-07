@@ -139,8 +139,18 @@ export function webRefreshCookieName(requestUrl: string): string {
     : "edgewarden_refresh";
 }
 
-export function isWebClient(body: Record<string, unknown>): boolean {
-  return String(body.client_id ?? "").trim() === "web";
+export function usesVaultCookies(body: {
+  client_id?: string;
+  scope?: string;
+  grant_type?: string;
+  refresh_token?: string;
+}): boolean {
+  if (body.client_id?.trim() !== "web") return false;
+  // The Edgewarden web vault omits scope at sign-in and the token at refresh.
+  // Bitwarden's web client sends an OAuth scope and saves its own refresh token.
+  return body.grant_type === "refresh_token"
+    ? !body.refresh_token
+    : !body.scope;
 }
 
 export function setWebRefreshCookie(

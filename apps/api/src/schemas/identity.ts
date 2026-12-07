@@ -83,8 +83,9 @@ export const TokenFormSchema = v.object({
   authRequest: v.optional(v.pipe(v.string(), v.maxLength(36))),
   AuthRequest: v.optional(v.pipe(v.string(), v.maxLength(36))),
   // Client creds
-  client_id: v.optional(v.string()),
+  client_id: v.optional(v.pipe(v.string(), v.trim(), v.maxLength(128))),
   client_secret: v.optional(v.string()),
+  scope: v.optional(v.pipe(v.string(), v.trim(), v.maxLength(256))),
   // Anonymous Send access grant
   send_id: v.optional(v.string()),
   password_hash_b64: v.optional(v.string()),

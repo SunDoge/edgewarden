@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, vi } from "vitest";
+import { verifyJWT } from "../utils/jwt";
 import type { WorkerBindings } from "../worker-bindings";
 
 export interface AuthScenarioContext {
@@ -815,6 +816,54 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
       }),
     });
     assert.equal(replay.status, 400);
+  });
+
+  test("returns refresh tokens to the official web OAuth client and preserves its client ID", async () => {
+    const call = (form: Record<string, string>) =>
+      request("/identity/connect/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(form),
+      });
+    const login = await call({
+      grant_type: "password",
+      client_id: "web",
+      scope: "api offline_access",
+      username: EMAIL,
+      password: MASTER_PASSWORD_HASH,
+    });
+    assert.equal(login.status, 200, await login.clone().text());
+    assert.equal(login.headers.get("set-cookie"), null);
+    const initial = await login.json<{
+      access_token: string;
+      refresh_token: string;
+    }>();
+    const claims = await verifyJWT(
+      initial.access_token,
+      context.bindings.JWT_SECRET,
+    );
+    assert.equal(claims?.client_id, "web");
+    assert.ok(initial.refresh_token);
+
+    // The official web client takes client_id from the access token and sends
+    // the refresh token in the form on its next request.
+    const refresh = await call({
+      grant_type: "refresh_token",
+      client_id: claims.client_id,
+      refresh_token: initial.refresh_token,
+    });
+    assert.equal(refresh.status, 200, await refresh.clone().text());
+    assert.equal(refresh.headers.get("set-cookie"), null);
+    const renewed = await refresh.json<{
+      access_token: string;
+      refresh_token: string;
+    }>();
+    assert.equal(renewed.refresh_token, initial.refresh_token);
+    assert.equal(
+      (await verifyJWT(renewed.access_token, context.bindings.JWT_SECRET))
+        ?.client_id,
+      "web",
+    );
   });
 
   test("revokes an explicit refresh token idempotently", async () => {

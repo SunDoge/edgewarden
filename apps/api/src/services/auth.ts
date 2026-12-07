@@ -78,6 +78,7 @@ export async function generateAccessToken(
   user: Selectable<Users>,
   device?: { identifier: string; sessionStamp: string } | null,
   secret?: string,
+  clientId?: string,
 ): Promise<string> {
   // secret passed in so this function works without env coupling
   return createJWT(
@@ -87,6 +88,7 @@ export async function generateAccessToken(
       email_verified: user.email_verified === 1,
       name: user.name,
       sstamp: user.security_stamp,
+      ...(clientId && { client_id: clientId }),
       ...(device
         ? { did: device.identifier, dstamp: device.sessionStamp }
         : {}),

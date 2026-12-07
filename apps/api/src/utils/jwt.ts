@@ -38,6 +38,7 @@ const JwtPayloadSchema = v.object({
   sstamp: v.pipe(v.string(), v.minLength(1)),
   did: v.optional(v.string()),
   dstamp: v.optional(v.string()),
+  client_id: v.optional(v.string()),
   iat: v.number(),
   exp: v.number(),
   iss: v.literal("edgewarden"),

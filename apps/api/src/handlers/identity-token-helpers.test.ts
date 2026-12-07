@@ -2,8 +2,8 @@ import { safeParse } from "valibot";
 import { describe, expect, it } from "vitest";
 import { TokenFormSchema } from "../schemas/identity";
 import {
-  isWebClient,
   readDeviceInfo,
+  usesVaultCookies,
   webRefreshCookieName,
 } from "./identity-token-helpers";
 
@@ -57,8 +57,21 @@ describe("identity token helpers", () => {
     );
   });
 
-  it("recognizes only the web OAuth client", () => {
-    expect(isWebClient({ client_id: " web " })).toBe(true);
-    expect(isWebClient({ client_id: "cli" })).toBe(false);
+  it("uses cookies for the Edgewarden vault and body tokens for OAuth clients", () => {
+    expect(usesVaultCookies({ client_id: " web " })).toBe(true);
+    expect(usesVaultCookies({ client_id: "cli" })).toBe(false);
+    expect(
+      usesVaultCookies({ client_id: "web", scope: "api offline_access" }),
+    ).toBe(false);
+    expect(
+      usesVaultCookies({ client_id: "web", grant_type: "refresh_token" }),
+    ).toBe(true);
+    expect(
+      usesVaultCookies({
+        client_id: "web",
+        grant_type: "refresh_token",
+        refresh_token: "native-token",
+      }),
+    ).toBe(false);
   });
 });

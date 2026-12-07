@@ -36,9 +36,9 @@ import {
 import { handlePasswordGrant } from "./identity-password-grant";
 import {
   buildTokenResponse,
-  isWebClient,
   readDeviceInfo,
   setWebRefreshCookie,
+  usesVaultCookies,
   webRefreshCookieName,
 } from "./identity-token-helpers";
 
@@ -250,6 +250,7 @@ export const connectToken = factory.createHandlers(async (c) => {
       user,
       device: deviceInfo,
       jwtSecret: secret,
+      clientId: body.client_id,
       loginPasskeyId: credential.id,
     });
     if (!session)
@@ -294,7 +295,8 @@ export const connectToken = factory.createHandlers(async (c) => {
       },
     });
 
-    if (isWebClient(body)) setWebRefreshCookie(c, refreshToken);
+    const vaultCookies = usesVaultCookies(body);
+    if (vaultCookies) setWebRefreshCookie(c, refreshToken);
     return c.json(
       buildTokenResponse(
         accessToken,
@@ -302,7 +304,7 @@ export const connectToken = factory.createHandlers(async (c) => {
         user,
         undefined,
         webAuthnPrfOption,
-        !isWebClient(body),
+        !vaultCookies,
       ),
     );
   }
@@ -310,13 +312,13 @@ export const connectToken = factory.createHandlers(async (c) => {
   if (grantType === "refresh_token") {
     const startedAt = Date.now();
     const requestId = c.req.header("cf-ray") ?? crypto.randomUUID();
-    const webClient = isWebClient(body);
-    const clientId = String(body.client_id ?? (webClient ? "web" : "unknown"))
+    const vaultCookies = usesVaultCookies(body);
+    const clientId = String(body.client_id ?? (vaultCookies ? "web" : "unknown"))
       .trim()
       .slice(0, 64);
     const rawToken =
       body.refresh_token ||
-      (webClient ? getCookie(c, webRefreshCookieName(c.req.url)) : undefined);
+      (vaultCookies ? getCookie(c, webRefreshCookieName(c.req.url)) : undefined);
     if (!rawToken) {
       console.warn(
         JSON.stringify({
@@ -343,6 +345,7 @@ export const connectToken = factory.createHandlers(async (c) => {
         dialect: c.get("dbDialect"),
         rawToken,
         jwtSecret: secret,
+        clientId: body.client_id,
       });
     } catch (error) {
       console.error(
@@ -390,7 +393,7 @@ export const connectToken = factory.createHandlers(async (c) => {
         durationMs: Date.now() - startedAt,
       }),
     );
-    if (webClient) setWebRefreshCookie(c, refreshed.refreshToken);
+    if (vaultCookies) setWebRefreshCookie(c, refreshed.refreshToken);
     return c.json(
       buildTokenResponse(
         refreshed.accessToken,
@@ -398,7 +401,7 @@ export const connectToken = factory.createHandlers(async (c) => {
         refreshed.user,
         undefined,
         null,
-        !webClient,
+        !vaultCookies,
       ),
     );
   }
