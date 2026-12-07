@@ -1138,7 +1138,82 @@ async function cleanup(): Promise<void> {
   }
 }
 
-async function verifyVault() {
+async function verifyPurgedVault(purge: () => Promise<void>) {
+  const peer = {
+    session: verificationSession,
+    appDataDirectory: verificationDirectory,
+  };
+  const syncPeer = () => sync(peer.session, peer.appDataDirectory);
+  const list = (object: string, ...flags: string[]) =>
+    json<{ id: string }[]>(["list", object, ...flags], peer);
+  const contains = (items: { id: string }[], id: string) =>
+    items.some((item) => item.id === id);
+
+  for (const withItems of [true, false]) {
+    const folder = await json<{ id: string }>(
+      ["create", "folder", encode({ name: "Purge fixture folder" })],
+      { session },
+    );
+    folderIds.add(folder.id);
+    let note: BwItem | undefined;
+    let trashed: BwItem | undefined;
+    if (withItems) {
+      note = await createItem({
+        type: 2,
+        name: "Purge fixture note",
+        secureNote: { type: 0 },
+        folderId: folder.id,
+      });
+      trashed = await createItem({
+        type: 2,
+        name: "Purge fixture trash",
+        secureNote: { type: 0 },
+        folderId: folder.id,
+      });
+      await bw(["delete", "item", trashed.id], { session, quiet: true });
+    }
+    await syncPeer();
+    assert(
+      contains(await list("folders"), folder.id),
+      "Peer did not cache the folder",
+    );
+    if (note && trashed) {
+      assert(
+        contains(await list("items"), note.id),
+        "Peer did not cache the note",
+      );
+      assert(
+        contains(await list("items", "--trash"), trashed.id),
+        "Peer did not cache the trash",
+      );
+    }
+
+    await purge();
+    await syncPeer();
+    assert(
+      !contains(await list("folders"), folder.id),
+      "Purged folder remained on peer",
+    );
+    folderIds.delete(folder.id);
+    if (note && trashed) {
+      assert(
+        !contains(await list("items"), note.id),
+        "Purged note remained on peer",
+      );
+      assert(
+        !contains(await list("items", "--trash"), trashed.id),
+        "Purged trash remained on peer",
+      );
+      itemIds.delete(note.id);
+      itemIds.delete(trashed.id);
+    }
+  }
+  step(
+    "Peer CLI sync removed purged items, trash, and folders, including a folders-only vault",
+  );
+}
+
+async function verifyVault(purge?: () => Promise<void>) {
   step("配置服务器并验证登录状态");
   await bw(["config", "server", server], { quiet: true });
   session = await bw(
@@ -1705,13 +1780,18 @@ async function verifyVault() {
     await bw(["delete", "folder", folderId], { session, quiet: true });
     folderIds.delete(folderId);
   }
+  if (purge) await verifyPurgedVault(purge);
   console.log(
     "Bitwarden CLI extended compatibility test passed: auth/session, sync, all personal item types, lifecycle, attachments, and Sends.",
   );
 }
 
-try {
-  await verifyVault();
-} finally {
-  await cleanup();
+export async function runCompatibilitySmoke(purge?: () => Promise<void>) {
+  try {
+    await verifyVault(purge);
+  } finally {
+    await cleanup();
+  }
 }
+
+if (import.meta.main) await runCompatibilitySmoke();

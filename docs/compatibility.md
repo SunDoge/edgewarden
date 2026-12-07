@@ -22,6 +22,11 @@ The TypeScript test uses isolated temporary CLI profiles and covers password log
 The CLI also creates a note with an archive date and reads that date back after
 sync.
 
+The standard isolated Worker run also purges its disposable vault through
+the official API. A second CLI profile first syncs the item, trash, and folder
+fixtures, then verifies that ordinary sync removes them. The probe repeats the
+check with a folders-only vault.
+
 Run `pnpm test:compat:bw:local --api-key` to also check personal API key
 login, master-password unlock, vault sync, and rotation. The CLI must reject
 the old key for new logins and accept its replacement.

@@ -880,7 +880,23 @@ try {
     process.env.BW_PASSWORD = demo ? DEMO_PASSWORD : password;
     if (v2Upgrade) await import("./bw-v2-upgrade-smoke.ts");
     else if (demo) await import("./bw-demo-smoke.ts");
-    else await import("./bw-compat-smoke.ts");
+    else if (owner) {
+      const { runCompatibilitySmoke } = await import("./bw-compat-smoke.ts");
+      await runCompatibilitySmoke(async () => {
+        const token = await fixtureToken(owner);
+        const response = await fetch(new URL("/api/ciphers/purge", server), {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ masterPasswordHash: owner.masterPasswordHash }),
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!response.ok)
+          throw new Error(`Local fixture purge returned HTTP ${response.status}`);
+      });
+    }
   }
 } finally {
   await cleanup();
