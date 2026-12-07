@@ -187,8 +187,9 @@ Core scope includes:
   before publishing. Another active device of the same account can request a
   fresh URL for a pending upload. An authenticated retry after publication
   acknowledges the existing attachment and preserves its bytes. Download links
-  recheck current account and device sessions and the item's access grants before
-  returning bytes. Deletion and upload cancellation also recheck the device
+  recheck current account and device sessions and the item's access grants
+  when reading attachment metadata and after opening the storage object,
+  before streaming bytes. Deletion and upload cancellation recheck the device
   session when committing the change. Delete responses return
   the updated item so official clients can refresh their local state.
   Publishing or deleting an attachment advances the item's revision and

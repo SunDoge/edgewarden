@@ -21,6 +21,7 @@ import { notifyOrganizationCipherChange } from "../services/ciphers/notification
 import { cipherToResponse } from "../services/ciphers/presentation";
 import {
   authorizedAttachmentDownloadQuery,
+  authorizedAttachmentMetadataQuery,
   writableAttachmentCipherQuery,
 } from "../services/db/attachment-access";
 import * as attachmentUploadsDb from "../services/db/attachment-uploads";
@@ -494,21 +495,31 @@ export const getAttachment = factory.createHandlers(async (c) => {
   const cipher = c.get("cipher");
   const attachmentId = c.req.param("attachmentId");
   if (!attachmentId) return errorResponse("Attachment id required", 400);
-  const attachment = await attachmentsDb.getById(c.get("db"), attachmentId);
-  if (!attachment || attachment.cipher_id !== cipher.id)
-    return errorResponse("Attachment not found", 404);
+  const session = c.get("payload");
+  const organizationAdmin = Boolean(c.get("organizationCipherAdminGuard"));
+  const attachment = await authorizedAttachmentMetadataQuery(
+    c.get("db"),
+    {
+      userId: session.sub,
+      securityStamp: session.sstamp,
+      device: attachmentSessionDevice(session),
+    },
+    cipher.id,
+    attachmentId,
+    now(),
+    organizationAdmin,
+  ).executeTakeFirst();
+  if (!attachment) return errorResponse("Attachment not found", 404);
   const secret = getSafeJwtSecret(c.env);
   if (!secret || !attachment.storage_key)
     return errorResponse("Attachment content not found", 404);
   const token = await createAttachmentDownloadToken(
-    c.get("payload"),
+    session,
     cipher.id,
     attachment.id,
     attachment.storage_key,
     secret,
-    c.get("organizationCipherAdminGuard")
-      ? { organizationAdmin: true }
-      : undefined,
+    organizationAdmin ? { organizationAdmin: true } : undefined,
   );
   c.header("Cache-Control", "private, no-store");
   return c.json({
@@ -532,24 +543,40 @@ export const downloadAttachment = factory.createHandlers(async (c) => {
   if (!secret || !token) return errorResponse("Download token required", 401);
   const claims = await verifyAttachmentDownloadToken(token, secret);
   if (!claims) return errorResponse("Invalid or expired download token", 401);
-  const allowed = await authorizedAttachmentDownloadQuery(
-    c.get("db"),
-    claims,
-    now(),
-  ).executeTakeFirst();
-  if (!allowed && claims.emergencyAccessId)
-    return errorResponse("Emergency access is no longer approved.", 403);
-  if (!allowed?.attachment_id)
-    return errorResponse("Attachment not found", 404);
-  const object = await getBlobObject(c.env, claims.storageKey);
-  if (!object?.body) return errorResponse("Attachment content not found", 404);
-  return new Response(object.body, {
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Content-Length": String(object.size),
-      "Cache-Control": "private, no-store",
-    },
-  });
+  const stored = await getBlobObject(c.env, claims.storageKey).then(
+    (object) => ({ object }),
+    (error: unknown) => ({ error }),
+  );
+  const object = "object" in stored ? stored.object : null;
+  let body = object?.body;
+  try {
+    // Storage reads can wait on I/O. Check current grants before releasing bytes.
+    const allowed = await authorizedAttachmentDownloadQuery(
+      c.get("db"),
+      claims,
+      now(),
+    ).executeTakeFirst();
+    if (claims.exp <= now())
+      return errorResponse("Invalid or expired download token", 401);
+    if (!allowed && claims.emergencyAccessId)
+      return errorResponse("Emergency access is no longer approved.", 403);
+    if (!allowed?.attachment_id)
+      return errorResponse("Attachment not found", 404);
+    if ("error" in stored) throw stored.error;
+    if (!object || !body)
+      return errorResponse("Attachment content not found", 404);
+    const response = new Response(body, {
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(object.size),
+        "Cache-Control": "private, no-store",
+      },
+    });
+    body = null;
+    return response;
+  } finally {
+    if (body) c.executionCtx.waitUntil(body.cancel().catch(() => undefined));
+  }
 });
 
 export const deleteAttachment = factory.createHandlers(

@@ -70,20 +70,6 @@ export function listVisibleForSyncQuery(
     .orderBy("created_at", "asc");
 }
 
-export async function getById(
-  db: Kysely<DB>,
-  id: string,
-): Promise<Selectable<Attachments> | null> {
-  return (
-    (await db
-      .selectFrom("attachments")
-      .selectAll()
-      .where("id", "=", id)
-      .where("deleted_at", "is", null)
-      .executeTakeFirst()) ?? null
-  );
-}
-
 export async function getByIdIncludingDeleted(
   db: Kysely<DB>,
   id: string,

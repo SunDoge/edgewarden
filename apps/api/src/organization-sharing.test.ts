@@ -24,6 +24,7 @@ import {
   hashCredential,
 } from "./services/credential-protection";
 import * as pushRelay from "./services/push-relay";
+import * as ciphersDb from "./services/db/ciphers";
 import { D1Dialect } from "./services/db/d1-dialect";
 import { runMaintenance } from "./services/maintenance";
 import { createDatabase } from "./middleware/db";
@@ -2651,6 +2652,106 @@ test("rechecks collection, administrator and device permissions when downloading
   );
   expect((await h.request(ownerUrl.url)).status).toBe(404);
 });
+
+test.each([false, true])(
+  "rechecks the device when issuing attachment metadata (admin=%s)",
+  async (admin) => {
+    const attachmentId = crypto.randomUUID();
+    await run(
+      "INSERT INTO attachments (id,cipher_id,file_name,size,size_name,storage_key,created_at) VALUES (?,?,?,3,'3 B',?,1)",
+      attachmentId,
+      shared,
+      "encrypted-file-name",
+      `attachments/${shared}/${attachmentId}`,
+    );
+    const client = h.authenticated(owner.accessToken);
+    const path = `/api/ciphers/${shared}/attachment/${attachmentId}${admin ? "/admin" : ""}`;
+    expect((await client.request(path)).status).toBe(200);
+
+    const getCipher = ciphersDb.getCipherById;
+    const lookup = vi
+      .spyOn(ciphersDb, "getCipherById")
+      .mockImplementationOnce(async (...args) => {
+        const cipher = await getCipher(...args);
+        await run("DELETE FROM devices WHERE user_id = ?", owner.userId);
+        return cipher;
+      });
+    const response = await client.request(path);
+    expect(lookup).toHaveBeenCalledOnce();
+    expect(response.status).toBe(404);
+    expect(await response.json()).not.toHaveProperty("url");
+  },
+);
+
+test.each([
+  ["device", 404],
+  ["collection", 404],
+  ["item", 404],
+  ["storage key", 404],
+  ["expired link", 401],
+] as const)(
+  "does not return attachment bytes when %s changes during storage read",
+  async (change, status) => {
+    const attachmentId = crypto.randomUUID();
+    const objectKey = `attachments/${shared}/${attachmentId}`;
+    h.r2Values.set(objectKey, new Uint8Array([1, 2, 3]));
+    await run(
+      "INSERT INTO attachments (id,cipher_id,file_name,size,size_name,storage_key,created_at) VALUES (?,?,?,3,'3 B',?,1)",
+      attachmentId,
+      shared,
+      "encrypted-file-name",
+      objectKey,
+    );
+    const client = h.authenticated(manager.accessToken);
+    const { url } = await expectJson<{ url: string }>(
+      await client.request(`/api/ciphers/${shared}/attachment/${attachmentId}`),
+    );
+    const actions = {
+      device: () =>
+        run("DELETE FROM devices WHERE user_id = ?", manager.userId),
+      collection: () =>
+        run(
+          "DELETE FROM collection_members WHERE collection_id = ? AND org_member_id = ?",
+          allowed,
+          managerMember,
+        ),
+      item: async () => {
+        const ownerClient = h.authenticated(owner.accessToken);
+        const deleted = await ownerClient.request(`/api/ciphers/${shared}`, {
+          method: "DELETE",
+        });
+        expect(deleted.status).toBe(200);
+      },
+      "storage key": () =>
+        run(
+          "UPDATE attachments SET storage_key = ? WHERE id = ?",
+          `${objectKey}.replacement`,
+          attachmentId,
+        ),
+      "expired link": () => {
+        const later = Date.now() + 24 * 60 * 60 * 1000;
+        vi.spyOn(Date, "now").mockReturnValue(later);
+      },
+    };
+    const storage = h.bindings.ATTACHMENTS_R2;
+    const get = storage.get.bind(storage);
+    let opened: ReadableStream | undefined;
+    vi.spyOn(storage, "get").mockImplementationOnce(async (key, options) => {
+      const object = await get(key, options);
+      if (!object || !("body" in object))
+        throw new Error("Fixture object missing");
+      opened = object.body;
+      vi.spyOn(opened, "cancel");
+      await actions[change]();
+      return object;
+    });
+
+    const response = await h.request(url);
+    expect(opened).toBeDefined();
+    expect(response.status).toBe(status);
+    expect(opened?.cancel).toHaveBeenCalledOnce();
+  },
+);
 
 test.each([{}, { folderId: "" }, { folderId: "  " }])(
   "clears folder assignments with the official move payload %j",

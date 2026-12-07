@@ -311,14 +311,66 @@ describe("production Worker bindings", () => {
     expect(remainingTokens?.count).toBe(0);
   });
 
-  it("round-trips bytes through the real R2 binding", async () => {
+  it("streams a signed attachment from R2 and denies it after device revocation", async () => {
+    const userId = crypto.randomUUID();
+    const cipherId = crypto.randomUUID();
+    const attachmentId = crypto.randomUUID();
+    const deviceId = crypto.randomUUID();
+    const email = `${userId}@example.test`;
     const key = `platform-test/${crypto.randomUUID()}`;
     const expected = new Uint8Array([0, 1, 2, 253, 254, 255]);
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO users (id,email,master_password_hash,key,kdf_type,kdf_iterations,security_stamp,created_at,updated_at) VALUES (?,?,?,?,0,600000,'account-stamp',1,1)",
+      ).bind(userId, email, "hash", "vault-key"),
+      env.DB.prepare(
+        "INSERT INTO devices (id,user_id,device_identifier,name,type,session_stamp,created_at,updated_at) VALUES (?,?,?,'Test device',0,'device-stamp',1,1)",
+      ).bind(deviceId, userId, deviceId),
+      env.DB.prepare(
+        "INSERT INTO ciphers (id,user_id,type,name,data,created_at,updated_at) VALUES (?,?,1,'encrypted-item','{}',1,1)",
+      ).bind(cipherId, userId),
+      env.DB.prepare(
+        "INSERT INTO attachments (id,cipher_id,file_name,size,size_name,storage_key,created_at) VALUES (?,?,?,?,'6 B',?,1)",
+      ).bind(
+        attachmentId,
+        cipherId,
+        "encrypted-file-name",
+        expected.length,
+        key,
+      ),
+    ]);
+    const token = await createJWT(
+      {
+        sub: userId,
+        email,
+        name: null,
+        sstamp: "account-stamp",
+        did: deviceId,
+        dstamp: "device-stamp",
+      },
+      env.JWT_SECRET,
+    );
     await env.ATTACHMENTS_R2.put(key, expected);
-    const object = await env.ATTACHMENTS_R2.get(key);
-    expect(object).not.toBeNull();
-    expect(new Uint8Array(await object!.arrayBuffer())).toEqual(expected);
-    await env.ATTACHMENTS_R2.delete(key);
+    try {
+      const metadata = await SELF.fetch(
+        `https://example.test/api/ciphers/${cipherId}/attachment/${attachmentId}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(metadata.status).toBe(200);
+      const { url } = await metadata.json<{ url: string }>();
+      const response = await SELF.fetch(url);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(expected);
+
+      await env.DB.prepare("DELETE FROM devices WHERE id = ?")
+        .bind(deviceId)
+        .run();
+      expect((await SELF.fetch(url)).status).toBe(404);
+      expect(await env.ATTACHMENTS_R2.head(key)).not.toBeNull();
+    } finally {
+      await env.ATTACHMENTS_R2.delete(key);
+    }
   });
 
   it("instantiates the deployed Durable Object class", async () => {

@@ -124,6 +124,29 @@ export function writableAttachmentCipherQuery(
   );
 }
 
+export function authorizedAttachmentMetadataQuery(
+  db: Kysely<DB>,
+  actor: AttachmentActor,
+  cipherId: string,
+  attachmentId: string,
+  timestamp: number,
+  organizationAdmin: boolean,
+) {
+  return attachmentCipherAccessQuery(
+    db,
+    actor,
+    cipherId,
+    timestamp,
+    organizationAdmin ? "admin" : "read",
+    true,
+  )
+    .innerJoin("attachments as attachment", "attachment.cipher_id", "cipher.id")
+    .where("attachment.id", "=", attachmentId)
+    .where("attachment.deleted_at", "is", null)
+    .clearSelect()
+    .selectAll("attachment");
+}
+
 export function authorizedAttachmentDownloadQuery(
   db: Kysely<DB>,
   claims: AttachmentActor & {
