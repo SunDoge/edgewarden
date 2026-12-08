@@ -29,7 +29,7 @@
 
 <div
   class={cn(
-    "relative flex shrink-0 items-center justify-center overflow-hidden border bg-muted text-muted-foreground",
+    "relative flex shrink-0 items-center justify-center overflow-hidden border bg-card text-primary/80 shadow-xs",
     size === "lg" ? "size-12 rounded-2xl" : "size-10 rounded-xl",
   )}
 >

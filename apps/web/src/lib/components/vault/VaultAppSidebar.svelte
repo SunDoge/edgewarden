@@ -18,6 +18,7 @@
   import { onMount } from "svelte";
   import { Button } from "#lib/components/ui/button/index.js";
   import { Separator } from "#lib/components/ui/separator/index.js";
+  import { cn } from "#lib/utils.ts";
   import { loadAppVersion, type AppVersionInfo } from "#lib/services/app-version.ts";
   import { vault } from "#lib/stores/vault.svelte.ts";
   import { EDGEWARDEN_VERSION } from "@edgewarden/shared";
@@ -59,18 +60,23 @@
 </script>
 
 <aside
-  class="flex h-full w-56 shrink-0 flex-col overflow-y-auto border-r bg-background p-3.5"
+  class="flex h-full w-56 shrink-0 flex-col overflow-y-auto border-r border-sidebar-border bg-sidebar p-3.5 text-sidebar-foreground"
   data-sveltekit-preload-code="hover"
 >
-  <nav class="flex flex-1 flex-col gap-1.5" aria-label={m.nav_label()}>
+  <nav class="flex flex-1 flex-col gap-1" aria-label={m.nav_label()}>
     <p class="mb-2 px-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
       {m.nav_tools()}
     </p>
     {#each tools as item (item.href)}
       <Button
         href={item.href}
-        variant={isActive(item.href) ? "secondary" : "ghost"}
-        class="w-full justify-start"
+        variant="ghost"
+        class={cn(
+          "w-full justify-start",
+          isActive(item.href)
+            ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+            : "text-sidebar-foreground/80 hover:bg-sidebar-accent/60 hover:text-sidebar-foreground",
+        )}
         aria-current={isActive(item.href) ? "page" : undefined}
         data-sveltekit-preload-data="hover"
         onclick={onNavigate}
@@ -88,8 +94,13 @@
       {#each adminTools as item (item.href)}
         <Button
           href={item.href}
-          variant={isActive(item.href) ? "secondary" : "ghost"}
-          class="w-full justify-start"
+          variant="ghost"
+          class={cn(
+            "w-full justify-start",
+            isActive(item.href)
+              ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+              : "text-sidebar-foreground/80 hover:bg-sidebar-accent/60 hover:text-sidebar-foreground",
+          )}
           aria-current={isActive(item.href) ? "page" : undefined}
           data-sveltekit-preload-data="hover"
           onclick={onNavigate}

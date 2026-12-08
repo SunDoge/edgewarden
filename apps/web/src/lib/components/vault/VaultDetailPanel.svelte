@@ -79,7 +79,7 @@
 
 <section
   class={cn(
-    "absolute inset-0 z-10 w-full flex-col overflow-y-auto border-l bg-background p-4 md:static md:flex md:w-88 md:shrink-0 md:p-6 lg:w-96 xl:w-[26rem]",
+    "absolute inset-0 z-10 w-full flex-col overflow-y-auto border-l bg-card p-4 md:static md:flex md:w-88 md:shrink-0 md:p-6 lg:w-96 xl:w-[26rem]",
     visible ? "flex" : "hidden",
   )}
 >

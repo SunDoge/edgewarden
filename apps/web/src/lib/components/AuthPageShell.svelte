@@ -18,14 +18,14 @@
   );
 </script>
 
-<div class="flex min-h-screen flex-col bg-muted/30">
+<div class="ew-ambient-bg flex min-h-screen flex-col bg-background">
   <header class="flex items-center justify-between px-4 py-4 sm:px-6">
     <a
       href="/"
-      class="inline-flex items-center gap-2 text-sm font-semibold text-foreground transition-opacity hover:opacity-80"
+      class="inline-flex items-center gap-2.5 text-sm font-semibold tracking-tight text-foreground transition-opacity hover:opacity-85"
     >
       <span
-        class="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground"
+        class="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm shadow-primary/25 ring-1 ring-primary/20"
       >
         <ShieldCheck class="size-4" aria-hidden="true" />
       </span>
