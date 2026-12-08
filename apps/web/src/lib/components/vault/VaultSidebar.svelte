@@ -20,6 +20,7 @@
   import { Button } from "#lib/components/ui/button/index.js";
   import { Badge } from "#lib/components/ui/badge/index.js";
   import { Separator } from "#lib/components/ui/separator/index.js";
+  import { cn } from "#lib/utils.ts";
   import type { VaultCategory } from "#lib/services/vault-filter.ts";
   import { vault } from "#lib/stores/vault.svelte.ts";
 
@@ -100,10 +101,10 @@
   }
 </script>
 
-<aside class="flex h-full w-64 shrink-0 flex-col overflow-y-auto border-r bg-background p-4">
-  <Button class="mb-6 w-full gap-2" onclick={onCreate}>
-    <Plus data-icon="inline-start" />{m.ui_new_item()}</Button
-  >
+<aside class="flex h-full w-60 shrink-0 flex-col overflow-y-auto border-r bg-background p-3.5">
+  <Button class="mb-5 w-full" onclick={onCreate}>
+    <Plus data-icon="inline-start" />{m.ui_new_item()}
+  </Button>
 
   <nav class="flex flex-col gap-1.5" aria-label={m.ui_vault_navigation()}>
     <p class="mb-2 px-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -115,7 +116,7 @@
         class="w-full justify-start"
         onclick={() => selectCategory(item.id)}
       >
-        <item.icon />
+        <item.icon data-icon="inline-start" />
         <span>{item.label}</span>
         <Badge variant="secondary" class="ml-auto">{item.count}</Badge>
       </Button>
@@ -128,7 +129,7 @@
         class="w-full justify-start"
         onclick={() => selectCategory(item.id)}
       >
-        <item.icon />
+        <item.icon data-icon="inline-start" />
         <span>{item.label}</span>
       </Button>
     {/each}
@@ -153,8 +154,10 @@
             title={m.ui_merge_value_duplicate_folders_with_matching_names({
               value0: duplicateFolderCount,
             })}
-            aria-label={m.ui_merge_folders_with_matching_names()}><Combine data-icon /></Button
+            aria-label={m.ui_merge_folders_with_matching_names()}
           >
+            <Combine data-icon />
+          </Button>
         {/if}
         {#if vault.folders.length}
           <Button
@@ -163,8 +166,10 @@
             onclick={onDeleteAllFolders}
             title={m.ui_delete_all_folders()}
             aria-label={m.ui_delete_all_folders()}
-            class="text-muted-foreground hover:text-destructive"><Trash2 data-icon /></Button
+            class="text-muted-foreground hover:text-destructive"
           >
+            <Trash2 data-icon />
+          </Button>
         {/if}
         <Button
           variant="ghost"
@@ -172,16 +177,20 @@
           onclick={onCreateFolder}
           title={m.ui_new_folder()}
           aria-label={m.ui_new_folder()}
-          class="text-muted-foreground"><Plus data-icon /></Button
+          class="text-muted-foreground"
         >
+          <Plus data-icon />
+        </Button>
       </div>
     </div>
     {#each vault.folders as folder (folder.id)}
       <div
-        class="group flex w-full items-center justify-between rounded-lg text-left text-sm font-medium transition-colors {activeFolder ===
-        folder.id
-          ? 'bg-primary/10 text-primary'
-          : 'text-muted-foreground hover:bg-muted'}"
+        class={cn(
+          "group flex w-full items-center justify-between rounded-lg text-left text-sm font-medium transition-colors",
+          activeFolder === folder.id
+            ? "bg-primary/10 text-primary"
+            : "text-muted-foreground hover:bg-muted",
+        )}
       >
         <Button
           variant="ghost"
@@ -192,36 +201,39 @@
             onNavigate?.();
           }}
         >
-          <Folder class="size-4 shrink-0" />
+          <Folder data-icon="inline-start" />
           <span class="truncate">{folder.name}</span>
         </Button>
-        <div class="flex shrink-0 items-center gap-1.5 pr-2">
-          <span
-            class="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground group-hover:hidden"
-            >{vault.ciphers.filter((item) => item.folderId === folder.id).length}</span
-          >
+        <div class="flex shrink-0 items-center gap-1 pr-2">
+          <Badge variant="secondary" class="group-focus-within:hidden group-hover:hidden">
+            {vault.ciphers.filter((item) => item.folderId === folder.id).length}
+          </Badge>
           <Button
             variant="ghost"
             size="icon-xs"
-            class="hidden text-muted-foreground group-hover:inline-flex"
+            class="hidden text-muted-foreground group-focus-within:inline-flex group-hover:inline-flex"
             onclick={(event) => {
               event.stopPropagation();
               onRenameFolder(folder);
             }}
             title={m.ui_rename()}
-            aria-label={m.ui_rename_value({ value0: folder.name })}><Edit data-icon /></Button
+            aria-label={m.ui_rename_value({ value0: folder.name })}
           >
+            <Edit data-icon />
+          </Button>
           <Button
             variant="ghost"
             size="icon-xs"
-            class="hidden text-muted-foreground hover:text-destructive group-hover:inline-flex"
+            class="hidden text-muted-foreground hover:text-destructive group-focus-within:inline-flex group-hover:inline-flex"
             onclick={(event) => {
               event.stopPropagation();
               onDeleteFolder(folder);
             }}
             title={m.ui_delete()}
-            aria-label={m.ui_delete_value({ value0: folder.name })}><Trash2 data-icon /></Button
+            aria-label={m.ui_delete_value({ value0: folder.name })}
           >
+            <Trash2 data-icon />
+          </Button>
         </div>
       </div>
     {:else}

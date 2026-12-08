@@ -10,6 +10,8 @@
   import * as Card from "#lib/components/ui/card/index.js";
   import { Spinner } from "#lib/components/ui/spinner/index.js";
   import { KeyRound, ShieldAlert } from "@lucide/svelte";
+  import AuthPageShell from "#lib/components/AuthPageShell.svelte";
+  import PasswordInput from "#lib/components/PasswordInput.svelte";
 
   let email = $state("");
   let password = $state("");
@@ -38,69 +40,71 @@
 
 <svelte:head><title>{m.ui_recover_two_step_login_edgewarden()}</title></svelte:head>
 
-<main class="flex min-h-screen items-center justify-center bg-muted/30 p-4">
-  <Card.Root class="w-full max-w-md">
-    <Card.Header
-      ><div
+<AuthPageShell maxWidth="md">
+  <Card.Root>
+    <Card.Header>
+      <div
         class="mb-2 flex size-11 items-center justify-center rounded-xl bg-primary/10 text-primary"
       >
         <KeyRound />
       </div>
-      <Card.Title>{m.ui_recover_two_step_login()}</Card.Title><Card.Description
-        >{m.ui_use_your_master_password_and_one_time_recovery_code_to_turn_off_two_step_login_a()}</Card.Description
-      ></Card.Header
-    >
+      <Card.Title>{m.ui_recover_two_step_login()}</Card.Title><Card.Description>
+        {m.ui_use_your_master_password_and_one_time_recovery_code_to_turn_off_two_step_login_a()}
+      </Card.Description>
+    </Card.Header>
     <Card.Content>
-      {#if error}<Alert.Root variant="destructive" class="mb-4"
-          ><ShieldAlert /><Alert.Title>{m.ui_recovery_failed()}</Alert.Title><Alert.Description
-            >{error}</Alert.Description
-          ></Alert.Root
-        >{/if}
+      {#if error}<Alert.Root variant="destructive" class="mb-4">
+          <ShieldAlert /><Alert.Title>{m.ui_recovery_failed()}</Alert.Title><Alert.Description>
+            {error}
+          </Alert.Description>
+        </Alert.Root>{/if}
       <form onsubmit={submit}>
         <Field.Group>
-          <Field.Field
-            ><Field.Label for="recover-email">{m.ui_email()}</Field.Label><Input
+          <Field.Field>
+            <Field.Label for="recover-email">{m.ui_email()}</Field.Label><Input
               id="recover-email"
               type="email"
               bind:value={email}
               autocomplete="email"
               required
-            /></Field.Field
-          >
-          <Field.Field
-            ><Field.Label for="recover-password">{m.login_master_password()}</Field.Label><Input
+            />
+          </Field.Field>
+          <Field.Field>
+            <Field.Label for="recover-password">
+              {m.login_master_password()}
+            </Field.Label><PasswordInput
               id="recover-password"
-              type="password"
               bind:value={password}
               autocomplete="current-password"
               required
-            /></Field.Field
-          >
-          <Field.Field
-            ><Field.Label for="recover-code">{m.login_recovery_code()}</Field.Label><Input
+            />
+          </Field.Field>
+          <Field.Field>
+            <Field.Label for="recover-code">{m.login_recovery_code()}</Field.Label><Input
               id="recover-code"
               bind:value={recoveryCode}
               autocomplete="one-time-code"
               autocapitalize="characters"
               maxlength={64}
               required
-            /></Field.Field
-          >
+            />
+          </Field.Field>
           <Button
             class="w-full"
             type="submit"
             disabled={loading || !email || !password || recoveryCode.length < 8}
-            >{#if loading}<Spinner
-                data-icon="inline-start"
-              />{m.ui_recovering()}{:else}{m.ui_turn_off_two_step_login()}{/if}</Button
           >
+            {#if loading}<Spinner
+                data-icon="inline-start"
+              />{m.ui_recovering()}{:else}{m.ui_turn_off_two_step_login()}{/if}
+          </Button>
         </Field.Group>
       </form>
     </Card.Content>
-    <Card.Footer
-      ><Button variant="link" class="px-0" onclick={() => goto("/login")}
-        >{m.ui_back_to_login()}</Button
-      ></Card.Footer
-    >
+    <Card.Footer>
+      <Button variant="link" class="px-0" onclick={() => goto("/login")}>
+        {m.ui_back_to_login()}
+      </Button>
+    </Card.Footer>
   </Card.Root>
-</main>
+</AuthPageShell>

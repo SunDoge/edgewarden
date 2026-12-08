@@ -16,12 +16,14 @@
   import * as Empty from "#lib/components/ui/empty/index.js";
   import * as Field from "#lib/components/ui/field/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
+  import * as InputGroup from "#lib/components/ui/input-group/index.js";
   import * as Card from "#lib/components/ui/card/index.js";
   import { Separator } from "#lib/components/ui/separator/index.js";
   import { Spinner } from "#lib/components/ui/spinner/index.js";
+  import AuthPageShell from "#lib/components/AuthPageShell.svelte";
+  import PasswordInput from "#lib/components/PasswordInput.svelte";
   import TurnstileWidget from "#lib/components/turnstile-widget.svelte";
-  import ThemeToggle from "#lib/components/theme-toggle.svelte";
-  import { Eye, EyeOff, ShieldAlert, KeyRound, Mail, User, CheckCircle2 } from "@lucide/svelte";
+  import { ShieldAlert, KeyRound, Mail, User, CheckCircle2 } from "@lucide/svelte";
 
   let email = $state("");
   let name = $state("");
@@ -143,9 +145,8 @@
   <title>{m.ui_create_account_edgewarden()}</title>
 </svelte:head>
 
-<div class="flex min-h-screen items-center justify-center bg-muted/30 p-4">
-  <div class="absolute right-4 top-4"><ThemeToggle /></div>
-  <Card.Root class="w-full max-w-lg shadow-lg">
+<AuthPageShell maxWidth="lg">
+  <Card.Root class="shadow-lg">
     <Card.Header class="items-center gap-2 text-center">
       <div
         class="mb-2 flex size-12 items-center justify-center rounded-xl bg-primary/10 text-primary"
@@ -221,106 +222,66 @@
             <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
               <Field.Field>
                 <Field.Label for="email">{m.ui_email_address()}</Field.Label>
-                <div class="relative">
-                  <span class="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground">
-                    <Mail class="size-4" />
-                  </span>
-                  <Input
+                <InputGroup.Root>
+                  <InputGroup.Addon align="inline-start">
+                    <Mail aria-hidden="true" />
+                  </InputGroup.Addon>
+                  <InputGroup.Input
                     id="email"
                     type="email"
                     placeholder="name@example.com"
                     bind:value={email}
                     disabled={loading}
-                    class="pl-10"
                     required
                   />
-                </div>
+                </InputGroup.Root>
               </Field.Field>
 
               <Field.Field>
                 <Field.Label for="name">{m.ui_your_name_optional()}</Field.Label>
-                <div class="relative">
-                  <span class="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground">
-                    <User class="size-4" />
-                  </span>
-                  <Input
+                <InputGroup.Root>
+                  <InputGroup.Addon align="inline-start">
+                    <User aria-hidden="true" />
+                  </InputGroup.Addon>
+                  <InputGroup.Input
                     id="name"
                     type="text"
                     placeholder={m.ui_alex_smith()}
                     bind:value={name}
                     disabled={loading}
-                    class="pl-10"
                   />
-                </div>
+                </InputGroup.Root>
               </Field.Field>
             </div>
 
             <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
               <Field.Field data-invalid={password.length > 0 && !isPasswordLengthValid}>
                 <Field.Label for="password">{m.ui_master_password()}</Field.Label>
-                <div class="relative">
-                  <span class="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground">
-                    <KeyRound class="size-4" />
-                  </span>
-                  <Input
-                    id="password"
-                    type={showPassword ? "text" : "password"}
-                    placeholder={m.ui_at_least_8_characters()}
-                    bind:value={password}
-                    disabled={loading}
-                    class="pl-10 pr-10"
-                    required
-                  />
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    class="absolute right-1 top-1/2 -translate-y-1/2"
-                    onclick={() => (showPassword = !showPassword)}
-                    aria-label={showPassword ? m.login_hide_password() : m.login_show_password()}
-                  >
-                    {#if showPassword}
-                      <EyeOff class="size-4" />
-                    {:else}
-                      <Eye class="size-4" />
-                    {/if}
-                  </Button>
-                </div>
+                <PasswordInput
+                  id="password"
+                  leadingIcon={KeyRound}
+                  placeholder={m.ui_at_least_8_characters()}
+                  bind:value={password}
+                  bind:show={showPassword}
+                  disabled={loading}
+                  aria-invalid={password.length > 0 && !isPasswordLengthValid}
+                  required
+                />
                 <Field.Description>{m.ui_at_least_8_characters_2()}</Field.Description>
               </Field.Field>
 
               <Field.Field data-invalid={confirmPassword.length > 0 && !isPasswordMatch}>
                 <Field.Label for="confirmPassword">{m.ui_confirm_master_password()}</Field.Label>
-                <div class="relative">
-                  <span class="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground">
-                    <KeyRound class="size-4" />
-                  </span>
-                  <Input
-                    id="confirmPassword"
-                    type={showConfirmPassword ? "text" : "password"}
-                    placeholder={m.ui_enter_it_again()}
-                    bind:value={confirmPassword}
-                    disabled={loading}
-                    class="pl-10 pr-10"
-                    required
-                  />
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    class="absolute right-1 top-1/2 -translate-y-1/2"
-                    onclick={() => (showConfirmPassword = !showConfirmPassword)}
-                    aria-label={showConfirmPassword
-                      ? m.login_hide_password()
-                      : m.login_show_password()}
-                  >
-                    {#if showConfirmPassword}
-                      <EyeOff class="size-4" />
-                    {:else}
-                      <Eye class="size-4" />
-                    {/if}
-                  </Button>
-                </div>
+                <PasswordInput
+                  id="confirmPassword"
+                  leadingIcon={KeyRound}
+                  placeholder={m.ui_enter_it_again()}
+                  bind:value={confirmPassword}
+                  bind:show={showConfirmPassword}
+                  disabled={loading}
+                  aria-invalid={confirmPassword.length > 0 && !isPasswordMatch}
+                  required
+                />
                 {#if confirmPassword.length > 0 && !isPasswordMatch}<Field.Error>
                     {m.ui_the_passwords_do_not_match()}
                   </Field.Error>{/if}
@@ -400,4 +361,4 @@
       </p>
     </Card.Footer>
   </Card.Root>
-</div>
+</AuthPageShell>

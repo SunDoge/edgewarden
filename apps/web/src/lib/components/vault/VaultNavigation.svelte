@@ -41,7 +41,7 @@
 
 <!-- Sheet owns focus trapping and keyboard dismissal for the mobile navigation. -->
 <Sheet.Root bind:open={mobileOpen}>
-  <Sheet.Content side="left" class="w-72 gap-0 p-0 md:hidden" showCloseButton={false}>
+  <Sheet.Content side="left" class="w-72 gap-0 p-0 lg:hidden" showCloseButton={false}>
     <Sheet.Header class="sr-only">
       <Sheet.Title>{m.ui_vault_navigation()}</Sheet.Title>
       <Sheet.Description>{m.ui_filter_items_manage_folders_and_open_tools()}</Sheet.Description>
@@ -66,7 +66,7 @@
   </Sheet.Content>
 </Sheet.Root>
 
-<div class="hidden md:flex">
+<div class="hidden lg:flex">
   <VaultSidebar
     bind:activeCategory
     bind:activeFolder

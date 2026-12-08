@@ -8,6 +8,7 @@
   import * as Card from "#lib/components/ui/card/index.js";
   import * as Field from "#lib/components/ui/field/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
+  import AuthPageShell from "#lib/components/AuthPageShell.svelte";
   import {
     confirmAccountDeletionLink,
     requestAccountDeletionLink,
@@ -87,8 +88,8 @@
 <svelte:window onhashchange={readVerificationLink} />
 <svelte:head><title>{m.ui_account_delete_by_email()}</title></svelte:head>
 
-<div class="grid min-h-screen place-items-center bg-muted/30 p-4">
-  <Card.Root class="w-full max-w-md">
+<AuthPageShell maxWidth="md">
+  <Card.Root>
     <Card.Header>
       <Card.Title>{m.ui_account_delete_by_email()}</Card.Title>
       {#if status === "request"}
@@ -135,4 +136,4 @@
       <Button href="/login" variant="outline" class="w-full">{m.ui_back_to_login()}</Button>
     </Card.Footer>
   </Card.Root>
-</div>
+</AuthPageShell>

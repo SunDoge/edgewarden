@@ -18,7 +18,7 @@
   import SendEditorForm from "#lib/components/sends/SendEditorForm.svelte";
   import SendDetail from "#lib/components/sends/SendDetail.svelte";
   import VaultPageShell from "#lib/components/vault/VaultPageShell.svelte";
-  import { Input } from "#lib/components/ui/input/index.js";
+  import * as InputGroup from "#lib/components/ui/input-group/index.js";
   import { Separator } from "#lib/components/ui/separator/index.js";
   import { Spinner } from "#lib/components/ui/spinner/index.js";
   import * as ToggleGroup from "#lib/components/ui/toggle-group/index.js";
@@ -245,20 +245,22 @@
   <div class="relative flex flex-1 overflow-hidden">
     <!-- Left Panel: Sends List -->
     <section
-      class="{showMobileDetail
-        ? 'hidden md:flex'
-        : 'flex'} min-w-0 flex-1 flex-col overflow-hidden border-r border-border bg-background"
+      class={cn(
+        "min-w-0 flex-1 flex-col overflow-hidden border-r border-border bg-background",
+        showMobileDetail ? "hidden md:flex" : "flex",
+      )}
     >
       <div class="flex shrink-0 items-center gap-2 border-b border-border p-3 sm:gap-3 sm:p-4">
-        <div class="relative flex-1">
-          <Search class="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
+        <InputGroup.Root class="flex-1">
+          <InputGroup.Addon align="inline-start">
+            <Search aria-hidden="true" />
+          </InputGroup.Addon>
+          <InputGroup.Input
             type="search"
             placeholder={m.ui_search_your_sends()}
-            class="pl-10"
             bind:value={searchQuery}
           />
-        </div>
+        </InputGroup.Root>
         <Button class="shrink-0 font-semibold" onclick={startCreate} aria-label={m.ui_new_send()}>
           <Plus data-icon="inline-start" />
           <span class="hidden sm:inline">{m.ui_new_send()}</span>
@@ -272,45 +274,50 @@
           onValueChange={(value) => {
             if (value) typeFilter = value as typeof typeFilter;
           }}
-          >{#each [["all", m.ui_all()], ["text", m.ui_text()], ["file", m.ui_file()]] as option}<ToggleGroup.Item
-              value={option[0]}>{option[1]}</ToggleGroup.Item
-            >{/each}</ToggleGroup.Root
         >
+          {#each [["all", m.ui_all()], ["text", m.ui_text()], ["file", m.ui_file()]] as option}<ToggleGroup.Item
+              value={option[0]}
+            >
+              {option[1]}
+            </ToggleGroup.Item>{/each}
+        </ToggleGroup.Root>
         <span class="flex-1"></span>
         {#if selectedIdList.length}<Button
             size="sm"
             variant="destructive"
             onclick={() => (deleteTarget = { kind: "bulk" })}
-            ><Trash2 data-icon="inline-start" />{m.ui_delete_value_items({
+          >
+            <Trash2 data-icon="inline-start" />{m.ui_delete_value_items({
               value0: selectedIdList.length,
-            })}</Button
-          >{/if}
+            })}
+          </Button>{/if}
       </div>
 
       <div class="flex-1 divide-y overflow-y-auto">
         {#if busy && sends.length === 0}
-          <Empty.Root
-            ><Empty.Header
-              ><Empty.Media><Spinner class="size-8" /></Empty.Media><Empty.Title
-                >{m.ui_loading_sends()}</Empty.Title
-              ><Empty.Description>{m.ui_decrypting_your_shared_content()}</Empty.Description
-              ></Empty.Header
-            ></Empty.Root
-          >
+          <Empty.Root>
+            <Empty.Header>
+              <Empty.Media><Spinner class="size-8" /></Empty.Media><Empty.Title>
+                {m.ui_loading_sends()}
+              </Empty.Title><Empty.Description>
+                {m.ui_decrypting_your_shared_content()}
+              </Empty.Description>
+            </Empty.Header>
+          </Empty.Root>
         {:else if filteredSends.length === 0}
-          <Empty.Root
-            ><Empty.Header
-              ><Empty.Media variant="icon"><Share2 /></Empty.Media><Empty.Title
-                >{m.ui_no_sends_yet()}</Empty.Title
-              ><Empty.Description
-                >{m.ui_create_a_secure_link_to_share_encrypted_text_or_files()}</Empty.Description
-              ></Empty.Header
-            ><Empty.Content
-              ><Button onclick={startCreate}
-                ><Plus data-icon="inline-start" />{m.ui_new_send()}</Button
-              ></Empty.Content
-            ></Empty.Root
-          >
+          <Empty.Root>
+            <Empty.Header>
+              <Empty.Media variant="icon"><Share2 /></Empty.Media><Empty.Title>
+                {m.ui_no_sends_yet()}
+              </Empty.Title><Empty.Description>
+                {m.ui_create_a_secure_link_to_share_encrypted_text_or_files()}
+              </Empty.Description>
+            </Empty.Header><Empty.Content>
+              <Button onclick={startCreate}>
+                <Plus data-icon="inline-start" />{m.ui_new_send()}
+              </Button>
+            </Empty.Content>
+          </Empty.Root>
         {:else}
           {#each filteredSends as send (send.id)}
             <div
@@ -388,9 +395,10 @@
 
     <!-- Right Panel: Send Details / Form Editor -->
     <section
-      class="{showMobileDetail
-        ? 'flex'
-        : 'hidden'} absolute inset-0 z-10 w-full flex-col overflow-y-auto border-l bg-background p-4 md:static md:flex md:w-96 md:shrink-0 md:p-6"
+      class={cn(
+        "absolute inset-0 z-10 w-full flex-col overflow-y-auto border-l bg-background p-4 md:static md:flex md:w-96 md:shrink-0 md:p-6",
+        showMobileDetail ? "flex" : "hidden",
+      )}
     >
       <div class="mb-4 md:hidden">
         <Button
@@ -399,8 +407,10 @@
           onclick={() => {
             if (isCreating || isEditing) cancelEdit();
             else mobileDetailOpen = false;
-          }}><ArrowLeft />{m.ui_back_to_list()}</Button
+          }}
         >
+          <ArrowLeft data-icon="inline-start" />{m.ui_back_to_list()}
+        </Button>
       </div>
       {#if isCreating || isEditing}
         <SendEditorForm
@@ -420,15 +430,15 @@
           onDelete={requestSelectedSendDelete}
         />
       {:else}
-        <Empty.Root class="h-full"
-          ><Empty.Header
-            ><Empty.Media variant="icon"><Share2 /></Empty.Media><Empty.Title
-              >{m.ui_select_a_send_to_view_details()}</Empty.Title
-            ><Empty.Description
-              >{m.ui_view_shared_content_access_counts_and_expiration_settings_here()}</Empty.Description
-            ></Empty.Header
-          ></Empty.Root
-        >
+        <Empty.Root class="h-full">
+          <Empty.Header>
+            <Empty.Media variant="icon"><Share2 /></Empty.Media><Empty.Title>
+              {m.ui_select_a_send_to_view_details()}
+            </Empty.Title><Empty.Description>
+              {m.ui_view_shared_content_access_counts_and_expiration_settings_here()}
+            </Empty.Description>
+          </Empty.Header>
+        </Empty.Root>
       {/if}
     </section>
   </div>
@@ -440,21 +450,23 @@
     if (!open) deleteTarget = null;
   }}
 >
-  <AlertDialog.Content
-    ><AlertDialog.Header
-      ><AlertDialog.Title>{m.ui_delete_send()}</AlertDialog.Title><AlertDialog.Description
-        >{m.ui_value_this_cannot_be_undone({
+  <AlertDialog.Content>
+    <AlertDialog.Header>
+      <AlertDialog.Title>{m.ui_delete_send()}</AlertDialog.Title><AlertDialog.Description>
+        {m.ui_value_this_cannot_be_undone({
           value0:
             deleteTarget?.kind === "bulk"
               ? m.ui_permanently_delete_value_selected_sends({ value0: selectedIdList.length })
               : m.ui_this_send_will_be_permanently_deleted(),
-        })}</AlertDialog.Description
-      ></AlertDialog.Header
-    ><AlertDialog.Footer
-      ><AlertDialog.Cancel>{m.login_cancel()}</AlertDialog.Cancel><AlertDialog.Action
+        })}
+      </AlertDialog.Description>
+    </AlertDialog.Header><AlertDialog.Footer>
+      <AlertDialog.Cancel>{m.login_cancel()}</AlertDialog.Cancel><AlertDialog.Action
         class="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-        onclick={confirmDelete}>{m.ui_confirm_deletion()}</AlertDialog.Action
-      ></AlertDialog.Footer
-    ></AlertDialog.Content
-  >
+        onclick={confirmDelete}
+      >
+        {m.ui_confirm_deletion()}
+      </AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
 </AlertDialog.Root>

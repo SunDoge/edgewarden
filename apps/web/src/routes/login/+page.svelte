@@ -30,28 +30,21 @@
   import * as Alert from "#lib/components/ui/alert/index.js";
   import * as Field from "#lib/components/ui/field/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
+  import * as InputGroup from "#lib/components/ui/input-group/index.js";
   import * as Card from "#lib/components/ui/card/index.js";
-  import { Checkbox } from "#lib/components/ui/checkbox/index.js";
   import { Separator } from "#lib/components/ui/separator/index.js";
   import { Spinner } from "#lib/components/ui/spinner/index.js";
-  import * as ToggleGroup from "#lib/components/ui/toggle-group/index.js";
   import { assertTwoFactorPasskeyCredential } from "#lib/services/passkeys.ts";
-  import {
-    Eye,
-    EyeOff,
-    ShieldAlert,
-    ShieldCheck,
-    KeyRound,
-    Mail,
-    Fingerprint,
-  } from "@lucide/svelte";
+  import { ShieldAlert, ShieldCheck, KeyRound, Mail, Fingerprint } from "@lucide/svelte";
+  import AuthPageShell from "#lib/components/AuthPageShell.svelte";
+  import PasswordInput from "#lib/components/PasswordInput.svelte";
+  import LoginDeviceApprovalCard from "#lib/components/auth/LoginDeviceApprovalCard.svelte";
+  import LoginPasskeyUnlockForm from "#lib/components/auth/LoginPasskeyUnlockForm.svelte";
+  import LoginTwoFactorFields from "#lib/components/auth/LoginTwoFactorFields.svelte";
   import TurnstileWidget from "#lib/components/turnstile-widget.svelte";
   import { readDevLoginCredentials } from "#lib/services/dev-login.ts";
   import { prefillDemoLogin } from "#lib/services/demo-login.ts";
   import { allowsRoutePreload } from "#lib/services/route-preload.ts";
-  import LanguageSwitcher from "#lib/components/LanguageSwitcher.svelte";
-  import ThemeToggle from "#lib/components/theme-toggle.svelte";
-  import { match } from "ts-pattern";
   import {
     createDeviceLoginRequest,
     exchangeApprovedDeviceLogin,
@@ -438,11 +431,8 @@
   <title>{m.login_page_title()}</title>
 </svelte:head>
 
-<div class="flex min-h-screen items-center justify-center bg-muted/30 p-4">
-  <div class="absolute right-4 top-4 flex items-center gap-1">
-    <LanguageSwitcher /><ThemeToggle />
-  </div>
-  <Card.Root class="w-full max-w-md shadow-lg">
+<AuthPageShell maxWidth="md">
+  <Card.Root class="shadow-lg">
     <Card.Header class="items-center gap-2 text-center">
       <div
         class="mb-2 flex size-12 items-center justify-center rounded-xl bg-primary/10 text-primary"
@@ -476,11 +466,11 @@
         <Field.Group>
           <Field.Field>
             <Field.Label for="email">{m.login_email()}</Field.Label>
-            <div class="relative">
-              <span class="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground">
-                <Mail class="size-4" />
-              </span>
-              <Input
+            <InputGroup.Root>
+              <InputGroup.Addon align="inline-start">
+                <Mail aria-hidden="true" />
+              </InputGroup.Addon>
+              <InputGroup.Input
                 id="email"
                 type="email"
                 placeholder="name@example.com"
@@ -491,118 +481,44 @@
                   clearLoginChallenges();
                 }}
                 disabled={loading || emailCodeStatus === "sending" || !!approvedDeviceLogin}
-                class="pl-10"
                 required
               />
-            </div>
+            </InputGroup.Root>
           </Field.Field>
 
           {#if twoFactorRequired}
-            {#if approvedDeviceLogin}
-              <Field.Description>
-                {m.login_approved_description()}
-              </Field.Description>
-            {/if}
-            <Field.Field>
-              <Field.Label for="two-factor-token">
-                {match(twoFactorProvider)
-                  .with("0", () => m.login_code())
-                  .with("1", () => m.login_email_code())
-                  .with("3", () => "YubiKey OTP")
-                  .otherwise(() => m.login_recovery_code())}
-              </Field.Label><ToggleGroup.Root
-                type="single"
-                size="sm"
-                variant="outline"
-                value={twoFactorProvider}
-                onValueChange={(value) => {
-                  if (value) {
-                    twoFactorProvider = value as typeof twoFactorProvider;
-                    twoFactorToken = "";
-                    emailCodeStatus = "idle";
-                  }
-                }}
-              >
-                {#if availableTwoFactorProviders.includes("0")}<ToggleGroup.Item value="0">
-                    {m.login_authenticator()}
-                  </ToggleGroup.Item>{/if}
-                {#if availableTwoFactorProviders.includes("1")}<ToggleGroup.Item value="1">
-                    {m.ui_email()}
-                  </ToggleGroup.Item>{/if}
-                {#if availableTwoFactorProviders.includes("3")}<ToggleGroup.Item value="3">
-                    YubiKey
-                  </ToggleGroup.Item>{/if}<ToggleGroup.Item value="8">
-                  {m.login_recovery_code()}
-                </ToggleGroup.Item>
-              </ToggleGroup.Root><Input
-                id="two-factor-token"
-                bind:value={twoFactorToken}
-                inputmode={twoFactorProvider === "0" || twoFactorProvider === "1"
-                  ? "numeric"
-                  : "text"}
-                autocomplete="one-time-code"
-                maxlength={64}
-                required
-              />
-            </Field.Field>
-            <Field.Field orientation="horizontal">
-              <Checkbox id="remember-two-factor-device" bind:checked={rememberDevice} disabled={loading} />
-              <Field.Label for="remember-two-factor-device">{m.login_remember_two_factor_device()}</Field.Label>
-            </Field.Field>
-            {#if twoFactorPasskeyChallenge}<Button
-                type="button"
-                variant="outline"
-                class="w-full"
-                onclick={completeTwoFactorPasskey}
-                disabled={loading || (turnstileEnabled && !turnstileToken)}
-              >
-                <Fingerprint data-icon="inline-start" />{m.login_security_key()}
-              </Button>{/if}
-            {#if approvedDeviceLogin}
-              <Button
-                type="button"
-                variant="ghost"
-                class="w-full"
-                onclick={cancelDeviceLogin}
-                disabled={loading}
-              >
-                {m.login_cancel_device()}
-              </Button>
-            {/if}
+            <LoginTwoFactorFields
+              bind:provider={twoFactorProvider}
+              bind:token={twoFactorToken}
+              bind:rememberDevice
+              availableProviders={availableTwoFactorProviders}
+              approvedDeviceLogin={!!approvedDeviceLogin}
+              hasPasskeyChallenge={!!twoFactorPasskeyChallenge}
+              {loading}
+              passkeyDisabled={loading || (turnstileEnabled && !turnstileToken)}
+              onProviderChange={(next) => {
+                twoFactorProvider = next;
+                twoFactorToken = "";
+                emailCodeStatus = "idle";
+              }}
+              onCompletePasskey={completeTwoFactorPasskey}
+              onCancelDeviceLogin={cancelDeviceLogin}
+            />
           {/if}
 
           {#if !approvedDeviceLogin}
             <Field.Field>
               <Field.Label for="password">{m.login_master_password()}</Field.Label>
-              <div class="relative">
-                <span class="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground">
-                  <KeyRound class="size-4" />
-                </span>
-                <Input
-                  id="password"
-                  type={showPassword ? "text" : "password"}
-                  placeholder="••••••••••••"
-                  bind:value={password}
-                  disabled={loading || emailCodeStatus === "sending"}
-                  oninput={clearLoginChallenges}
-                  class="pl-10 pr-10"
-                  required
-                />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  class="absolute right-1 top-1/2 -translate-y-1/2"
-                  onclick={() => (showPassword = !showPassword)}
-                  aria-label={showPassword ? m.login_hide_password() : m.login_show_password()}
-                >
-                  {#if showPassword}
-                    <EyeOff data-icon />
-                  {:else}
-                    <Eye data-icon />
-                  {/if}
-                </Button>
-              </div>
+              <PasswordInput
+                id="password"
+                leadingIcon={KeyRound}
+                placeholder="••••••••••••"
+                bind:value={password}
+                bind:show={showPassword}
+                disabled={loading || emailCodeStatus === "sending"}
+                oninput={clearLoginChallenges}
+                required
+              />
               {#if !twoFactorRequired && !newDeviceRequired}
                 <Button
                   type="button"
@@ -667,7 +583,7 @@
 
           <Button
             type="submit"
-            class="w-full mt-2"
+            class="mt-2 w-full"
             disabled={loading ||
               emailCodeStatus === "sending" ||
               turnstileLoading ||
@@ -686,79 +602,54 @@
       <div class="my-4 flex items-center gap-3 text-xs text-muted-foreground">
         <Separator class="flex-1" />{m.login_or()}<Separator class="flex-1" />
       </div>
-      <Button
-        type="button"
-        variant="outline"
-        class="w-full"
-        onclick={handlePasskeyLogin}
-        disabled={loading}
-      >
-        <Fingerprint data-icon="inline-start" />{m.login_passkey()}
-      </Button>
-      <Button
-        type="button"
-        variant="outline"
-        class="mt-2 w-full"
-        onclick={startDeviceLogin}
-        disabled={loading || !!deviceLoginRequest || !!approvedDeviceLogin || !email.trim()}
-      >
-        <ShieldCheck data-icon="inline-start" />{m.login_device()}
-      </Button>
+      <div class="flex flex-col gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          class="w-full"
+          onclick={handlePasskeyLogin}
+          disabled={loading}
+        >
+          <Fingerprint data-icon="inline-start" />{m.login_passkey()}
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          class="w-full"
+          onclick={startDeviceLogin}
+          disabled={loading || !!deviceLoginRequest || !!approvedDeviceLogin || !email.trim()}
+        >
+          <ShieldCheck data-icon="inline-start" />{m.login_device()}
+        </Button>
+      </div>
 
       {#if deviceLoginRequest}
-        <div class="mt-4 rounded-md border p-4 text-center">
-          <p class="text-sm font-medium">{m.login_approve_elsewhere()}</p>
-          <p class="mt-1 text-xs text-muted-foreground">{m.login_compare_phrase()}</p>
-          <code class="mt-3 block break-words text-sm font-semibold">
-            {deviceLoginRequest.fingerprintPhrase}
-          </code>
-          <div class="mt-4 flex items-center justify-center gap-2 text-xs text-muted-foreground">
-            <Spinner class="size-3.5" />{m.login_wait_approval()}
-          </div>
-          <Button class="mt-3" type="button" size="sm" variant="ghost" onclick={cancelDeviceLogin}>
-            {m.login_cancel()}
-          </Button>
-        </div>
+        <LoginDeviceApprovalCard
+          fingerprintPhrase={deviceLoginRequest.fingerprintPhrase}
+          onCancel={cancelDeviceLogin}
+        />
       {/if}
 
       {#if passkeyUnlock}
-        <form
-          class="mt-4 rounded-md border p-3"
-          onsubmit={(event) => {
-            event.preventDefault();
-            void completePasskeyUnlock();
-          }}
-        >
-          <Field.Group>
-            <Field.Description>
-              {m.login_passkey_unlock_description()}
-            </Field.Description><Field.Field>
-              <Field.Label for="passkey-password">{m.login_master_password()}</Field.Label><Input
-                id="passkey-password"
-                type="password"
-                bind:value={passkeyPassword}
-                autocomplete="current-password"
-                required
-              />
-            </Field.Field><Button class="w-full" type="submit" disabled={loading}>
-              {m.login_unlock_vault()}
-            </Button>
-          </Field.Group>
-        </form>
+        <LoginPasskeyUnlockForm
+          bind:password={passkeyPassword}
+          {loading}
+          onSubmit={() => void completePasskeyUnlock()}
+        />
       {/if}
     </Card.Content>
 
-    <Card.Footer class="flex flex-col items-center border-t py-4 gap-2">
+    <Card.Footer class="flex flex-col items-center gap-2 border-t py-4">
       <div class="flex flex-wrap justify-center gap-x-4 gap-y-2 text-sm font-medium text-primary">
         <a href="/recover-2fa" class="hover:underline">{m.login_recover()}</a>
         <a href="/recover-delete" class="hover:underline">{m.ui_account_delete_by_email()}</a>
       </div>
       <p class="text-sm text-muted-foreground">
         {m.login_no_account()}
-        <a href="/register" class="text-primary font-medium hover:underline">
+        <a href="/register" class="font-medium text-primary hover:underline">
           {m.login_register()}
         </a>
       </p>
     </Card.Footer>
   </Card.Root>
-</div>
+</AuthPageShell>
