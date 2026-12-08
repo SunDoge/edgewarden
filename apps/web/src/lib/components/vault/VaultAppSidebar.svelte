@@ -59,7 +59,7 @@
 </script>
 
 <aside
-  class="flex h-full w-64 shrink-0 flex-col overflow-y-auto border-r bg-background p-4"
+  class="flex h-full w-56 shrink-0 flex-col overflow-y-auto border-r bg-background p-3.5"
   data-sveltekit-preload-code="hover"
 >
   <nav class="flex flex-1 flex-col gap-1.5" aria-label={m.nav_label()}>

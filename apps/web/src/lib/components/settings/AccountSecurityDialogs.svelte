@@ -337,7 +337,7 @@
           autocomplete="new-password"
         />
       </Field.Field>
-      {#if canRotateEncryptionKey}<div class="space-y-1">
+      {#if canRotateEncryptionKey}<div class="flex flex-col gap-1">
           <div class="flex items-center gap-2">
             <Checkbox
               id="rotate-account-key"

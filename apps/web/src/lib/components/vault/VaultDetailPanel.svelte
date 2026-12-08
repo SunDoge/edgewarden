@@ -7,6 +7,7 @@
   import { Separator } from "#lib/components/ui/separator/index.js";
   import { Skeleton } from "#lib/components/ui/skeleton/index.js";
   import { fade } from "svelte/transition";
+  import { cn } from "#lib/utils.ts";
   import type { VaultEditorForm as VaultEditorDraft } from "#lib/services/vault-editor.ts";
   import type {
     VaultAttachment,
@@ -77,12 +78,15 @@
 </script>
 
 <section
-  class="{visible
-    ? 'flex'
-    : 'hidden'} absolute inset-0 z-10 w-full flex-col overflow-y-auto border-l bg-background p-4 md:static md:flex md:w-96 md:shrink-0 md:p-6"
+  class={cn(
+    "absolute inset-0 z-10 w-full flex-col overflow-y-auto border-l bg-background p-4 md:static md:flex md:w-88 md:shrink-0 md:p-6 lg:w-96 xl:w-[26rem]",
+    visible ? "flex" : "hidden",
+  )}
 >
   <div class="mb-4 md:hidden">
-    <Button variant="ghost" size="sm" onclick={onBack} disabled={saving}><ArrowLeft />{m.ui_back_to_list()}</Button>
+    <Button variant="ghost" size="sm" onclick={onBack} disabled={saving}>
+      <ArrowLeft data-icon="inline-start" />{m.ui_back_to_list()}
+    </Button>
   </div>
   {#key isCreating ? "create" : isEditing ? `edit-${selectedItem?.id ?? "new"}` : (selectedItem?.id ?? (isSyncing ? "syncing" : "empty"))}
     <div class="min-h-0 flex-1" transition:fade={{ duration: 140 }}>
@@ -138,13 +142,13 @@
           </div>
         </div>
       {:else}
-        <Empty.Root class="h-full"
-          ><Empty.Media variant="icon"><Lock /></Empty.Media><Empty.Header
-            ><Empty.Title>{m.ui_select_an_item_to_view_details()}</Empty.Title><Empty.Description
-              >{m.ui_choose_an_item_from_the_list_to_view_its_decrypted_contents()}</Empty.Description
-            ></Empty.Header
-          ></Empty.Root
-        >
+        <Empty.Root class="h-full">
+          <Empty.Media variant="icon"><Lock /></Empty.Media><Empty.Header>
+            <Empty.Title>{m.ui_select_an_item_to_view_details()}</Empty.Title><Empty.Description>
+              {m.ui_choose_an_item_from_the_list_to_view_its_decrypted_contents()}
+            </Empty.Description>
+          </Empty.Header>
+        </Empty.Root>
       {/if}
     </div>
   {/key}

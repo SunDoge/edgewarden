@@ -1,21 +1,16 @@
 <script lang="ts">
   import * as m from "#lib/paraglide/messages.js";
 
-  import { ArrowLeft, CheckCircle, Download, FileCode, ShieldAlert, Upload } from "@lucide/svelte";
-  import { slide } from "svelte/transition";
-  import { goto } from "$app/navigation";
-  import { Button } from "#lib/components/ui/button/index.js";
+  import { CheckCircle, ShieldAlert } from "@lucide/svelte";
   import * as Alert from "#lib/components/ui/alert/index.js";
-  import * as AlertDialog from "#lib/components/ui/alert-dialog/index.js";
-  import * as Card from "#lib/components/ui/card/index.js";
-  import * as Field from "#lib/components/ui/field/index.js";
-  import { Input } from "#lib/components/ui/input/index.js";
-  import { Progress } from "#lib/components/ui/progress/index.js";
-  import * as Select from "#lib/components/ui/select/index.js";
-  import { Separator } from "#lib/components/ui/separator/index.js";
-  import { Spinner } from "#lib/components/ui/spinner/index.js";
   import VaultPageShell from "#lib/components/vault/VaultPageShell.svelte";
   import OrganizationTransferCard from "#lib/components/organizations/OrganizationTransferCard.svelte";
+  import VaultExportCard, {
+    type ExportFormat,
+  } from "#lib/components/transfer/VaultExportCard.svelte";
+  import VaultImportCard, {
+    type ImportFormat,
+  } from "#lib/components/transfer/VaultImportCard.svelte";
   import { importCiphersApi, importCiphersWithIdsApi } from "#lib/services/api-folders.ts";
   import { errorDetail } from "#lib/services/error-message.ts";
   import {
@@ -35,8 +30,6 @@
   import { exportVaultZip, readVaultZip } from "#lib/services/vault-transfer-zip.ts";
   import { uploadVaultAttachment } from "#lib/services/vault-attachments.ts";
 
-  type ImportFormat = "json" | "csv" | "zip";
-  type ExportFormat = ImportFormat | "encrypted_json";
   type AttachmentUpload = { id: string; key: string | null; file: File };
   let errorMsg = $state("");
   let successMsg = $state("");
@@ -174,11 +167,11 @@
 
   async function uploadRemainingAttachments() {
     const ownerKey = getVaultOwnerKey();
-    if (!ownerKey)
-      throw new Error(m.ui_encryption_keys_are_not_ready_unlock_your_vault_again());
-    const attachmentOwner = ownerKey.algorithm === "legacy"
-      ? { encKey: ownerKey.encKey, macKey: ownerKey.macKey }
-      : ownerKey;
+    if (!ownerKey) throw new Error(m.ui_encryption_keys_are_not_ready_unlock_your_vault_again());
+    const attachmentOwner =
+      ownerKey.algorithm === "legacy"
+        ? { encKey: ownerKey.encKey, macKey: ownerKey.macKey }
+        : ownerKey;
     importProgress = 92;
     importProgressLabel = m.ui_zip_uploading_attachments();
     while (attachmentUploads.length) {
@@ -328,303 +321,37 @@
   {/if}
 
   <div class="grid gap-4 md:grid-cols-2 md:gap-6">
-    <!-- Import Panel -->
-    <Card.Root>
-      <Card.Header>
-        <div class="flex items-center gap-3">
-          <div
-            class="flex size-10 items-center justify-center rounded-lg bg-primary/10 text-primary"
-          >
-            <Upload class="size-5" />
-          </div>
-          <div>
-            <Card.Title>{m.ui_import_vault_data()}</Card.Title>
-            <Card.Description>{m.ui_import_bitwarden_json_or_csv()}</Card.Description>
-          </div>
-        </div>
-      </Card.Header>
-      <Card.Content>
-        <Field.Group>
-          <Field.Field>
-            <Field.Label>{m.ui_import_format()}</Field.Label>
-            <div class="flex items-center gap-3 rounded-lg border bg-muted/40 p-3">
-              <FileCode class="size-8 text-primary" />
-              <div>
-                <p class="text-sm font-medium">{m.ui_bitwarden_vault_export()}</p>
-                <p class="text-xs text-muted-foreground">
-                  {m.ui_zip_supported_import_formats()}
-                </p>
-              </div>
-            </div>
-          </Field.Field>
+    <VaultImportCard
+      bind:importFormat
+      bind:files
+      bind:importPassword
+      {importing}
+      {importProgress}
+      {importProgressLabel}
+      {importedCounts}
+      {pendingImport}
+      hasZipAttachments={Boolean(zipImport?.attachments.size)}
+      zipAttachmentCount={zipImport
+        ? [...zipImport.attachments.values()].reduce((sum, list) => sum + list.length, 0)
+        : 0}
+      {encryptedImport}
+      {deduplicationReview}
+      onFormatChange={(format) => {
+        importFormat = format;
+        resetImportSelection();
+      }}
+      onFileChange={() => void prepareImport()}
+      onImport={(mode) => void handleImport(mode)}
+    />
 
-          <Field.Field>
-            <Field.Label>{m.ui_file_format()}</Field.Label><Select.Root
-              type="single"
-              value={importFormat}
-              disabled={importing || !!importedCounts}
-              onValueChange={(value) => {
-                importFormat = value as ImportFormat;
-                resetImportSelection();
-              }}
-            >
-              <Select.Trigger class="w-full">
-                {importFormat === "json"
-                  ? m.ui_bitwarden_json_password_protected_or_unencrypted()
-                  : importFormat === "zip"
-                    ? m.ui_zip_with_attachments()
-                    : "Bitwarden CSV"}
-              </Select.Trigger><Select.Content>
-                <Select.Group>
-                  <Select.Item value="json">
-                    {m.ui_bitwarden_json_password_protected_or_unencrypted()}
-                  </Select.Item><Select.Item value="csv">Bitwarden CSV</Select.Item><Select.Item
-                    value="zip"
-                  >
-                    {m.ui_zip_with_attachments()}
-                  </Select.Item>
-                </Select.Group>
-              </Select.Content>
-            </Select.Root>
-          </Field.Field>
-
-          <Field.Field>
-            <Field.Label>{m.ui_choose_file()}</Field.Label>
-            <Input
-              type="file"
-              accept={{
-                json: ".json,application/json",
-                csv: ".csv,text/csv",
-                zip: ".zip,application/zip",
-              }[importFormat]}
-              bind:files
-              onchange={prepareImport}
-              disabled={importing || !!importedCounts}
-            />
-          </Field.Field>
-
-          {#if pendingImport}<div class="rounded-md border bg-muted p-3 text-xs">
-              <p class="font-medium">{m.ui_import_preview()}</p>
-              <p>
-                {m.ui_folders_value_items_value({
-                  value0: pendingImport.folders.length,
-                  value1: pendingImport.items.length,
-                })}
-              </p>
-              {#if zipImport}
-                <p>
-                  {m.ui_zip_attachment_count({
-                    count: [...zipImport.attachments.values()].reduce(
-                      (sum, files) => sum + files.length,
-                      0,
-                    ),
-                  })}
-                </p>
-              {/if}
-              {#if pendingImport.warnings.length}<p class="mt-1 text-amber-600">
-                  {m.ui_format_warnings_value({ value0: pendingImport.warnings.length })}
-                </p>{/if}
-            </div>{/if}
-          {#if encryptedImport}<div transition:slide={{ duration: 160 }}>
-              <Field.Field>
-                <Field.Label for="import-password">
-                  {m.ui_encrypted_export_password()}
-                </Field.Label><Input
-                  id="import-password"
-                  type="password"
-                  autocomplete="off"
-                  bind:value={importPassword}
-                  placeholder={m.ui_used_only_to_decrypt_in_your_browser()}
-                /><Field.Description>
-                  {m.ui_your_password_and_decrypted_content_are_not_sent_to_the_server()}
-                </Field.Description>
-              </Field.Field>
-            </div>{/if}
-          {#if deduplicationReview && !importedCounts}
-            <Alert.Root class="flex flex-col gap-3">
-              <p class="font-semibold">{m.ui_duplicates_detected_before_import()}</p>
-              <p>
-                {m.ui_duplicate_items_value_reusable_folders_with_matching_names_value_choose_how_to_i(
-                  {
-                    value0: deduplicationReview.result.duplicateItems,
-                    value1: deduplicationReview.result.duplicateFolders,
-                  },
-                )}
-              </p>
-              {#if zipImport?.attachments.size && deduplicationReview.result.duplicateItems}
-                <p>{m.ui_zip_skipped_items_skip_attachments()}</p>
-              {/if}
-              <div class="flex flex-col gap-2 sm:flex-row">
-                <Button size="sm" disabled={importing} onclick={() => handleImport("skip")}>
-                  {m.ui_skip_duplicates_and_import()}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={importing}
-                  onclick={() => handleImport("all")}
-                >
-                  {m.ui_import_everything_anyway()}
-                </Button>
-              </div>
-            </Alert.Root>
-          {/if}
-
-          <Button
-            class="w-full bg-primary font-semibold py-2"
-            disabled={importing ||
-              (!importedCounts &&
-                (!!deduplicationReview ||
-                  (!pendingImport && !(encryptedImport && importPassword))))}
-            onclick={() => handleImport()}
-          >
-            {#if importing}
-              <Spinner data-icon="inline-start" />{m.ui_importing_and_encrypting_data()}{:else}
-              <Upload data-icon="inline-start" />{importedCounts
-                ? m.ui_zip_resume_import()
-                : m.ui_import_data()}{/if}
-          </Button>
-          {#if importing}
-            <div
-              class="flex flex-col gap-1.5"
-              aria-live="polite"
-              transition:slide={{ duration: 160 }}
-            >
-              <div class="flex justify-between text-xs text-muted-foreground">
-                <span>{importProgressLabel}</span>
-                <span>{importProgress}%</span>
-              </div>
-              <Progress value={importProgress} max={100} aria-label={importProgressLabel} />
-            </div>
-          {/if}
-        </Field.Group>
-      </Card.Content>
-    </Card.Root>
-
-    <!-- Export Panel -->
-    <Card.Root>
-      <Card.Header>
-        <div class="flex items-center gap-3">
-          <div
-            class="flex size-10 items-center justify-center rounded-lg bg-destructive/10 text-destructive"
-          >
-            <Download class="size-5" />
-          </div>
-          <div>
-            <Card.Title>{m.ui_export_vault_data()}</Card.Title>
-            <Card.Description>{m.ui_back_up_the_items_stored_in_your_vault()}</Card.Description>
-          </div>
-        </div>
-      </Card.Header>
-      <Card.Content>
-        <Field.Group>
-          <Field.Field>
-            <Field.Label>{m.ui_export_format()}</Field.Label><Select.Root
-              type="single"
-              value={exportFormat}
-              disabled={exporting}
-              onValueChange={(value) => (exportFormat = value as ExportFormat)}
-            >
-              <Select.Trigger class="w-full">
-                {exportFormat === "encrypted_json"
-                  ? m.ui_bitwarden_encrypted_json_password_protected()
-                  : exportFormat === "json"
-                    ? m.ui_bitwarden_json_unencrypted_full_export()
-                    : exportFormat === "zip"
-                      ? m.ui_zip_with_attachments()
-                      : m.ui_bitwarden_csv_unencrypted_logins_and_notes()}
-              </Select.Trigger><Select.Content>
-                <Select.Group>
-                  <Select.Item value="encrypted_json">
-                    {m.ui_bitwarden_encrypted_json_password_protected_recommended()}
-                  </Select.Item><Select.Item value="json">
-                    {m.ui_bitwarden_json_unencrypted_full_export()}
-                  </Select.Item><Select.Item value="csv">
-                    {m.ui_bitwarden_csv_unencrypted_logins_and_notes()}
-                  </Select.Item><Select.Item value="zip">{m.ui_zip_with_attachments()}</Select.Item>
-                </Select.Group>
-              </Select.Content>
-            </Select.Root>
-          </Field.Field>
-          {#if exportFormat === "encrypted_json"}
-            <Field.Field>
-              <Field.Label for="export-password">{m.ui_export_password()}</Field.Label>
-              <Input
-                id="export-password"
-                type="password"
-                autocomplete="new-password"
-                bind:value={exportPassword}
-                placeholder={m.ui_required_to_restore_this_backup()}
-              />
-              <Field.Description>
-                {m.ui_used_only_for_encryption_in_your_browser_the_server_cannot_recover_this_password()}
-              </Field.Description>
-            </Field.Field>
-            <Field.Field>
-              <Field.Label for="export-password-confirm">
-                {m.ui_confirm_export_password()}
-              </Field.Label>
-              <Input
-                id="export-password-confirm"
-                type="password"
-                autocomplete="new-password"
-                bind:value={exportPasswordConfirm}
-              />
-              {#if exportPasswordConfirm && exportPassword !== exportPasswordConfirm}
-                <Field.Error>{m.ui_the_passwords_do_not_match()}</Field.Error>
-              {/if}
-            </Field.Field>
-          {:else}
-            <Alert.Root>
-              <ShieldAlert /><Alert.Title>{m.ui_security_warning()}</Alert.Title><Alert.Description>
-                {exportFormat === "zip"
-                  ? m.ui_zip_unencrypted_warning()
-                  : m.ui_this_export_contains_unencrypted_usernames_passwords_notes_and_payment_cards_do_()}
-              </Alert.Description>
-            </Alert.Root>
-          {/if}
-          <Separator />
-          <Button
-            variant={exportFormat === "encrypted_json" ? "default" : "destructive"}
-            class="w-full"
-            disabled={exporting ||
-              (exportFormat === "encrypted_json" &&
-                (!exportPassword || exportPassword !== exportPasswordConfirm))}
-            onclick={() => (exportConfirmOpen = true)}
-          >
-            {#if exporting}<Spinner data-icon="inline-start" />{:else}<Download
-                data-icon="inline-start"
-              />{/if}{m.ui_export_data()}
-          </Button>
-        </Field.Group>
-      </Card.Content>
-    </Card.Root>
+    <VaultExportCard
+      bind:exportFormat
+      bind:exportPassword
+      bind:exportPasswordConfirm
+      bind:exportConfirmOpen
+      {exporting}
+      onExport={() => void handleExport()}
+    />
   </div>
   <OrganizationTransferCard />
 </VaultPageShell>
-
-<AlertDialog.Root bind:open={exportConfirmOpen}>
-  <AlertDialog.Content>
-    <AlertDialog.Header>
-      <AlertDialog.Title>
-        {exportFormat === "encrypted_json"
-          ? m.ui_export_encrypted_vault()
-          : m.ui_export_unencrypted_vault()}
-      </AlertDialog.Title><AlertDialog.Description>
-        {exportFormat === "encrypted_json"
-          ? m.ui_you_will_need_the_password_you_just_set_to_restore_this_file_edgewarden_cannot_r()
-          : m.ui_anyone_with_this_unencrypted_file_can_read_its_passwords_store_it_securely_and_d()}
-      </AlertDialog.Description>
-    </AlertDialog.Header>
-    <AlertDialog.Footer>
-      <AlertDialog.Cancel>{m.login_cancel()}</AlertDialog.Cancel><AlertDialog.Action
-        class={exportFormat === "encrypted_json"
-          ? ""
-          : "bg-destructive text-destructive-foreground hover:bg-destructive/90"}
-        onclick={handleExport}
-      >
-        {m.ui_confirm_export()}
-      </AlertDialog.Action>
-    </AlertDialog.Footer>
-  </AlertDialog.Content>
-</AlertDialog.Root>

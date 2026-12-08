@@ -13,7 +13,12 @@
     importOrganizationJson,
   } from "#lib/services/organization-transfer.ts";
   import { inspectEncryptedVaultImport } from "#lib/services/vault-transfer.ts";
-  import { getOrganizationKey, getVaultOwnerKey, syncVaultData, vault } from "#lib/stores/vault.svelte.ts";
+  import {
+    getOrganizationKey,
+    getVaultOwnerKey,
+    syncVaultData,
+    vault,
+  } from "#lib/stores/vault.svelte.ts";
 
   const organizations = $derived(
     vault.organizations.filter(
@@ -76,7 +81,13 @@
     }
     operation = "importing";
     try {
-      const counts = await importOrganizationJson(org.id, await file.text(), importPassword, key, personalKey);
+      const counts = await importOrganizationJson(
+        org.id,
+        await file.text(),
+        importPassword,
+        key,
+        personalKey,
+      );
       notice = m.ui_organization_import_done({ ...counts, organization: org.name });
       files = undefined;
       importPassword = "";
@@ -137,7 +148,7 @@
       <Card.Title>{m.ui_organization_transfer_title()}</Card.Title>
       <Card.Description>{m.ui_organization_transfer_description()}</Card.Description>
     </Card.Header>
-    <Card.Content class="space-y-5">
+    <Card.Content class="flex flex-col gap-5">
       {#if error}
         <Alert.Root variant="destructive">
           <Alert.Description>{error}</Alert.Description>
@@ -162,9 +173,11 @@
             {selected.name}
           </Select.Trigger>
           <Select.Content>
-            {#each organizations as org (org.id)}
-              <Select.Item value={org.id}>{org.name}</Select.Item>
-            {/each}
+            <Select.Group>
+              {#each organizations as org (org.id)}
+                <Select.Item value={org.id}>{org.name}</Select.Item>
+              {/each}
+            </Select.Group>
           </Select.Content>
         </Select.Root>
       </Field.Field>

@@ -30,9 +30,9 @@
 <Card.Root>
   <Card.Header class="flex-row items-start justify-between">
     <div>
-      <Card.Title>{m.ui_backup_configuration()}</Card.Title><Card.Description
-        >{m.ui_configure_a_native_r2_webdav_or_s3_backup_destination()}</Card.Description
-      >
+      <Card.Title>{m.ui_backup_configuration()}</Card.Title><Card.Description>
+        {m.ui_configure_a_native_r2_webdav_or_s3_backup_destination()}
+      </Card.Description>
     </div>
     <Card.Action class="flex gap-2">
       <Button
@@ -40,17 +40,17 @@
         size="sm"
         onclick={onDelete}
         disabled={saving}
-        class="text-red-500 hover:text-red-600"
+        class="text-destructive hover:text-destructive"
       >
-        <Trash2 data-icon="inline-start" />{m.ui_delete_destination()}</Button
-      >
+        <Trash2 data-icon="inline-start" />{m.ui_delete_destination()}
+      </Button>
       <Button size="sm" onclick={onSave} disabled={saving}>
         {#if saving}
           <Spinner data-icon="inline-start" />
         {:else}
           <Save data-icon="inline-start" />
-        {/if}{m.ui_save_changes_2()}</Button
-      >
+        {/if}{m.ui_save_changes_2()}
+      </Button>
     </Card.Action>
   </Card.Header>
   <Card.Content class="flex flex-col gap-6">
@@ -70,25 +70,26 @@
           type="single"
           value={form.type}
           onValueChange={(value) => (form.type = value as typeof form.type)}
-          ><Select.Trigger class="w-full"
-            >{form.type === "r2"
+        >
+          <Select.Trigger class="w-full">
+            {form.type === "r2"
               ? "Cloudflare R2"
               : form.type === "webdav"
                 ? m.ui_webdav()
-                : m.ui_s3_compatible()}</Select.Trigger
-          ><Select.Content
-            ><Select.Group
-              ><Select.Item value="r2">Cloudflare R2</Select.Item><Select.Item value="webdav"
-                >{m.ui_webdav()}</Select.Item
-              ><Select.Item value="s3">{m.ui_s3_compatible()}</Select.Item></Select.Group
-            ></Select.Content
-          ></Select.Root
-        >
+                : m.ui_s3_compatible()}
+          </Select.Trigger><Select.Content>
+            <Select.Group>
+              <Select.Item value="r2">Cloudflare R2</Select.Item><Select.Item value="webdav">
+                {m.ui_webdav()}
+              </Select.Item><Select.Item value="s3">{m.ui_s3_compatible()}</Select.Item>
+            </Select.Group>
+          </Select.Content>
+        </Select.Root>
       </Field.Field>
       <Field.Field class="md:col-span-2" orientation="horizontal">
         <Checkbox id="attachments" bind:checked={form.includeAttachments} />
-        <Field.Label for="attachments" class="flex items-center gap-1.5"
-          >{m.ui_include_attachments_and_file_sends_files_in_kv_r2()}<Info
+        <Field.Label for="attachments" class="flex items-center gap-1.5">
+          {m.ui_include_attachments_and_file_sends_files_in_kv_r2()}<Info
             class="size-3.5 text-muted-foreground"
             title={m.ui_include_binary_attachment_and_send_files_in_the_zip_otherwise_file_sends_are_omi()}
           />
@@ -102,9 +103,9 @@
       <Alert.Root>
         <Info />
         <Alert.Title>{m.ui_use_the_worker_s_native_r2_storage()}</Alert.Title>
-        <Alert.Description
-          >{m.ui_backups_are_stored_under_backups_in_attachments_r2_with_no_extra_credentials_thi()}</Alert.Description
-        >
+        <Alert.Description>
+          {m.ui_backups_are_stored_under_backups_in_attachments_r2_with_no_extra_credentials_thi()}
+        </Alert.Description>
       </Alert.Root>
     {:else if form.type === "webdav"}
       <Field.FieldSet>
@@ -162,8 +163,8 @@
               placeholder="https://s3.us-east-1.amazonaws.com"
             />
           </Field.Field>
-          <Field.Field
-            ><Field.Label for="s3-bucket">{m.ui_bucket()}</Field.Label>
+          <Field.Field>
+            <Field.Label for="s3-bucket">{m.ui_bucket()}</Field.Label>
             <Input
               id="s3-bucket"
               type="text"
@@ -171,12 +172,12 @@
               placeholder="my-edgewarden-backups"
             />
           </Field.Field>
-          <Field.Field
-            ><Field.Label for="s3-region">{m.ui_region_2()}</Field.Label>
+          <Field.Field>
+            <Field.Label for="s3-region">{m.ui_region_2()}</Field.Label>
             <Input id="s3-region" type="text" bind:value={form.s3Region} placeholder="auto" />
           </Field.Field>
-          <Field.Field
-            ><Field.Label for="s3-access-key">Access Key ID</Field.Label>
+          <Field.Field>
+            <Field.Label for="s3-access-key">Access Key ID</Field.Label>
             <Input
               id="s3-access-key"
               type="text"
@@ -184,8 +185,8 @@
               placeholder="Access Key ID"
             />
           </Field.Field>
-          <Field.Field
-            ><Field.Label for="s3-secret-key">Secret Access Key</Field.Label>
+          <Field.Field>
+            <Field.Label for="s3-secret-key">Secret Access Key</Field.Label>
             <Input
               id="s3-secret-key"
               type="password"
@@ -193,27 +194,30 @@
               placeholder="Secret Access Key"
             />
           </Field.Field>
-          <Field.Field
-            ><Field.Label>{m.ui_addressing_style()}</Field.Label><Select.Root
+          <Field.Field>
+            <Field.Label>{m.ui_addressing_style()}</Field.Label><Select.Root
               type="single"
               value={form.s3AddressingStyle}
               onValueChange={(value) =>
                 (form.s3AddressingStyle = value as typeof form.s3AddressingStyle)}
-              ><Select.Trigger class="w-full"
-                >{form.s3AddressingStyle === "path-style"
+            >
+              <Select.Trigger class="w-full">
+                {form.s3AddressingStyle === "path-style"
                   ? m.ui_path_style()
-                  : m.ui_virtual_hosted_style()}</Select.Trigger
-              ><Select.Content
-                ><Select.Group
-                  ><Select.Item value="path-style">{m.ui_path_style()}</Select.Item><Select.Item
-                    value="virtual-hosted-style">{m.ui_virtual_hosted_style()}</Select.Item
-                  ></Select.Group
-                ></Select.Content
-              ></Select.Root
-            ></Field.Field
-          >
-          <Field.Field
-            ><Field.Label for="s3-path">{m.ui_backup_root_directory()}</Field.Label>
+                  : m.ui_virtual_hosted_style()}
+              </Select.Trigger><Select.Content>
+                <Select.Group>
+                  <Select.Item value="path-style">{m.ui_path_style()}</Select.Item><Select.Item
+                    value="virtual-hosted-style"
+                  >
+                    {m.ui_virtual_hosted_style()}
+                  </Select.Item>
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+          </Field.Field>
+          <Field.Field>
+            <Field.Label for="s3-path">{m.ui_backup_root_directory()}</Field.Label>
             <Input id="s3-path" type="text" bind:value={form.s3RootPath} placeholder="edgewarden" />
           </Field.Field>
         </Field.FieldGroup>
@@ -226,9 +230,9 @@
       <Field.FieldGroup class="grid grid-cols-1 md:grid-cols-3">
         <Field.Field class="md:col-span-3" orientation="horizontal">
           <Checkbox id="schedEnabled" bind:checked={form.scheduleEnabled} />
-          <Field.Label for="schedEnabled"
-            >{m.ui_enable_scheduled_backups_for_this_destination()}</Field.Label
-          >
+          <Field.Label for="schedEnabled">
+            {m.ui_enable_scheduled_backups_for_this_destination()}
+          </Field.Label>
         </Field.Field>
 
         <Field.Field data-disabled={!form.scheduleEnabled}>
@@ -243,23 +247,26 @@
           />
         </Field.Field>
 
-        <Field.Field data-disabled={!form.scheduleEnabled}
-          ><Field.Label>{m.ui_first_backup_hour_of_the_day()}</Field.Label><Select.Root
+        <Field.Field data-disabled={!form.scheduleEnabled}>
+          <Field.Label>{m.ui_first_backup_hour_of_the_day()}</Field.Label><Select.Root
             type="single"
             value={form.scheduleStartTime}
             disabled={!form.scheduleEnabled}
             onValueChange={(value) => (form.scheduleStartTime = value)}
-            ><Select.Trigger class="w-full">{form.scheduleStartTime}</Select.Trigger><Select.Content
-              ><Select.Group
-                >{#each Array.from({ length: 24 }, (_, hour) => `${String(hour).padStart(2, "0")}:00`) as hour}<Select.Item
-                    value={hour}>{hour}</Select.Item
-                  >{/each}</Select.Group
-              ></Select.Content
-            ></Select.Root
-          ><Field.Description
-            >{m.ui_tasks_are_checked_hourly_and_run_within_the_selected_hour_not_at_an_exact_minute()}</Field.Description
-          ></Field.Field
-        >
+          >
+            <Select.Trigger class="w-full">{form.scheduleStartTime}</Select.Trigger><Select.Content>
+              <Select.Group>
+                {#each Array.from({ length: 24 }, (_, hour) => `${String(hour).padStart(2, "0")}:00`) as hour}<Select.Item
+                    value={hour}
+                  >
+                    {hour}
+                  </Select.Item>{/each}
+              </Select.Group>
+            </Select.Content>
+          </Select.Root><Field.Description>
+            {m.ui_tasks_are_checked_hourly_and_run_within_the_selected_hour_not_at_an_exact_minute()}
+          </Field.Description>
+        </Field.Field>
 
         <Field.Field data-disabled={!form.scheduleEnabled}>
           <Field.Label for="schedule-retention">{m.ui_maximum_backup_files_to_keep()}</Field.Label>

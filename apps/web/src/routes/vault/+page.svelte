@@ -32,6 +32,7 @@
   import { createVaultBulkManager } from "#lib/services/vault-bulk-manager.svelte.ts";
   import { createVaultItemManager } from "#lib/services/vault-item-manager.svelte.ts";
   import { syncVaultData, vault } from "#lib/stores/vault.svelte.ts";
+  import { cn } from "#lib/utils.ts";
 
   // UI state
   let searchQuery = $state("");
@@ -90,12 +91,23 @@
   async function confirmItems(items: VaultCipher[]) {
     if (!vault.isUnlocked || items.length === 0 || repromptResult) return false;
     if (!items.some((item) => item.reprompt !== 0)) return true;
-    const confirmed = await new Promise<boolean>((resolve) => { repromptResult = resolve; });
-    return confirmed && vault.isUnlocked && items.every((item) => {
-      const current = vault.ciphers.find((cipher) => cipher.id === item.id);
-      return current && current.revisionDate === item.revisionDate && current.reprompt === item.reprompt &&
-        current.hidePasswords === item.hidePasswords && current.readOnly === item.readOnly;
+    const confirmed = await new Promise<boolean>((resolve) => {
+      repromptResult = resolve;
     });
+    return (
+      confirmed &&
+      vault.isUnlocked &&
+      items.every((item) => {
+        const current = vault.ciphers.find((cipher) => cipher.id === item.id);
+        return (
+          current &&
+          current.revisionDate === item.revisionDate &&
+          current.reprompt === item.reprompt &&
+          current.hidePasswords === item.hidePasswords &&
+          current.readOnly === item.readOnly
+        );
+      })
+    );
   }
 
   async function openItem(item: VaultCipher) {
@@ -107,14 +119,16 @@
 
   async function withSelectedItem(action: () => void | Promise<void>) {
     const item = itemState.selected;
-    if (item && await confirmItems([item]) && itemState.selected?.id === item.id)
-      await action();
+    if (item && (await confirmItems([item])) && itemState.selected?.id === item.id) await action();
   }
 
   async function withBulkItems(action: () => void | Promise<void>) {
     const ids = bulkManager.selectedIdList;
-    if (await confirmItems(vault.ciphers.filter((item) => ids.includes(item.id))) &&
-      bulkManager.selectedIdList === ids) await action();
+    if (
+      (await confirmItems(vault.ciphers.filter((item) => ids.includes(item.id)))) &&
+      bulkManager.selectedIdList === ids
+    )
+      await action();
   }
 
   $effect(() => {
@@ -152,7 +166,8 @@
       return;
     }
     const permissionsChanged =
-      !latest || latest.readOnly !== selected.readOnly ||
+      !latest ||
+      latest.readOnly !== selected.readOnly ||
       latest.hidePasswords !== selected.hidePasswords;
     if (permissionsChanged && itemState.isEditing) itemManager.cancelEdit();
     if ((!itemState.isEditing || permissionsChanged) && latest !== selected)
@@ -258,7 +273,7 @@
     onMergeDuplicateFolders={mergeDuplicateFolders}
   />
 
-  <div class="flex min-w-0 flex-1 {mobileDetailOpen ? 'hidden md:flex' : 'flex'}">
+  <div class={cn("min-w-0 flex-1", mobileDetailOpen ? "hidden md:flex" : "flex")}>
     <VaultItemList
       items={filteredItems}
       isSyncing={vault.isSyncing}
@@ -311,9 +326,12 @@
     onEdit={() => withSelectedItem(itemManager.startEdit)}
     onCloneToPersonal={() => withSelectedItem(itemManager.cloneToPersonal)}
     onAttachmentUpload={attachmentManager.upload}
-    onAttachmentDownload={(attachment) => withSelectedItem(() => attachmentManager.download(attachment))}
-    onAttachmentUpgrade={(attachment) => withSelectedItem(() => attachmentManager.upgrade(attachment))}
-    onAttachmentDelete={(attachment) => withSelectedItem(() => attachmentManager.requestDelete(attachment))}
+    onAttachmentDownload={(attachment) =>
+      withSelectedItem(() => attachmentManager.download(attachment))}
+    onAttachmentUpgrade={(attachment) =>
+      withSelectedItem(() => attachmentManager.upgrade(attachment))}
+    onAttachmentDelete={(attachment) =>
+      withSelectedItem(() => attachmentManager.requestDelete(attachment))}
   />
 </div>
 
@@ -348,16 +366,18 @@
     if (!open) pendingConfirmation = null;
   }}
 >
-  <AlertDialog.Content
-    ><AlertDialog.Header
-      ><AlertDialog.Title>{m.ui_confirm_action()}</AlertDialog.Title><AlertDialog.Description
-        >{pendingConfirmationText()}</AlertDialog.Description
-      ></AlertDialog.Header
-    ><AlertDialog.Footer
-      ><AlertDialog.Cancel>{m.login_cancel()}</AlertDialog.Cancel><AlertDialog.Action
+  <AlertDialog.Content>
+    <AlertDialog.Header>
+      <AlertDialog.Title>{m.ui_confirm_action()}</AlertDialog.Title><AlertDialog.Description>
+        {pendingConfirmationText()}
+      </AlertDialog.Description>
+    </AlertDialog.Header><AlertDialog.Footer>
+      <AlertDialog.Cancel>{m.login_cancel()}</AlertDialog.Cancel><AlertDialog.Action
         class="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-        onclick={confirmPendingAction}>{m.ui_confirm()}</AlertDialog.Action
-      ></AlertDialog.Footer
-    ></AlertDialog.Content
-  >
+        onclick={confirmPendingAction}
+      >
+        {m.ui_confirm()}
+      </AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
 </AlertDialog.Root>

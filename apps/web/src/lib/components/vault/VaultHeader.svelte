@@ -49,8 +49,10 @@
       size="icon"
       class="md:hidden"
       onclick={onOpenNavigation}
-      aria-label={m.vault_open_navigation()}><Menu /></Button
+      aria-label={m.vault_open_navigation()}
     >
+      <Menu />
+    </Button>
     <div
       class="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground"
     >
@@ -58,13 +60,15 @@
     </div>
     <div class="min-w-0">
       <span class="hidden text-lg font-bold sm:block">Edgewarden</span><span
-        class="block max-w-32 truncate text-xs text-muted-foreground sm:hidden">{syncStatus}</span
+        class="block max-w-32 truncate text-xs text-muted-foreground sm:hidden"
       >
+        {syncStatus}
+      </span>
     </div>
     {#if vault.isOffline}
-      <Badge class="hidden md:inline-flex" variant="secondary"
-        ><WifiOff data-icon="inline-start" />{m.vault_offline_cache()}</Badge
-      >
+      <Badge class="hidden md:inline-flex" variant="secondary">
+        <WifiOff data-icon="inline-start" />{m.vault_offline_cache()}
+      </Badge>
     {:else}
       <Badge class="hidden md:inline-flex">{m.vault_zero_knowledge_protected()}</Badge>
     {/if}
@@ -77,8 +81,9 @@
       onclick={() => syncVaultData()}
       disabled={vault.isSyncing}
       aria-label={m.vault_sync()}
-      >{#if vault.isSyncing}<Spinner />{:else}<RefreshCw />{/if}</Button
     >
+      {#if vault.isSyncing}<Spinner />{:else}<RefreshCw />{/if}
+    </Button>
     <LanguageSwitcher /><ThemeToggle />
     <Button
       variant="ghost"
@@ -86,8 +91,9 @@
       onclick={onLogout}
       class="hidden text-muted-foreground sm:inline-flex"
       aria-label={m.vault_lock_and_logout()}
-      ><LogOut /><span>{m.vault_lock_and_logout()}</span></Button
     >
+      <LogOut data-icon="inline-start" /><span>{m.vault_lock_and_logout()}</span>
+    </Button>
     <DropdownMenu.Root>
       <DropdownMenu.Trigger>
         {#snippet child({ props })}<Button
@@ -95,17 +101,19 @@
             variant="ghost"
             size="icon"
             class="sm:hidden"
-            aria-label={m.vault_more_actions()}><MoreVertical /></Button
-          >{/snippet}
+            aria-label={m.vault_more_actions()}
+          >
+            <MoreVertical />
+          </Button>{/snippet}
       </DropdownMenu.Trigger>
       <DropdownMenu.Content align="end">
         <DropdownMenu.Group>
-          <DropdownMenu.Item onclick={() => syncVaultData()} disabled={vault.isSyncing}
-            ><RefreshCw />{m.vault_sync_now()}</DropdownMenu.Item
-          >
-          <DropdownMenu.Item onclick={onLogout} variant="destructive"
-            ><LogOut />{m.vault_lock_and_logout()}</DropdownMenu.Item
-          >
+          <DropdownMenu.Item onclick={() => syncVaultData()} disabled={vault.isSyncing}>
+            <RefreshCw />{m.vault_sync_now()}
+          </DropdownMenu.Item>
+          <DropdownMenu.Item onclick={onLogout} variant="destructive">
+            <LogOut />{m.vault_lock_and_logout()}
+          </DropdownMenu.Item>
         </DropdownMenu.Group>
       </DropdownMenu.Content>
     </DropdownMenu.Root>

@@ -118,8 +118,7 @@
       } else if (caught instanceof SendEmailChallenge) {
         passwordRequired = false;
         emailStage = caught.requiresCode ? "code" : "email";
-        if (emailCredentials?.otp)
-          error = m.ui_send_invalid_verification_code();
+        if (emailCredentials?.otp) error = m.ui_send_invalid_verification_code();
       } else {
         passwordRequired = false;
         error =
@@ -206,19 +205,19 @@
     </Card.Header>
     <Card.Content class="flex flex-col gap-6">
       {#if loading && !emailStage}
-        <Empty.Root
-          ><Empty.Media variant="icon"><Spinner /></Empty.Media><Empty.Header
-            ><Empty.Title>{m.ui_preparing_to_decrypt()}</Empty.Title><Empty.Description
-              >{m.ui_retrieving_and_decrypting_the_shared_content()}</Empty.Description
-            ></Empty.Header
-          ></Empty.Root
-        >
+        <Empty.Root>
+          <Empty.Media variant="icon"><Spinner /></Empty.Media><Empty.Header>
+            <Empty.Title>{m.ui_preparing_to_decrypt()}</Empty.Title><Empty.Description>
+              {m.ui_retrieving_and_decrypting_the_shared_content()}
+            </Empty.Description>
+          </Empty.Header>
+        </Empty.Root>
       {:else if error && !passwordRequired && !emailStage}
-        <Alert.Root variant="destructive"
-          ><ShieldAlert /><Alert.Title>{m.ui_unable_to_open_send()}</Alert.Title><Alert.Description
-            >{error}</Alert.Description
-          ></Alert.Root
-        >
+        <Alert.Root variant="destructive">
+          <ShieldAlert /><Alert.Title>{m.ui_unable_to_open_send()}</Alert.Title><Alert.Description>
+            {error}
+          </Alert.Description>
+        </Alert.Root>
       {:else if emailStage}
         <form
           onsubmit={(event) => {
@@ -232,12 +231,29 @@
           <Field.Group>
             <Field.Field>
               <Field.Label for="recipient-email">{m.login_email()}</Field.Label>
-              <Input id="recipient-email" type="email" autocomplete="email" bind:value={recipientEmail} required disabled={loading || emailStage === "code"} />
+              <Input
+                id="recipient-email"
+                type="email"
+                autocomplete="email"
+                bind:value={recipientEmail}
+                required
+                disabled={loading || emailStage === "code"}
+              />
             </Field.Field>
             {#if emailStage === "code"}
               <Field.Field>
                 <Field.Label for="recipient-code">{m.ui_send_verification_code()}</Field.Label>
-                <Input id="recipient-code" inputmode="numeric" pattern="[0-9]{6}" maxlength={6} autocomplete="one-time-code" bind:value={recipientCode} required disabled={loading} aria-invalid={!!error} />
+                <Input
+                  id="recipient-code"
+                  inputmode="numeric"
+                  pattern="[0-9]{6}"
+                  maxlength={6}
+                  autocomplete="one-time-code"
+                  bind:value={recipientCode}
+                  required
+                  disabled={loading}
+                  aria-invalid={!!error}
+                />
                 <Field.Description>{m.ui_send_check_email_for_code()}</Field.Description>
               </Field.Field>
             {/if}
@@ -252,15 +268,31 @@
             </Button>
             {#if emailStage === "code"}
               <div class="flex flex-wrap justify-between gap-2">
-                <Button variant="ghost" size="sm" type="button" disabled={loading} onclick={() => {
-                  emailStage = "email";
-                  error = "";
-                  recipientCode = "";
-                }}>{m.ui_send_change_recipient_email()}</Button>
-                <Button variant="ghost" size="sm" type="button" disabled={loading} onclick={() => {
-                  recipientCode = "";
-                  loadPublicSend({ email: recipientEmail });
-                }}>{m.ui_send_resend_code()}</Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  disabled={loading}
+                  onclick={() => {
+                    emailStage = "email";
+                    error = "";
+                    recipientCode = "";
+                  }}
+                >
+                  {m.ui_send_change_recipient_email()}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  disabled={loading}
+                  onclick={() => {
+                    recipientCode = "";
+                    loadPublicSend({ email: recipientEmail });
+                  }}
+                >
+                  {m.ui_send_resend_code()}
+                </Button>
               </div>
             {/if}
           </Field.Group>
@@ -273,17 +305,18 @@
           }}
         >
           <Field.Group>
-            <Alert.Root
-              ><Lock /><Alert.Title>{m.ui_this_send_is_password_protected()}</Alert.Title
-              ><Alert.Description
-                >{m.ui_enter_the_access_password_provided_by_the_sender_to_continue()}</Alert.Description
-              ></Alert.Root
-            >
+            <Alert.Root>
+              <Lock /><Alert.Title>
+                {m.ui_this_send_is_password_protected()}
+              </Alert.Title><Alert.Description>
+                {m.ui_enter_the_access_password_provided_by_the_sender_to_continue()}
+              </Alert.Description>
+            </Alert.Root>
 
             {#if error}
-              <Alert.Root variant="destructive"
-                ><ShieldAlert /><Alert.Description>{error}</Alert.Description></Alert.Root
-              >
+              <Alert.Root variant="destructive">
+                <ShieldAlert /><Alert.Description>{error}</Alert.Description>
+              </Alert.Root>
             {/if}
 
             <Field.Field>
@@ -310,19 +343,20 @@
               </div>
             </Field.Field>
 
-            <Button type="submit" class="w-full font-semibold"
-              >{m.ui_verify_password_and_unlock()}</Button
-            >
+            <Button type="submit" class="w-full font-semibold">
+              {m.ui_verify_password_and_unlock()}
+            </Button>
           </Field.Group>
         </form>
       {:else if sendData}
         <div class="flex flex-col gap-4">
-          <Alert.Root
-            ><LockOpen /><Alert.Title>{m.ui_decrypted_successfully()}</Alert.Title
-            ><Alert.Description
-              >{m.ui_the_key_stays_in_your_browser_s_memory_access_is_subject_to_the_sender_s_limits_()}</Alert.Description
-            ></Alert.Root
-          >
+          <Alert.Root>
+            <LockOpen /><Alert.Title>
+              {m.ui_decrypted_successfully()}
+            </Alert.Title><Alert.Description>
+              {m.ui_the_key_stays_in_your_browser_s_memory_access_is_subject_to_the_sender_s_limits_()}
+            </Alert.Description>
+          </Alert.Root>
 
           {#if sendData.type === 0}
             <!-- Text Send payload -->
@@ -336,8 +370,8 @@
                   class="h-7 text-xs gap-1"
                 >
                   {#if copied}
-                    <Check class="size-3 text-green-500" />{m.ui_copied()}{:else}
-                    <Copy class="size-3" />{m.ui_copy_text()}{/if}
+                    <Check data-icon="inline-start" class="text-success" />{m.ui_copied()}{:else}
+                    <Copy data-icon="inline-start" />{m.ui_copy_text()}{/if}
                 </Button>
               </div>
               <pre
