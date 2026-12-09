@@ -37,10 +37,10 @@
       widthClass,
     )}
   >
-    <header class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+    <header class="flex flex-col gap-3 border-b pb-4 sm:flex-row sm:items-center sm:justify-between">
       <div class="min-w-0">
-        <h1 class="text-xl font-semibold sm:text-2xl">{title}</h1>
-        <p class="text-sm text-muted-foreground">{description}</p>
+        <h1 class="text-xl font-semibold tracking-tight sm:text-2xl">{title}</h1>
+        <p class="mt-0.5 text-sm text-muted-foreground">{description}</p>
       </div>
       {#if actions}<div class="flex shrink-0 items-center gap-2">{@render actions()}</div>{/if}
     </header>

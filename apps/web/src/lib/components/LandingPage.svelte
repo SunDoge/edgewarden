@@ -16,10 +16,15 @@
   <meta name="description" content={m.landing_description()} />
 </svelte:head>
 
-<div class="min-h-screen bg-background text-foreground">
+<div class="ew-ambient-bg min-h-screen bg-background text-foreground">
   <header class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-6">
-    <a href="/" class="inline-flex items-center gap-2 font-semibold">
-      <ShieldCheck class="size-6" aria-hidden="true" />Edgewarden
+    <a href="/" class="inline-flex items-center gap-2.5 font-semibold tracking-tight">
+      <span
+        class="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm shadow-primary/25"
+      >
+        <ShieldCheck class="size-4" aria-hidden="true" />
+      </span>
+      Edgewarden
     </a>
     <nav aria-label={m.nav_label()} class="flex items-center gap-1">
       <LanguageSwitcher />
@@ -62,13 +67,19 @@
       </div>
 
       <!-- A labeled, non-interactive sample, never a preview of the user's vault. -->
-      <figure class="min-w-0 rounded-xl border bg-muted/20 p-6 sm:p-8">
+      <figure
+        class="min-w-0 rounded-2xl border bg-card/90 p-6 shadow-xl shadow-primary/5 backdrop-blur-sm sm:p-8"
+      >
         <figcaption class="mb-6 flex flex-wrap items-center justify-between gap-3">
-          <span class="font-medium">{m.landing_sample()}</span>
+          <span class="font-semibold tracking-tight">{m.landing_sample()}</span>
           <Badge variant="secondary">{m.landing_sample_badge()}</Badge>
         </figcaption>
-        <div class="flex items-center gap-3 py-4">
-          <KeyRound class="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <div class="flex items-center gap-3.5 py-4">
+          <span
+            class="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"
+          >
+            <KeyRound class="size-4" aria-hidden="true" />
+          </span>
           <div class="min-w-0 flex-1">
             <p class="font-medium">GitHub</p>
             <p class="truncate text-sm text-muted-foreground">demo@example.com</p>
@@ -78,8 +89,12 @@
           >
         </div>
         <Separator />
-        <div class="flex items-center gap-3 py-4">
-          <KeyRound class="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <div class="flex items-center gap-3.5 py-4">
+          <span
+            class="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"
+          >
+            <KeyRound class="size-4" aria-hidden="true" />
+          </span>
           <div class="min-w-0 flex-1">
             <p class="font-medium">Cloudflare</p>
             <p class="truncate text-sm text-muted-foreground">demo@example.com</p>
@@ -94,20 +109,26 @@
     </section>
 
     <Separator />
-    <section aria-label={m.landing_features()} class="grid gap-10 py-12 md:grid-cols-3">
-      <div class="flex flex-col gap-3">
-        <ShieldCheck class="size-5" aria-hidden="true" />
-        <h2 class="font-semibold">{m.landing_encryption()}</h2>
+    <section aria-label={m.landing_features()} class="grid gap-6 py-12 md:grid-cols-3">
+      <div class="flex flex-col gap-3 rounded-2xl border bg-card/70 p-6 shadow-xs">
+        <span class="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
+          <ShieldCheck class="size-5" aria-hidden="true" />
+        </span>
+        <h2 class="font-semibold tracking-tight">{m.landing_encryption()}</h2>
         <p class="text-sm leading-relaxed text-muted-foreground">{m.landing_encryption_text()}</p>
       </div>
-      <div class="flex flex-col gap-3">
-        <Smartphone class="size-5" aria-hidden="true" />
-        <h2 class="font-semibold">{m.landing_clients()}</h2>
+      <div class="flex flex-col gap-3 rounded-2xl border bg-card/70 p-6 shadow-xs">
+        <span class="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
+          <Smartphone class="size-5" aria-hidden="true" />
+        </span>
+        <h2 class="font-semibold tracking-tight">{m.landing_clients()}</h2>
         <p class="text-sm leading-relaxed text-muted-foreground">{m.landing_clients_text()}</p>
       </div>
-      <div class="flex flex-col gap-3">
-        <Cloud class="size-5" aria-hidden="true" />
-        <h2 class="font-semibold">{m.landing_hosting()}</h2>
+      <div class="flex flex-col gap-3 rounded-2xl border bg-card/70 p-6 shadow-xs">
+        <span class="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary">
+          <Cloud class="size-5" aria-hidden="true" />
+        </span>
+        <h2 class="font-semibold tracking-tight">{m.landing_hosting()}</h2>
         <p class="text-sm leading-relaxed text-muted-foreground">{m.landing_hosting_text()}</p>
       </div>
     </section>

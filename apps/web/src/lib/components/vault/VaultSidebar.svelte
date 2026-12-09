@@ -101,32 +101,44 @@
   }
 </script>
 
-<aside class="flex h-full w-60 shrink-0 flex-col overflow-y-auto border-r bg-background p-3.5">
-  <Button class="mb-5 w-full" onclick={onCreate}>
+<aside
+  class="flex h-full w-60 shrink-0 flex-col overflow-y-auto border-r border-sidebar-border bg-sidebar/60 p-3.5"
+>
+  <Button class="mb-5 w-full shadow-xs" onclick={onCreate}>
     <Plus data-icon="inline-start" />{m.ui_new_item()}
   </Button>
 
-  <nav class="flex flex-col gap-1.5" aria-label={m.ui_vault_navigation()}>
+  <nav class="flex flex-col gap-1" aria-label={m.ui_vault_navigation()}>
     <p class="mb-2 px-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
       {m.ui_filter_by_type()}
     </p>
     {#each filters as item (item.id)}
       <Button
-        variant={activeCategory === item.id && !activeFolder ? "secondary" : "ghost"}
-        class="w-full justify-start"
+        variant="ghost"
+        class={cn(
+          "w-full justify-start",
+          activeCategory === item.id && !activeFolder
+            ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+            : "text-foreground/80 hover:bg-sidebar-accent/60 hover:text-foreground",
+        )}
         onclick={() => selectCategory(item.id)}
       >
         <item.icon data-icon="inline-start" />
         <span>{item.label}</span>
-        <Badge variant="secondary" class="ml-auto">{item.count}</Badge>
+        <Badge variant="secondary" class="ml-auto tabular-nums">{item.count}</Badge>
       </Button>
     {/each}
 
     <Separator class="my-2" />
     {#each cipherTypes as item (item.id)}
       <Button
-        variant={activeCategory === item.id ? "secondary" : "ghost"}
-        class="w-full justify-start"
+        variant="ghost"
+        class={cn(
+          "w-full justify-start",
+          activeCategory === item.id
+            ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+            : "text-foreground/80 hover:bg-sidebar-accent/60 hover:text-foreground",
+        )}
         onclick={() => selectCategory(item.id)}
       >
         <item.icon data-icon="inline-start" />

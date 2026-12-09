@@ -34,7 +34,7 @@
 
 <svelte:head>
   <link rel="icon" href="/edgewarden-icon.svg" type="image/svg+xml" />
-  <meta name="theme-color" content="#0f172a" />
+  <meta name="theme-color" content="#3b5bdb" />
 </svelte:head>
 {@render children()}
 <DemoNotice />

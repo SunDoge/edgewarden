@@ -268,8 +268,8 @@
             /><Button
               variant="ghost"
               class={cn(
-                "h-auto w-full justify-start gap-3.5 rounded-none border-l-2 border-transparent p-4 text-left",
-                selectedItem?.id === item.id && "border-primary bg-muted/60",
+                "h-auto w-full justify-start gap-3.5 rounded-none border-l-2 border-transparent p-4 text-left hover:bg-accent/40",
+                selectedItem?.id === item.id && "border-primary bg-accent/70",
               )}
               onclick={() => onSelectItem(item)}
             >

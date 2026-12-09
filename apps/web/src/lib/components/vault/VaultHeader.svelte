@@ -16,6 +16,7 @@
   import { formatTime } from "#lib/i18n/format.ts";
   import { m } from "#lib/paraglide/messages.js";
   import { syncVaultData, vault } from "#lib/stores/vault.svelte.ts";
+  import { cn } from "#lib/utils.ts";
   import LanguageSwitcher from "#lib/components/LanguageSwitcher.svelte";
   import ThemeToggle from "#lib/components/theme-toggle.svelte";
 
@@ -41,7 +42,7 @@
 </script>
 
 <header
-  class="flex h-14 shrink-0 items-center justify-between border-b border-border bg-background px-2 sm:px-4 md:px-6"
+  class="flex h-14 shrink-0 items-center justify-between border-b border-border bg-card/85 px-2 backdrop-blur-md sm:px-4 md:px-6"
 >
   <div class="flex items-center gap-2.5">
     <Button
@@ -54,12 +55,12 @@
       <Menu />
     </Button>
     <div
-      class="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground"
+      class="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm shadow-primary/25"
     >
       <ShieldCheck class="size-5" />
     </div>
     <div class="min-w-0">
-      <span class="hidden text-lg font-bold sm:block">Edgewarden</span><span
+      <span class="hidden text-lg font-bold tracking-tight sm:block">Edgewarden</span><span
         class="block max-w-32 truncate text-xs text-muted-foreground sm:hidden"
       >
         {syncStatus}
@@ -70,11 +71,26 @@
         <WifiOff data-icon="inline-start" />{m.vault_offline_cache()}
       </Badge>
     {:else}
-      <Badge class="hidden md:inline-flex">{m.vault_zero_knowledge_protected()}</Badge>
+      <Badge class="hidden md:inline-flex" variant="secondary"
+        >{m.vault_zero_knowledge_protected()}</Badge
+      >
     {/if}
   </div>
   <div class="flex items-center gap-2">
-    <span class="hidden text-xs text-muted-foreground sm:block">{syncStatus}</span>
+    <span class="hidden items-center gap-1.5 text-xs text-muted-foreground sm:inline-flex">
+      <span
+        class={cn(
+          "size-2 shrink-0 rounded-full",
+          vault.status === "error"
+            ? "bg-destructive"
+            : vault.isOffline
+              ? "bg-warning"
+              : "bg-success",
+        )}
+        aria-hidden="true"
+      ></span>
+      <span>{syncStatus}</span>
+    </span>
     <Button
       variant="ghost"
       size="sm"
