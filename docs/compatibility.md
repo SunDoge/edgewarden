@@ -335,7 +335,9 @@ both its dates and that the owner can reschedule deletion and clear expiration.
 Finally, it downloads a password-protected JSON export and imports it into a
 V2 account, where the saved item must still generate a TOTP code. A fresh
 navigation restores the Edgewarden Web session using its HttpOnly cookie and
-checks that the refresh token stays in the cookie. Use
+checks that the refresh token stays in the cookie. The locked browser requests
+device approval using that session. The other browser verifies the same
+phrase and approves, and the locked browser then decrypts an existing item. Use
 `--web-vault-v2` to run the same checks on a V2 source and V1 recipient.
 
 The V1 run also shares a personal note with a legacy attachment from the Web

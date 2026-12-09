@@ -65,7 +65,9 @@
       }
       await respondToAuthRequestApi(request.id, approved, key);
       requests = requests.filter((item) => item.id !== request.id);
-      onMessage(approved ? m.ui_device_login_approved() : m.ui_device_login_denied());
+      onMessage(request.purpose === "unlock"
+        ? approved ? m.unlock_device_approved() : m.unlock_device_declined()
+        : approved ? m.ui_device_login_approved() : m.ui_device_login_denied());
     } catch (error) {
       onError(error);
     } finally {
@@ -107,7 +109,9 @@
         class="flex flex-col gap-3 rounded-md border p-3 md:flex-row md:items-center md:justify-between"
       >
         <div class="min-w-0">
-          <div class="font-medium">{request.requestDeviceType}</div>
+          <div class="font-medium">
+            {request.purpose === "unlock" ? m.unlock_device_request() : request.requestDeviceType}
+          </div>
           <div class="truncate text-xs text-muted-foreground">
             {request.requestDeviceIdentifier}
           </div>

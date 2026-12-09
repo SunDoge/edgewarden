@@ -335,7 +335,10 @@ function assertVaultGeneration(generation: number): void {
   if (generation !== vaultGeneration) throw new Error("Vault session changed");
 }
 
-async function performVaultSync(generation: number): Promise<void> {
+async function performVaultSync(
+  generation: number,
+  onlineOnly = false,
+): Promise<void> {
   assertVaultGeneration(generation);
   _vault.status = "syncing";
   _vault.error = null;
@@ -393,7 +396,7 @@ async function performVaultSync(generation: number): Promise<void> {
   } catch (error) {
     assertVaultGeneration(generation);
     fullSyncRevision = null;
-    if (receivedSnapshot) {
+    if (receivedSnapshot || onlineOnly) {
       _vault.status = "error";
       _vault.error =
         error instanceof Error ? error.message : m.ui_action_failed();
@@ -428,11 +431,11 @@ async function performVaultSync(generation: number): Promise<void> {
   }
 }
 
-export function syncVaultData(): Promise<void> {
+export function syncVaultData(onlineOnly = false): Promise<void> {
   if (!syncPromise) {
     const generation = vaultGeneration;
     const syncing = resourceUpdateQueue
-      .then(() => performVaultSync(generation))
+      .then(() => performVaultSync(generation, onlineOnly))
       .finally(() => {
         if (syncPromise === syncing) syncPromise = null;
       });
@@ -654,8 +657,37 @@ export async function unlock(password: string): Promise<void> {
 }
 
 /**
- * Set master key directly (called after a fresh login/sync).
+ * Unlock using an approved device and validate the key against the live vault.
  */
+export async function unlockWithDeviceApproval(
+  key: { vaultKey: VaultSymmetricKey } | { masterKey: ArrayBuffer },
+  signal: AbortSignal,
+): Promise<void> {
+  signal.throwIfAborted();
+  const generation = vaultGeneration;
+  await syncPromise?.catch(() => undefined);
+  signal.throwIfAborted();
+  assertVaultGeneration(generation);
+  const discard = () => {
+    if (vaultGeneration === generation) clearVaultMemory();
+  };
+  signal.addEventListener("abort", discard, { once: true });
+  try {
+    if ("vaultKey" in key) setVaultUnlockKey(key.vaultKey);
+    else setMasterKey(key.masterKey);
+    await syncVaultData(true);
+    signal.throwIfAborted();
+    assertVaultGeneration(generation);
+    if (!_userKey) throw new Error("Vault is locked");
+  } catch (error) {
+    discard();
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", discard);
+  }
+}
+
+/** Set the master key directly after a fresh login. */
 export function setMasterKey(key: ArrayBuffer): void {
   _userKey = null;
   pendingUnlockKey = null;

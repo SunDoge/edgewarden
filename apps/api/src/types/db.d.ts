@@ -100,6 +100,7 @@ export interface AuthRequests {
   response_date: number | null;
   response_device_identifier: string | null;
   type: number;
+  unlock_session_binding: string | null;
   user_id: string;
 }
 

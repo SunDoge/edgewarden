@@ -289,6 +289,10 @@ Core scope includes:
   one-time email code. Management challenges expire on account-session
   revocation or account-key rotation. Enrollment, encryption setup, and
   deletion recheck the requesting device session when writing changes.
+  A locked Edgewarden Web vault can request approval from another device on
+  the same account. The request expires after two minutes and can be redeemed
+  once by the requesting device's existing session. Password unlock works
+  offline.
   An enrolled PRF passkey can still unlock the vault after an official client
   rotates the existing V2 account key. The old sessions are revoked.
   Adding or deleting a login passkey preserves existing sessions. A deleted

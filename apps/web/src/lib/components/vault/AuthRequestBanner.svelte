@@ -21,6 +21,7 @@
   } = $props();
 
   let pendingCount = $state(0);
+  let hasUnlockRequest = $state(false);
   let notificationPermission = $state<NotificationPermission | null>(null);
   let loadVersion = 0;
 
@@ -29,7 +30,10 @@
     const version = ++loadVersion;
     try {
       const requests = await listPendingAuthRequestsApi(email);
-      if (version === loadVersion) pendingCount = requests.length;
+      if (version === loadVersion) {
+        pendingCount = requests.length;
+        hasUnlockRequest = requests.some(({ purpose }) => purpose === "unlock");
+      }
     } catch {
       // This is a convenience prompt. The settings page remains the recovery path.
     }
@@ -63,7 +67,7 @@
   <div class="border-b bg-muted/30 p-2 sm:px-4" aria-live="polite">
     <Alert.Root>
       <ShieldCheck />
-      <Alert.Title>{m.ui_new_device_login_request()}</Alert.Title>
+      <Alert.Title>{hasUnlockRequest ? m.unlock_device_request() : m.ui_new_device_login_request()}</Alert.Title>
       <Alert.Description>
         {pendingCount === 1
           ? m.ui_verify_the_fingerprint_phrase_and_device_information_before_approving()
