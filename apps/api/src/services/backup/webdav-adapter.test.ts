@@ -2,6 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WebDavBackupDestination } from "./config";
 import { MAX_BACKUP_ARCHIVE_BYTES } from "./limits";
 import {
+  getDefaultBackupSettings,
+  normalizeBackupSettingsInput,
+  parseBackupSettings,
+} from "./settings-normalize";
+import {
   downloadFromWebDav,
   listWebDavEntries,
   putToWebDav,
@@ -22,6 +27,45 @@ afterEach(() => {
 });
 
 describe("WebDAV backup adapter", () => {
+  it("rejects HTTP in saved settings while keeping older destinations visible for repair", () => {
+    const previous = getDefaultBackupSettings();
+    const destinations = [
+      {
+        ...previous.destinations[0],
+        type: "webdav",
+        destination: { ...config, baseUrl: "http://example.test/dav" },
+      },
+    ];
+    expect(() =>
+      normalizeBackupSettingsInput({ destinations }, previous),
+    ).toThrow(/HTTPS/);
+    expect(parseBackupSettings(JSON.stringify({ destinations }))).toMatchObject(
+      { destinations },
+    );
+  });
+
+  it("blocks HTTP endpoints and refuses to follow authenticated redirects", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(null, {
+        status: 307,
+        headers: { location: "http://example.test/dav/backup.zip" },
+      }),
+    );
+    globalThis.fetch = fetchMock;
+    await expect(
+      downloadFromWebDav(
+        { ...config, baseUrl: "http://example.test/dav" },
+        "backup.zip",
+      ),
+    ).rejects.toThrow(/HTTPS/);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(downloadFromWebDav(config, "backup.zip")).rejects.toThrow(
+      /307/,
+    );
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ redirect: "manual" });
+  });
+
   it("lists only direct children from a namespaced PROPFIND response", async () => {
     const xml = `<?xml version="1.0" encoding="utf-8"?>
 			<d:multistatus xmlns:d="DAV:">

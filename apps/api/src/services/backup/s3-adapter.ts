@@ -24,6 +24,7 @@ import {
   extractXmlBlocks,
   extractXmlFirst,
   normalizeRelativePath,
+  requireHttpsBackupUrl,
   parentPath,
   parseHttpDate,
   sortRemoteItems,
@@ -40,7 +41,7 @@ function isBucketHostedEndpoint(endpoint: URL, bucket: string): boolean {
 }
 
 function bucketBaseUrl(config: S3BackupDestination): URL {
-  const endpoint = new URL(config.endpoint.replace(/\/+$/, ""));
+  const endpoint = requireHttpsBackupUrl(config.endpoint, "S3 endpoint");
   const bucket = config.bucket.trim();
   if (config.addressingStyle === "virtual-hosted-style") {
     if (isBucketHostedEndpoint(endpoint, bucket)) return endpoint;
@@ -85,6 +86,7 @@ async function signedRequest(
   });
   return client.fetch(url, {
     method,
+    redirect: "manual",
     headers:
       method === "PUT"
         ? { "Content-Type": contentType || "application/octet-stream" }

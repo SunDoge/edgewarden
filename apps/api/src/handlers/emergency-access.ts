@@ -840,7 +840,7 @@ export const takeoverEmergencyAccessPassword = factory.createHandlers(
     }
     const stamp = crypto.randomUUID();
     const timestamp = now();
-    const hash = await hashPasswordServer(clientHash, grantor.email);
+    const hash = await hashPasswordServer(clientHash);
     const session = sessionIdentityQuery(db, c.get("payload")).select("id");
     const takeoverCommitted = sql<boolean>`EXISTS (
       SELECT 1 FROM users WHERE id = ${access.grantor_id} AND security_stamp = ${stamp}

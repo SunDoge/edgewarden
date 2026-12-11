@@ -182,7 +182,7 @@ export async function createRegisteredAccount(
     );
   }
 
-  const passwordHash = await hashPasswordServer(body.masterPasswordHash, email);
+  const passwordHash = await hashPasswordServer(body.masterPasswordHash);
   const role = isBootstrap ? "admin" : "user";
   const userId = crypto.randomUUID();
   const ts = now();

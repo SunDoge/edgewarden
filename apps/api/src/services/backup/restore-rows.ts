@@ -1,4 +1,5 @@
 import type { BackupPayload } from "./archive";
+import { hashPasswordServer, isLegacyRawPasswordHash } from "../auth";
 import {
   type BackupTableName,
   type SqlRow,
@@ -41,6 +42,17 @@ export async function importBackupRows(
 ): Promise<void> {
   const tableName = (table: BackupTableName): string =>
     useShadowTables ? shadowTableName(table) : table;
+  const users = [];
+  for (const row of payload.users ?? []) {
+    const hash = row.master_password_hash;
+    if (typeof hash !== "string")
+      throw new Error("Backup user has an invalid password verifier");
+    users.push(
+      isLegacyRawPasswordHash(hash)
+        ? { ...row, master_password_hash: await hashPasswordServer(hash) }
+        : row,
+    );
+  }
   await runInsertBatch(
     db,
     tableName("config"),
@@ -95,7 +107,7 @@ export async function importBackupRows(
         "created_at",
         "updated_at",
       ],
-      payload.users || [],
+      users,
     ),
   );
   await runInsertBatch(

@@ -1,7 +1,11 @@
 import type { Context } from "hono";
 import type { HonoEnv } from "../env";
 import { checkAccountRateLimit } from "../middleware/rate-limit";
-import { verifyPassword } from "../services/auth";
+import {
+  hashPasswordServer,
+  usesRandomPasswordSalt,
+  verifyLoginPassword,
+} from "../services/auth";
 import { approvedLoginRequest } from "../services/approved-login-request";
 import { decryptCredential } from "../services/credential-protection";
 import * as usersDb from "../services/db/users";
@@ -156,7 +160,7 @@ export async function handlePasswordGrant(
       validatedAuthRequestId = request.id;
     }
   } else {
-    valid = await verifyPassword(
+    valid = await verifyLoginPassword(
       passwordHash,
       user.master_password_hash,
       user.email,
@@ -441,6 +445,19 @@ export async function handlePasswordGrant(
         .execute();
       user = { ...user, email_verified: 1 };
     }
+  }
+
+  if (!authRequestId && !usesRandomPasswordSalt(user.master_password_hash)) {
+    const upgradedHash = await hashPasswordServer(passwordHash);
+    await db
+      .updateTable("users")
+      .set({ master_password_hash: upgradedHash })
+      .where("id", "=", user.id)
+      .where("master_password_hash", "=", user.master_password_hash)
+      .where("security_stamp", "=", user.security_stamp)
+      .where("status", "=", "active")
+      .where("deletion_requested_at", "is", null)
+      .execute();
   }
 
   const session = await issueIdentitySession({

@@ -19,6 +19,7 @@ import {
 } from "../services/account-logout";
 import {
   hashPasswordServer,
+  usesRandomPasswordSalt,
   sessionIdentityQuery,
   verifyPassword,
 } from "../services/auth";
@@ -222,10 +223,11 @@ export const changeAccountEmail = factory.createHandlers(
     const db = c.get("db");
     const session = c.get("payload");
     const activeSession = sessionIdentityQuery(db, session).select("id");
-    const newHash = await hashPasswordServer(
-      newMasterPasswordHash ?? masterPasswordHash,
-      newEmail,
-    );
+    const newHash =
+      !newMasterPasswordHash &&
+      usesRandomPasswordSalt(user.master_password_hash)
+        ? user.master_password_hash
+        : await hashPasswordServer(newMasterPasswordHash ?? masterPasswordHash);
     const newStamp = crypto.randomUUID();
     const timestamp = now();
     const proof = await accountEmailProof(

@@ -404,7 +404,7 @@ async function rewrapMasterPasswordKey(
   );
   if (!valid) return errorResponse("Current password is incorrect.", 400);
 
-  const newHash = await hashPasswordServer(data.newHash, user.email);
+  const newHash = await hashPasswordServer(data.newHash);
   const newStamp = crypto.randomUUID();
   const session = sessionIdentityQuery(db, c.get("payload")).select("id");
 

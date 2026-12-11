@@ -12,7 +12,9 @@ import { now } from "../utils/time";
 import * as refreshTokensDb from "./db/refresh-tokens";
 
 const SERVER_HASH_ITERATIONS = 100_000;
-const SERVER_HASH_PREFIX = "$s$";
+const LEGACY_SERVER_HASH = /^\$s\$([A-Za-z0-9+/]{43}=)$/;
+const SALTED_SERVER_HASH =
+  /^\$s\$2\$([A-Za-z0-9+/]{22}==)\$([A-Za-z0-9+/]{43}=)$/;
 
 /** Authentication state is deliberately not isolate-cached. Password changes,
  * account bans, deletion, and device revocation must take effect across every
@@ -25,10 +27,9 @@ export function invalidateUserCache(_userId: string): void {}
  * pre-restore access tokens cannot survive until the normal cache TTL. */
 export function invalidateAllAuthCaches(): void {}
 
-/** Server-side second layer: PBKDF2-SHA256(clientHash, email, 100k iterations) */
-export async function hashPasswordServer(
+async function deriveServerPasswordHash(
   clientHash: string,
-  email: string,
+  salt: Uint8Array,
 ): Promise<string> {
   const keyMaterial = await crypto.subtle.importKey(
     "raw",
@@ -37,7 +38,6 @@ export async function hashPasswordServer(
     false,
     ["deriveBits"],
   );
-  const salt = new TextEncoder().encode(email.toLowerCase().trim());
   const bits = await crypto.subtle.deriveBits(
     {
       name: "PBKDF2",
@@ -50,7 +50,7 @@ export async function hashPasswordServer(
   );
   let binary = "";
   for (const b of new Uint8Array(bits)) binary += String.fromCharCode(b);
-  return SERVER_HASH_PREFIX + btoa(binary);
+  return btoa(binary);
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -62,16 +62,48 @@ function constantTimeEquals(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/** Add a server-side PBKDF2 layer with an independent, random salt. */
+export async function hashPasswordServer(clientHash: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const encodedSalt = btoa(String.fromCharCode(...salt));
+  return `$s$2$${encodedSalt}$${await deriveServerPasswordHash(clientHash, salt)}`;
+}
+
+export function usesRandomPasswordSalt(storedHash: string): boolean {
+  return SALTED_SERVER_HASH.test(storedHash);
+}
+
+export function isLegacyRawPasswordHash(storedHash: string): boolean {
+  return storedHash.length > 0 && !storedHash.startsWith("$s$");
+}
+
 export async function verifyPassword(
   inputHash: string,
   storedHash: string,
   email: string,
 ): Promise<boolean> {
-  if (!storedHash.startsWith(SERVER_HASH_PREFIX)) {
-    return constantTimeEquals(inputHash, storedHash);
-  }
-  const serverHash = await hashPasswordServer(inputHash, email);
-  return constantTimeEquals(serverHash, storedHash);
+  if (!inputHash) return false;
+  const salted = SALTED_SERVER_HASH.exec(storedHash);
+  const hash = salted?.[2] ?? LEGACY_SERVER_HASH.exec(storedHash)?.[1];
+  if (!hash) return false;
+  const salt = salted
+    ? Uint8Array.from(atob(salted[1]), (byte) => byte.charCodeAt(0))
+    : new TextEncoder().encode(email.trim().toLowerCase());
+  return constantTimeEquals(
+    await deriveServerPasswordHash(inputHash, salt),
+    hash,
+  );
+}
+
+/** Only the password grant can accept and upgrade a pre-hashing account. */
+export async function verifyLoginPassword(
+  inputHash: string,
+  storedHash: string,
+  email: string,
+): Promise<boolean> {
+  return isLegacyRawPasswordHash(storedHash)
+    ? constantTimeEquals(inputHash, storedHash)
+    : verifyPassword(inputHash, storedHash, email);
 }
 
 export async function generateAccessToken(

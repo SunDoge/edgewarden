@@ -18,7 +18,7 @@ describe("scheduled task result summaries", () => {
     });
     expect(await runScheduledTasks(env)).toMatchObject({
       status: "skipped",
-      message: expect.stringContaining("本次跳过"),
+      message: expect.stringContaining("Skipped"),
     });
     expect(runScheduledMaintenance).not.toHaveBeenCalled();
   });
@@ -51,11 +51,13 @@ describe("scheduled task result summaries", () => {
     });
     const result = await runScheduledTasks(env);
     expect(result.status).toBe("ok");
-    expect(result.message).toContain("成功 3 个");
-    expect(result.message).toContain("清理临时记录 6 条");
-    expect(result.message).toContain("批准到期紧急访问 2 个");
-    expect(result.message).toContain("处理紧急访问提醒 1 条");
-    expect(result.message).toContain("回收文件 2 个");
+    expect(result.message).toContain("Backed up 3 of 3 due destinations");
+    expect(result.message).toContain("Removed 6 temporary records");
+    expect(result.message).toContain(
+      "approved 2 due emergency access requests",
+    );
+    expect(result.message).toContain("processed 1 emergency access reminders");
+    expect(result.message).toContain("collected 2 files");
   });
   it("still throws failures after attempting maintenance", async () => {
     vi.mocked(runScheduledBackupIfDue).mockRejectedValue(

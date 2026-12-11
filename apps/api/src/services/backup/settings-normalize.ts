@@ -19,6 +19,7 @@ import {
   type WebDavBackupDestination,
 } from "@edgewarden/shared";
 import { normalizeBackupStartTime } from "./schedule";
+import { requireHttpsBackupUrl } from "./remote-utils";
 
 const MAX_BACKUP_DESTINATIONS = 24;
 
@@ -99,10 +100,8 @@ function normalizeS3Destination(
   const region = asTrimmedString(source.region) || "auto";
   const rootPath = normalizePath(source.rootPath);
 
-  if (!allowIncomplete || endpoint) {
+  if (!allowIncomplete) {
     if (!endpoint) throw new Error("S3 endpoint is required");
-    if (!/^https?:\/\//i.test(endpoint))
-      throw new Error("S3 endpoint must start with http:// or https://");
   }
   if (!allowIncomplete || bucket) {
     if (!bucket) throw new Error("S3 bucket is required");
@@ -135,10 +134,8 @@ function normalizeWebDavDestination(
   const password = String(source.password ?? "");
   const remotePath = normalizePath(source.remotePath);
 
-  if (!allowIncomplete || baseUrl) {
+  if (!allowIncomplete) {
     if (!baseUrl) throw new Error("WebDAV server URL is required");
-    if (!/^https?:\/\//i.test(baseUrl))
-      throw new Error("WebDAV server URL must start with http:// or https://");
   }
   if (!allowIncomplete || username) {
     if (!username) throw new Error("WebDAV username is required");
@@ -213,6 +210,7 @@ function normalizeDestinationRecord(
   previousById: Map<string, BackupDestinationRecord>,
   index: number,
   fallbackTimezone: string,
+  stored: boolean,
 ): BackupDestinationRecord {
   if (!isPlainObject(input)) {
     throw new Error("Backup destination is invalid");
@@ -260,6 +258,10 @@ function normalizeDestinationRecord(
     input.destination,
     !schedule.enabled,
   );
+  if (!stored && "endpoint" in destination && destination.endpoint)
+    requireHttpsBackupUrl(destination.endpoint, "S3 endpoint");
+  if (!stored && "baseUrl" in destination && destination.baseUrl)
+    requireHttpsBackupUrl(destination.baseUrl, "WebDAV server URL");
 
   return {
     id,
@@ -298,7 +300,11 @@ function parseLegacyBackupSettings(
     name: defaultDestinationName(destinationType, 1),
     type: destinationType,
     includeAttachments: false,
-    destination: normalizeDestination(destinationType, rawValue.destination),
+    destination: normalizeDestination(
+      destinationType,
+      rawValue.destination,
+      true,
+    ),
     schedule: {
       enabled: !!rawValue.enabled,
       intervalHours,
@@ -322,6 +328,7 @@ function parseDestinations(
   rawDestinations: unknown,
   previousById: Map<string, BackupDestinationRecord>,
   fallbackTimezone: string,
+  stored = false,
 ): BackupDestinationRecord[] {
   if (!Array.isArray(rawDestinations)) {
     throw new Error("Backup destinations are invalid");
@@ -333,7 +340,13 @@ function parseDestinations(
   }
 
   const destinations = rawDestinations.map((entry, index) =>
-    normalizeDestinationRecord(entry, previousById, index, fallbackTimezone),
+    normalizeDestinationRecord(
+      entry,
+      previousById,
+      index,
+      fallbackTimezone,
+      stored,
+    ),
   );
   const ids = new Set<string>();
   for (const destination of destinations) {
@@ -411,6 +424,7 @@ export function parseBackupSettings(
           normalizedEntries,
           previousById,
           fallbackTimezone,
+          true,
         ),
       };
     }

@@ -15,6 +15,7 @@ import {
   buildJoinedPath,
   isBackupArchiveName,
   normalizeRelativePath,
+  requireHttpsBackupUrl,
 } from "./remote-utils";
 import {
   deleteFromR2,
@@ -57,8 +58,7 @@ function ensureDestinationConfigReady(
     const config = destination.destination as WebDavBackupDestination;
     if (!String(config.baseUrl || "").trim())
       throw new Error("WebDAV server URL is required");
-    if (!/^https?:\/\//i.test(String(config.baseUrl || "").trim()))
-      throw new Error("WebDAV server URL must start with http:// or https://");
+    requireHttpsBackupUrl(config.baseUrl, "WebDAV server URL");
     if (!String(config.username || "").trim())
       throw new Error("WebDAV username is required");
     if (!String(config.password || ""))
@@ -69,8 +69,7 @@ function ensureDestinationConfigReady(
     const config = destination.destination as S3BackupDestination;
     if (!String(config.endpoint || "").trim())
       throw new Error("S3 endpoint is required");
-    if (!/^https?:\/\//i.test(String(config.endpoint || "").trim()))
-      throw new Error("S3 endpoint must start with http:// or https://");
+    requireHttpsBackupUrl(config.endpoint, "S3 endpoint");
     if (!String(config.bucket || "").trim())
       throw new Error("S3 bucket is required");
     if (!String(config.accessKeyId || "").trim())

@@ -26,6 +26,28 @@ afterEach(() => {
 });
 
 describe("S3 backup adapter", () => {
+  it("blocks HTTP endpoints and refuses to follow upload redirects", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(null, {
+        status: 307,
+        headers: { location: "http://s3.example.test/upload" },
+      }),
+    );
+    globalThis.fetch = fetchMock;
+    const bytes = new Uint8Array([1]);
+    await expect(
+      putToS3(
+        { ...config, endpoint: "http://s3.example.test" },
+        "backup.zip",
+        bytes,
+      ),
+    ).rejects.toThrow(/HTTPS/);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(putToS3(config, "backup.zip", bytes)).rejects.toThrow(/307/);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toMatchObject({ redirect: "manual" });
+  });
+
   it("normalizes object keys beneath the configured root", () => {
     expect(normalizeS3ObjectKey(config, "/daily/backup.zip")).toBe(
       "edgewarden/daily/backup.zip",

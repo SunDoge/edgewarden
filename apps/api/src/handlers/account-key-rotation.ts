@@ -914,7 +914,7 @@ async function commitRotation(
   const passwordHash =
     request.newMasterPasswordHash === null
       ? undefined
-      : await hashPasswordServer(request.newMasterPasswordHash, actor.email);
+      : await hashPasswordServer(request.newMasterPasswordHash);
   const v2 = request.v2Keys;
   const claimed = db
     .selectFrom("users")

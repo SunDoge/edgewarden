@@ -200,7 +200,8 @@ export async function runScheduledTasks(
     );
     return {
       status: "skipped",
-      message: "已有数据维护或备份任务正在执行，本次跳过",
+      message:
+        "Skipped because a backup or maintenance task is already running.",
     };
   }
   try {
@@ -244,7 +245,7 @@ export async function runScheduledTasks(
     : 0;
   return {
     status: "ok",
-    message: `备份检查完成：到期 ${backupResult?.due ?? 0} 个目的地，成功 ${backupResult?.succeeded ?? 0} 个；清理临时记录 ${cleaned} 条，关闭过期邀请 ${maintenanceResult?.expiredInvites ?? 0} 条，批准到期紧急访问 ${maintenanceResult?.emergencyAccessApprovals ?? 0} 个，处理紧急访问提醒 ${maintenanceResult?.emergencyAccessReminders ?? 0} 条，回收文件 ${maintenanceResult?.blobGc.deleted ?? 0} 个`,
+    message: `Backed up ${backupResult?.succeeded ?? 0} of ${backupResult?.due ?? 0} due destinations. Removed ${cleaned} temporary records, closed ${maintenanceResult?.expiredInvites ?? 0} expired invitations, approved ${maintenanceResult?.emergencyAccessApprovals ?? 0} due emergency access requests, processed ${maintenanceResult?.emergencyAccessReminders ?? 0} emergency access reminders, and collected ${maintenanceResult?.blobGc.deleted ?? 0} files.`,
   };
 }
 
