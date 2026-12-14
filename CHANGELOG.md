@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.12.0](https://github.com/SunDoge/edgewarden/compare/v0.11.0...v0.12.0) (2026-12-14)
+
+
+### Features
+
+* **vault:** unlock the web vault with device approval ([c65305b](https://github.com/SunDoge/edgewarden/commit/c65305b0a260ce8779cc7a9fb2c5ef705f00a871))
+* **vault:** unlock the web vault with device approval ([e1fd040](https://github.com/SunDoge/edgewarden/commit/e1fd040221c60c834a7e11771e0d3c13d7b2da77))
+
+
+### Bug Fixes
+
+* **security:** harden backup transport and password verifiers ([0d7182a](https://github.com/SunDoge/edgewarden/commit/0d7182a377f30025baeda170704007a21fefec6f))
+* **test:** use Wrangler for local API bindings ([1ec09ea](https://github.com/SunDoge/edgewarden/commit/1ec09ea03620350c79a994e8603c76f5c04c163d))
+
 ## [0.11.0](https://github.com/SunDoge/edgewarden/compare/v0.10.1...v0.11.0) (2026-12-07)
 
 
