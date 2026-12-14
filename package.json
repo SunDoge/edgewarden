@@ -52,7 +52,7 @@
     "@biomejs/biome": "2.6.10",
     "prettier": "^3.10.2",
     "prettier-plugin-svelte": "^4.2.0",
-    "wrangler": "^4.171.0"
+    "wrangler": "^4.173.1"
   },
   "dependencies": {
     "fflate": "^0.8.3"

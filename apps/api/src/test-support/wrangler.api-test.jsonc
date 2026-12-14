@@ -1,0 +1,17 @@
+{
+  "name": "edgewarden-api-test",
+  "compatibility_date": "2026-08-04",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "edgewarden-api-test",
+      "database_id": "00000000-0000-0000-0000-000000000001"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "ATTACHMENTS_KV",
+      "id": "00000000000000000000000000000001"
+    }
+  ]
+}
