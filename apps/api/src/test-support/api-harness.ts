@@ -1,9 +1,8 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Miniflare } from "miniflare";
 import { hc } from "hono/client";
-import { unstable_splitSqlQuery } from "wrangler";
+import { getPlatformProxy, unstable_splitSqlQuery } from "wrangler";
 import { app, type AppType } from "../index";
 
 export type ApiRpcClient = ReturnType<typeof hc<AppType>>;
@@ -109,33 +108,21 @@ export async function createApiTestHarness(secrets: {
   jwtSecret: string;
   dataEncryptionSecret: string;
 }): Promise<ApiTestHarness> {
-  const miniflare = new Miniflare({
-    workers: [
-      {
-        config: {
-          name: "edgewarden-test",
-          type: "worker",
-          compatibilityDate: "2026-08-04",
-          manifest: {
-            mainModule: "index.js",
-            modules: {
-              "index.js": {
-                type: "esm",
-                contents:
-                  "export default { fetch() { return new Response('ok') } }",
-              },
-            },
-          },
-          env: {
-            DB: { type: "d1", name: "DB" },
-            ATTACHMENTS_KV: { type: "kv" },
-          },
-        },
-      },
-    ],
+  const platform = await getPlatformProxy<{
+    DB: D1Database;
+    ATTACHMENTS_KV: KVNamespace;
+  }>({
+    configPath: resolve(import.meta.dirname, "wrangler.api-test.jsonc"),
+    persist: false,
+    remoteBindings: false,
   });
-  const database = await miniflare.getD1Database("DB");
-  await applyMigrations(database);
+  const { DB: database, ATTACHMENTS_KV } = platform.env;
+  try {
+    await applyMigrations(database);
+  } catch (error) {
+    await platform.dispose();
+    throw error;
+  }
 
   const r2Values = new Map<string, Uint8Array>();
   const rateLimiter = { limit: async () => ({ success: true }) };
@@ -146,7 +133,7 @@ export async function createApiTestHarness(secrets: {
   };
   const bindings = {
     DB: database,
-    ATTACHMENTS_KV: await miniflare.getKVNamespace("ATTACHMENTS_KV"),
+    ATTACHMENTS_KV,
     ATTACHMENTS_R2: {
       put: async (key: string, value: unknown) => {
         const bytes =
@@ -238,6 +225,6 @@ export async function createApiTestHarness(secrets: {
           request(path, withAuthorization(jsonInit(body, init))),
       };
     },
-    dispose: () => miniflare.dispose(),
+    dispose: () => platform.dispose(),
   };
 }

@@ -85,9 +85,6 @@ importers:
       kysely-codegen:
         specifier: ^0.20.0
         version: 0.20.0(better-sqlite3@13.2.0)(kysely@0.29.9)(typescript@6.0.3)
-      miniflare:
-        specifier: 5.20261208.1
-        version: 5.20261208.1(@types/node@26.6.12)
       typescript:
         specifier: ^6.0.3
         version: 6.0.3
