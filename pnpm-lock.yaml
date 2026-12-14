@@ -44,7 +44,7 @@ importers:
         version: link:../../packages/shared
       '@hono/valibot-validator':
         specifier: ^0.6.2
-        version: 0.6.2(hono@4.13.23)(valibot@1.5.0(typescript@6.0.3))
+        version: 0.6.2(hono@5.0.1)(valibot@1.5.0(typescript@6.0.3))
       '@simplewebauthn/server':
         specifier: ^14.1.0
         version: 14.1.0
@@ -58,8 +58,8 @@ importers:
         specifier: ^5.12.1
         version: 5.12.1
       hono:
-        specifier: ^4.13.23
-        version: 4.13.23
+        specifier: ^5.0.1
+        version: 5.0.1
       kysely:
         specifier: 0.29.9
         version: 0.29.9
@@ -122,8 +122,8 @@ importers:
         specifier: ^4.13.0
         version: 4.13.0
       hono:
-        specifier: ^4.13.23
-        version: 4.13.23
+        specifier: ^5.0.1
+        version: 5.0.1
       minisearch:
         specifier: ^7.2.0
         version: 7.2.0
@@ -2130,9 +2130,9 @@ packages:
     resolution: {integrity: sha512-T2UbfbBEF32wiepXIsMlTW9+dDYC6wMh/t/vYA4tuOMKqWz/n3vr1NFSxQiyP+zk2mXsoMA/i/7qV6LKut1t1A==}
     engines: {node: '>= 0.4'}
 
-  hono@4.13.23:
-    resolution: {integrity: sha512-OS90dj7dcsftEEWCOef8jRbnHE5lbrOq0hNRqjSyPsOnaGZvvfof1KS05hQNb4kUOCfDq1mG3PmHoX37DMnHQg==}
-    engines: {node: '>=16.9.0'}
+  hono@5.0.1:
+    resolution: {integrity: sha512-siurwv4W+0FS3eK2HSrvq01HB3HPC4dQCKtjiKVArZfCFgZldKjAqjrSJwjGTFY3oDjOrholT29hcV/VzMiiWw==}
+    engines: {node: '>=22.12.0'}
 
   html-encoding-sniffer@7.0.0:
     resolution: {integrity: sha512-UikN5yr7xsCDAq87Or5or0PAlD3HJJOKVzM05az588WnpDJ4Ux7a2A53Qi6gofGg2/EtvF/H4hCi/TXfCW4Y6w==}
@@ -3467,9 +3467,9 @@ snapshots:
 
   '@hexagon/base64@1.1.28': {}
 
-  '@hono/valibot-validator@0.6.2(hono@4.13.23)(valibot@1.5.0(typescript@6.0.3))':
+  '@hono/valibot-validator@0.6.2(hono@5.0.1)(valibot@1.5.0(typescript@6.0.3))':
     dependencies:
-      hono: 4.13.23
+      hono: 5.0.1
       valibot: 1.5.0(typescript@6.0.3)
 
   '@img/colour@1.1.0': {}
@@ -4593,7 +4593,7 @@ snapshots:
     dependencies:
       function-bind: 1.1.2
 
-  hono@4.13.23: {}
+  hono@5.0.1: {}
 
   html-encoding-sniffer@7.0.0(@noble/hashes@2.4.0):
     dependencies:
