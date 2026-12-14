@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { createDatabase } from "./middleware/db";
-import { generateAccessToken } from "./services/auth";
+import { generateAccessToken, hashPasswordServer } from "./services/auth";
 import { D1Dialect } from "./services/db/d1-dialect";
 import { runMaintenance } from "./services/maintenance";
 import {
@@ -35,7 +35,7 @@ async function fixture() {
         id: ownerId,
         email: `${ownerId}@example.test`,
         role: "admin",
-        master_password_hash: hash,
+        master_password_hash: await hashPasswordServer(hash),
         key: "owner-key",
         kdf_type: 0,
         kdf_iterations: 600000,
@@ -47,7 +47,7 @@ async function fixture() {
         id: memberId,
         email,
         role: "user",
-        master_password_hash: hash,
+        master_password_hash: await hashPasswordServer(hash),
         key: "member-key",
         kdf_type: 0,
         kdf_iterations: 600000,

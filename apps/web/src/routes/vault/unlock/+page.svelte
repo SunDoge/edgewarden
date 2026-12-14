@@ -7,7 +7,14 @@
   import { errorMessage } from "#lib/services/error-message.ts";
   import { prefillDemoLogin } from "#lib/services/demo-login.ts";
   import { loadVaultSnapshot } from "#lib/services/vault-db.ts";
-  import { vault, unlock } from "#lib/stores/vault.svelte.ts";
+  import { vault, unlock, unlockWithDeviceApproval } from "#lib/stores/vault.svelte.ts";
+  import {
+    cancelDeviceUnlockRequestApi,
+    createDeviceUnlockRequestApi,
+    pollDeviceUnlockRequest,
+    type DeviceUnlockRequest,
+  } from "#lib/services/auth-requests.ts";
+  import { ApiError } from "#lib/services/rpc.ts";
   import { Button } from "#lib/components/ui/button/index.js";
   import * as Alert from "#lib/components/ui/alert/index.js";
   import * as Card from "#lib/components/ui/card/index.js";
@@ -24,6 +31,10 @@
   let error = $state("");
   let hasCache = $state(false);
   let passwordTouched = false;
+  let deviceRequest = $state.raw<DeviceUnlockRequest | null>(null);
+  let devicePending = $state(false);
+  let deviceFinishing = $state(false);
+  let deviceController: AbortController | undefined;
 
   onMount(() => {
     if (!isLoggedIn()) {
@@ -37,7 +48,10 @@
 
     const controller = new AbortController();
     void initializeUnlock(controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      deviceController?.abort();
+    };
   });
 
   async function initializeUnlock(signal: AbortSignal) {
@@ -60,7 +74,7 @@
 
   async function handleUnlock(e: SubmitEvent) {
     e.preventDefault();
-    if (!password) return;
+    if (!password || devicePending) return;
 
     loading = true;
     error = "";
@@ -73,6 +87,66 @@
     } finally {
       loading = false;
     }
+  }
+
+  async function requestDeviceUnlock() {
+    if (devicePending || loading || !email) return;
+    const controller = new AbortController();
+    deviceController = controller;
+    const signal = controller.signal;
+    devicePending = true;
+    error = "";
+    let request: DeviceUnlockRequest | undefined;
+    let redeemed = false;
+    try {
+      request = await createDeviceUnlockRequestApi(email);
+      signal.throwIfAborted();
+      deviceRequest = request;
+      const deadline = AbortSignal.timeout(125_000);
+      const polling = AbortSignal.any([signal, deadline]);
+      while (!polling.aborted) {
+        const result = await pollDeviceUnlockRequest(request, polling);
+        signal.throwIfAborted();
+        if (result === "declined") {
+          error = m.unlock_device_declined();
+          return;
+        }
+        if (result !== "pending") {
+          redeemed = true;
+          deviceFinishing = true;
+          await unlockWithDeviceApproval(result, signal);
+          signal.throwIfAborted();
+          await goto("/vault");
+          return;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 2500));
+      }
+      if (deadline.aborted && !signal.aborted) error = m.unlock_device_unavailable();
+    } catch (caught) {
+      if (!signal.aborted) {
+        error = caught instanceof ApiError && caught.status === 401
+          ? m.unlock_device_session_expired()
+          : caught instanceof ApiError && caught.status === 404
+            ? m.unlock_device_unavailable()
+            : m.unlock_device_failed();
+      }
+    } finally {
+      if (request && !redeemed)
+        void cancelDeviceUnlockRequestApi(request.id).catch(() => undefined);
+      if (deviceController === controller) {
+        deviceController = undefined;
+        deviceRequest = null;
+        devicePending = false;
+        deviceFinishing = false;
+      }
+    }
+  }
+
+  function cancelDeviceUnlock() {
+    deviceController?.abort();
+    deviceController = undefined;
+    deviceRequest = null;
+    devicePending = false;
   }
 </script>
 
@@ -123,13 +197,13 @@
                 placeholder={m.ui_enter_your_master_password()}
                 bind:value={password}
                 bind:show={showPassword}
-                disabled={loading}
+                disabled={loading || devicePending}
                 required
                 autofocus
               />
             </Field.Field>
 
-            <Button type="submit" class="w-full" disabled={loading || !password}>
+            <Button type="submit" class="w-full" disabled={loading || devicePending || !password}>
               {#if loading}
                 <Spinner
                   data-icon="inline-start"
@@ -137,6 +211,25 @@
             </Button>
           </Field.Group>
         </form>
+
+        {#if devicePending}
+          <div class="space-y-2 rounded-md border p-3 text-sm" role="status">
+            {#if deviceRequest}
+              <p class="font-medium">{m.unlock_device_waiting()}</p>
+              <p class="text-muted-foreground">{m.unlock_device_compare()}</p>
+              <code class="block break-words font-medium">{deviceRequest.fingerprintPhrase}</code>
+            {:else}
+              <p>{m.unlock_device_sending()}</p>
+            {/if}
+          </div>
+          <Button variant="outline" disabled={deviceFinishing} onclick={cancelDeviceUnlock}>
+            {deviceFinishing ? m.ui_unlocking() : m.login_cancel()}
+          </Button>
+        {:else}
+          <Button variant="outline" disabled={loading} onclick={requestDeviceUnlock}>
+            {m.unlock_with_device()}
+          </Button>
+        {/if}
 
         <div class="text-center">
           <a href="/login" class="text-sm text-muted-foreground hover:text-primary hover:underline">

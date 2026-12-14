@@ -398,6 +398,26 @@ export async function verifyWebVault({
     console.log(
       "[web vault] Restored a session after navigation with the HttpOnly refresh cookie",
     );
+
+    await other
+      .getByRole("button", { name: "Unlock with another device" })
+      .click();
+    const verificationPhrase = await other
+      .getByRole("status")
+      .locator("code")
+      .innerText();
+    await primary.getByRole("button", { name: "Review requests" }).click();
+    const requests = primary.locator("#device-login-requests");
+    await requests.getByText("Vault unlock request", { exact: true }).waitFor();
+    await requests.getByText(verificationPhrase, { exact: true }).waitFor();
+    await requests
+      .getByRole("button", { name: "Approve", exact: true })
+      .click();
+    await other.waitForURL(`${server}/vault`);
+    await item(other, serverWinner).waitFor();
+    console.log(
+      "[web vault] Approved a locked browser from a second device and decrypted its existing vault",
+    );
   } finally {
     await browser.close();
   }

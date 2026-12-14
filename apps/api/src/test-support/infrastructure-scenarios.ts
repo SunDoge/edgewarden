@@ -291,4 +291,23 @@ export function registerInfrastructureScenarios(
       }
     }
   });
+
+  test("uses the built-in icon instead of upstream SVG", async () => {
+    const originalFetch = globalThis.fetch;
+    const upstreamSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" id="upstream"/>';
+    globalThis.fetch = async () =>
+      new Response(upstreamSvg, {
+        headers: { "content-type": "image/svg+xml" },
+      });
+    try {
+      const response = await request("/icons/svg-fixture.example/icon.png");
+      assert.equal(response.status, 200);
+      const body = await response.text();
+      assert.match(body, /<svg/);
+      assert.doesNotMatch(body, /upstream/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 }

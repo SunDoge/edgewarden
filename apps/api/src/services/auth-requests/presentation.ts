@@ -42,6 +42,7 @@ export interface AuthRequestPresentationRow {
   approved: number | null;
   creation_date: number;
   response_date: number | null;
+  unlock_session_binding?: string | null;
 }
 
 export function authRequestToResponse(
@@ -57,8 +58,13 @@ export function authRequestToResponse(
     requestIpAddress: authRequest.request_ip_address,
     requestCountryName: authRequest.request_country_name,
     publicKey: authRequest.public_key,
-    key: authRequest.key,
-    masterPasswordHash: authRequest.master_password_hash,
+    key: authRequest.unlock_session_binding ? null : authRequest.key,
+    masterPasswordHash: authRequest.unlock_session_binding
+      ? null
+      : authRequest.master_password_hash,
+    ...(authRequest.unlock_session_binding
+      ? { purpose: "unlock" as const }
+      : {}),
     requestApproved: authRequest.approved === 1,
     origin,
     creationDate: toIso(authRequest.creation_date),

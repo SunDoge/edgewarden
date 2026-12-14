@@ -72,9 +72,12 @@ import {
   updateAuditSettings,
 } from "../handlers/admin";
 import {
+  cancelDeviceUnlockRequest,
+  createDeviceUnlockRequest,
   getAuthRequest,
   listAuthRequests,
   listPendingAuthRequests,
+  redeemDeviceUnlockRequest,
   updateAuthRequest,
 } from "../handlers/auth-requests";
 import {
@@ -323,6 +326,12 @@ const folderAndDeviceRoutes = new Hono<HonoEnv>()
   .delete("/api/edgewarden/devices", ...deleteAllDevices);
 
 const requestAndSettingsRoutes = new Hono<HonoEnv>()
+  .post("/api/edgewarden/unlock-requests", ...createDeviceUnlockRequest)
+  .post(
+    "/api/edgewarden/unlock-requests/:id/redeem",
+    ...redeemDeviceUnlockRequest,
+  )
+  .delete("/api/edgewarden/unlock-requests/:id", ...cancelDeviceUnlockRequest)
   .get("/api/auth-requests", ...listAuthRequests)
   .get("/api/auth-requests/pending", ...listPendingAuthRequests)
   .get("/api/auth-requests/:id", requireAuthRequest, ...getAuthRequest)

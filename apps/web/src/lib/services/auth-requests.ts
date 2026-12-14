@@ -35,6 +35,7 @@ export interface AuthRequest {
   key: string | null;
   masterPasswordHash: string | null;
   fingerprintPhrase: string;
+  purpose?: "unlock";
 }
 
 interface AuthRequestsResponse {
@@ -80,6 +81,7 @@ export function normalizeAuthRequest(
           : null,
     responseDate:
       typeof raw.responseDate === "string" ? raw.responseDate : null,
+    ...(raw.purpose === "unlock" ? { purpose: "unlock" as const } : {}),
     key: typeof raw.key === "string" ? raw.key : null,
     masterPasswordHash:
       typeof raw.masterPasswordHash === "string"
@@ -118,10 +120,7 @@ function randomAlphanumeric(length: number): string {
   return output.join("");
 }
 
-export async function createDeviceLoginRequest(
-  email: string,
-): Promise<DeviceLoginRequest> {
-  const normalizedEmail = email.trim().toLowerCase();
+async function createDeviceApprovalKeyPair() {
   const pair = await crypto.subtle.generateKey(
     {
       name: "RSA-OAEP",
@@ -129,13 +128,21 @@ export async function createDeviceLoginRequest(
       publicExponent: new Uint8Array([1, 0, 1]),
       hash: "SHA-1",
     },
-    true,
+    false,
     ["encrypt", "decrypt"],
   );
   const publicKeyBytes = new Uint8Array(
     await crypto.subtle.exportKey("spki", pair.publicKey),
   );
   const publicKey = bytesToBase64(publicKeyBytes);
+  return { publicKey, privateKey: pair.privateKey };
+}
+
+export async function createDeviceLoginRequest(
+  email: string,
+): Promise<DeviceLoginRequest> {
+  const normalizedEmail = email.trim().toLowerCase();
+  const { publicKey, privateKey } = await createDeviceApprovalKeyPair();
   const accessCode = randomAlphanumeric(25);
   const response = normalizeAuthRequest(
     await rpcJson(
@@ -159,7 +166,7 @@ export async function createDeviceLoginRequest(
     id: response.id,
     email: normalizedEmail,
     accessCode,
-    privateKey: pair.privateKey,
+    privateKey,
     publicKey,
     fingerprintPhrase: await publicKeyFingerprintPhrase(
       normalizedEmail,
@@ -167,6 +174,62 @@ export async function createDeviceLoginRequest(
     ),
     creationDate: response.creationDate,
   };
+}
+
+export type DeviceUnlockRequest = {
+  id: string;
+  privateKey: CryptoKey;
+  fingerprintPhrase: string;
+};
+
+export type DeviceUnlockKey =
+  | { vaultKey: VaultSymmetricKey }
+  | { masterKey: ArrayBuffer };
+
+export async function createDeviceUnlockRequestApi(
+  email: string,
+): Promise<DeviceUnlockRequest> {
+  const { publicKey, privateKey } = await createDeviceApprovalKeyPair();
+  const fingerprintPhrase = await publicKeyFingerprintPhrase(email, publicKey);
+  const { id } = (await rpcJson(
+    await rpc.api.edgewarden["unlock-requests"].$post({ json: { publicKey } }),
+  )) as { id: string };
+  return { id, privateKey, fingerprintPhrase };
+}
+
+export async function pollDeviceUnlockRequest(
+  request: DeviceUnlockRequest,
+  signal: AbortSignal,
+): Promise<"pending" | "declined" | DeviceUnlockKey> {
+  const result = (await rpcJson(
+    await rpc.api.edgewarden["unlock-requests"][":id"].redeem.$post(
+      { param: { id: request.id } },
+      { init: { signal } },
+    ),
+  )) as
+    | { status: "pending" | "declined" }
+    | { status: "approved"; key: string; masterKey: boolean };
+  if (result.status !== "approved") return result.status;
+  if (!result.masterKey)
+    return {
+      vaultKey: await decryptApprovedVaultKey(result.key, request.privateKey),
+    };
+  const raw = await decryptAccountKeyEnvelope(request.privateKey, result.key);
+  try {
+    if (raw.length !== 32)
+      throw new Error(m.ui_invalid_vault_key_length_in_approval_response());
+    return { masterKey: raw.slice().buffer };
+  } finally {
+    raw.fill(0);
+  }
+}
+
+export async function cancelDeviceUnlockRequestApi(id: string): Promise<void> {
+  rpcVoid(
+    await rpc.api.edgewarden["unlock-requests"][":id"].$delete({
+      param: { id },
+    }),
+  );
 }
 
 export async function pollDeviceLoginRequest(

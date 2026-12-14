@@ -7,7 +7,6 @@ const SAFE_CONTENT_TYPES = new Set([
   "image/jpeg",
   "image/gif",
   "image/webp",
-  "image/svg+xml",
   "image/x-icon",
   "image/vnd.microsoft.icon",
 ]);
@@ -56,7 +55,7 @@ function getEdgeCache(): Cache | null {
 
 function iconCacheKey(host: string): Request {
   return new Request(
-    `https://edgewarden-cache.invalid/icons/${encodeURIComponent(host)}`,
+    `https://edgewarden-cache.invalid/icons/raster/${encodeURIComponent(host)}`,
   );
 }
 

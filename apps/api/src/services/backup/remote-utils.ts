@@ -15,6 +15,26 @@ export function encodePathSegments(path: string): string {
     .join("/");
 }
 
+export function requireHttpsBackupUrl(value: string, label: string): URL {
+  let url: URL | undefined;
+  try {
+    url = new URL(value);
+  } catch {
+    // Report the field name without echoing a configured URL or credentials.
+  }
+  if (
+    url?.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  )
+    throw new Error(
+      `${label} must be an HTTPS URL without credentials, query parameters, or a fragment`,
+    );
+  return url;
+}
+
 export function trimSlashes(value: string): string {
   return String(value || "").replace(/^\/+|\/+$/g, "");
 }

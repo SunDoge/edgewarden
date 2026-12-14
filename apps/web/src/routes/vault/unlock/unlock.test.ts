@@ -7,6 +7,10 @@ import UnlockPage from "./+page.svelte";
 const mocks = vi.hoisted(() => ({
   snapshot: vi.fn(),
   unlock: vi.fn(),
+  unlockWithDeviceApproval: vi.fn(),
+  createDeviceUnlockRequestApi: vi.fn(),
+  pollDeviceUnlockRequest: vi.fn(),
+  cancelDeviceUnlockRequestApi: vi.fn(),
   goto: vi.fn(),
 }));
 vi.mock("$app/navigation", () => ({ goto: mocks.goto }));
@@ -17,6 +21,12 @@ vi.mock("#lib/services/vault-db.ts", () => ({
 vi.mock("#lib/stores/vault.svelte.ts", () => ({
   vault: { isUnlocked: false },
   unlock: mocks.unlock,
+  unlockWithDeviceApproval: mocks.unlockWithDeviceApproval,
+}));
+vi.mock("#lib/services/auth-requests.ts", () => ({
+  createDeviceUnlockRequestApi: mocks.createDeviceUnlockRequestApi,
+  pollDeviceUnlockRequest: mocks.pollDeviceUnlockRequest,
+  cancelDeviceUnlockRequestApi: mocks.cancelDeviceUnlockRequestApi,
 }));
 
 const demo = {
@@ -29,6 +39,11 @@ const demo = {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.snapshot.mockResolvedValue({ profile: { email: demo.email } });
+  mocks.createDeviceUnlockRequestApi.mockResolvedValue({
+    id: "device-unlock",
+    fingerprintPhrase: "one-two-three",
+  });
+  mocks.cancelDeviceUnlockRequestApi.mockResolvedValue(undefined);
   vi.stubGlobal("localStorage", { getItem: () => null, setItem: vi.fn() });
   vi.stubGlobal("matchMedia", () => ({
     matches: false,
@@ -93,4 +108,52 @@ test("navigation cancels pending Demo discovery", async () => {
   await waitFor(() => expect(fetch).toHaveBeenCalledOnce());
   unmount();
   expect(signal?.aborted).toBe(true);
+});
+
+test("shows the verification phrase and unlocks only after approval", async () => {
+  const key = { masterKey: new ArrayBuffer(32) };
+  let approve!: (value: typeof key) => void;
+  mocks.pollDeviceUnlockRequest.mockReturnValue(
+    new Promise((resolve) => {
+      approve = resolve;
+    }),
+  );
+  const { user } = renderComponent(UnlockPage, {});
+  await user.click(
+    await screen.findByRole("button", { name: "Unlock with another device" }),
+  );
+  expect(await screen.findByText("one-two-three")).toBeVisible();
+  expect(mocks.createDeviceUnlockRequestApi).toHaveBeenCalledWith(demo.email);
+  expect(mocks.unlockWithDeviceApproval).not.toHaveBeenCalled();
+  approve(key);
+  await waitFor(() => expect(mocks.goto).toHaveBeenCalledWith("/vault"));
+  expect(mocks.unlockWithDeviceApproval).toHaveBeenCalledWith(
+    key,
+    expect.any(AbortSignal),
+  );
+  expect(mocks.cancelDeviceUnlockRequestApi).not.toHaveBeenCalled();
+});
+
+test("cancelling the request leaves password unlock available and ignores a late approval", async () => {
+  let approve!: (value: object) => void;
+  mocks.pollDeviceUnlockRequest.mockReturnValue(
+    new Promise((resolve) => {
+      approve = resolve;
+    }),
+  );
+  const { user } = renderComponent(UnlockPage, {});
+  await user.click(
+    await screen.findByRole("button", { name: "Unlock with another device" }),
+  );
+  await screen.findByText("one-two-three");
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(screen.getByLabelText("Master password")).toBeEnabled();
+  approve({ masterKey: new ArrayBuffer(32) });
+  await waitFor(() =>
+    expect(mocks.cancelDeviceUnlockRequestApi).toHaveBeenCalledWith(
+      "device-unlock",
+    ),
+  );
+  expect(mocks.unlockWithDeviceApproval).not.toHaveBeenCalled();
+  expect(mocks.goto).not.toHaveBeenCalled();
 });

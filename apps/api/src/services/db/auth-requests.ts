@@ -4,9 +4,37 @@ import { now } from "../../utils/time";
 
 // Bitwarden user device-approval requests expire after 15 minutes.
 export const AUTH_REQUEST_TTL_SECONDS = 15 * 60;
+export const DEVICE_UNLOCK_TTL_SECONDS = 2 * 60;
 
 export function isAuthRequestExpired(req: Selectable<AuthRequests>): boolean {
-  return req.creation_date + AUTH_REQUEST_TTL_SECONDS < now();
+  const ttl = req.unlock_session_binding
+    ? DEVICE_UNLOCK_TTL_SECONDS
+    : AUTH_REQUEST_TTL_SECONDS;
+  return req.creation_date + ttl < now();
+}
+
+export function activeDeviceUnlockRequester(
+  db: Kysely<DB>,
+  request: Selectable<AuthRequests>,
+) {
+  return db
+    .selectFrom("users as requester")
+    .innerJoin(
+      "devices as requested_device",
+      "requested_device.user_id",
+      "requester.id",
+    )
+    .select("requester.id")
+    .where("requester.id", "=", request.user_id)
+    .where("requester.status", "=", "active")
+    .where("requester.deletion_requested_at", "is", null)
+    .where(
+      "requested_device.device_identifier",
+      "=",
+      request.request_device_identifier,
+    )
+    .where(sql<boolean>`json_array(requester.security_stamp, requested_device.session_stamp,
+      requester.account_key_rotation_id) = ${request.unlock_session_binding}`);
 }
 
 export function latestUserAuthRequestId(
@@ -139,7 +167,14 @@ export async function getPendingAuthRequestsByUserId(
     .where("request.user_id", "=", userId)
     .where("request.approved", "is", null)
     .where("request.response_date", "is", null)
+    .where("request.authentication_date", "is", null)
     .where("request.creation_date", ">=", cutoff)
+    .where(({ eb, or }) =>
+      or([
+        eb("request.unlock_session_binding", "is", null),
+        eb("request.creation_date", ">=", now() - DEVICE_UNLOCK_TTL_SECONDS),
+      ]),
+    )
     .where(
       "request.id",
       "=",

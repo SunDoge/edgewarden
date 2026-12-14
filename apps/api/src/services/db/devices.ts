@@ -3,6 +3,7 @@ import type { DB, Devices } from "../../types/db";
 import { now } from "../../utils/time";
 import {
   AUTH_REQUEST_TTL_SECONDS,
+  DEVICE_UNLOCK_TTL_SECONDS,
   latestUserAuthRequestId,
 } from "./auth-requests";
 
@@ -68,7 +69,18 @@ export function getDevicesWithPendingAuthRequests(
           ),
         )
         .on("pending.approved", "is", null)
-        .on("pending.response_date", "is", null),
+        .on("pending.response_date", "is", null)
+        .on("pending.authentication_date", "is", null)
+        .on((eb) =>
+          eb.or([
+            eb("pending.unlock_session_binding", "is", null),
+            eb(
+              "pending.creation_date",
+              ">=",
+              now() - DEVICE_UNLOCK_TTL_SECONDS,
+            ),
+          ]),
+        ),
     )
     .where("device.user_id", "=", userId)
     .selectAll("device")

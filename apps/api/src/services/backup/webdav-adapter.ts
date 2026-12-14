@@ -23,6 +23,7 @@ import {
   buildJoinedPath,
   encodePathSegments,
   normalizeRelativePath,
+  requireHttpsBackupUrl,
   parentPath,
   parseHttpDate,
   sortRemoteItems,
@@ -106,7 +107,9 @@ function toBasicAuthHeader(username: string, password: string): string {
 }
 
 function buildWebDavUrl(baseUrl: string, relativePath: string): string {
-  const trimmedBase = baseUrl.replace(/\/+$/, "");
+  const trimmedBase = requireHttpsBackupUrl(baseUrl, "WebDAV server URL")
+    .toString()
+    .replace(/\/+$/, "");
   const normalized = normalizeRelativePath(relativePath);
   return normalized
     ? `${trimmedBase}/${encodePathSegments(normalized)}`
@@ -135,12 +138,13 @@ async function ensureWebDavDirectory(
     const url = buildWebDavUrl(baseUrl, current);
     const response = await fetch(url, {
       method: "MKCOL",
+      redirect: "manual",
       headers: {
         Authorization: authHeader,
       },
       signal: AbortSignal.timeout(REMOTE_METADATA_TIMEOUT_MS),
     });
-    if ([200, 201, 204, 301, 302, 405].includes(response.status)) continue;
+    if ([200, 201, 204, 405].includes(response.status)) continue;
     throw new Error(`WebDAV directory creation failed: ${response.status}`);
   }
 }
@@ -159,12 +163,13 @@ async function ensureWebDavDirectoryCached(
     const url = buildWebDavUrl(baseUrl, current);
     const response = await fetch(url, {
       method: "MKCOL",
+      redirect: "manual",
       headers: {
         Authorization: authHeader,
       },
       signal: AbortSignal.timeout(REMOTE_METADATA_TIMEOUT_MS),
     });
-    if ([200, 201, 204, 301, 302, 405].includes(response.status)) {
+    if ([200, 201, 204, 405].includes(response.status)) {
       ensuredDirectories.add(current);
       continue;
     }
@@ -198,6 +203,7 @@ export async function putToWebDav(
 
   const response = await fetch(buildWebDavUrl(config.baseUrl, remoteFilePath), {
     method: "PUT",
+    redirect: "manual",
     headers: {
       Authorization: authHeader,
       "Content-Type": options.contentType || "application/octet-stream",
@@ -247,6 +253,7 @@ export async function listWebDavEntries(
   const authHeader = toBasicAuthHeader(config.username, config.password);
   const response = await fetch(buildWebDavUrl(config.baseUrl, targetFullPath), {
     method: "PROPFIND",
+    redirect: "manual",
     headers: {
       Authorization: authHeader,
       Depth: "1",
@@ -331,6 +338,7 @@ export async function downloadFromWebDav(
   const remotePath = webDavFullPath(config, normalized);
   const response = await fetch(buildWebDavUrl(config.baseUrl, remotePath), {
     method: "GET",
+    redirect: "manual",
     headers: {
       Authorization: authHeader,
     },
@@ -362,6 +370,7 @@ export async function deleteFromWebDav(
   const remotePath = webDavFullPath(config, relativePath);
   const response = await fetch(buildWebDavUrl(config.baseUrl, remotePath), {
     method: "DELETE",
+    redirect: "manual",
     headers: {
       Authorization: authHeader,
     },
@@ -380,6 +389,7 @@ export async function existsInWebDav(
   const remotePath = webDavFullPath(config, relativePath);
   const response = await fetch(buildWebDavUrl(config.baseUrl, remotePath), {
     method: "HEAD",
+    redirect: "manual",
     headers: {
       Authorization: authHeader,
     },
