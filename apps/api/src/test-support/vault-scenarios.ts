@@ -11,6 +11,7 @@ import { hashCredential } from "../services/credential-protection";
 import { D1Dialect } from "../services/db/d1-dialect";
 
 import { type ApiRpcClient, expectJson } from "./api-harness";
+import { raceUpdates } from "./concurrent-updates";
 
 function bytesToBase64(value: Uint8Array): string {
   let binary = "";
@@ -2143,14 +2144,12 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
       .bind(user.id)
       .first<{ revision_date: number }>();
     assert.ok(beforeRevision);
-    const responses = await Promise.all(
-      Array.from({ length: 8 }, (_, index) =>
-        request(`/api/folders/${folderId}`, {
-          method: "PUT",
-          headers: auth,
-          body: JSON.stringify({ name: `folder-concurrent-${index}` }),
-        }),
-      ),
+    const responses = await raceUpdates("folders", (index) =>
+      request(`/api/folders/${folderId}`, {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({ name: `folder-concurrent-${index}` }),
+      }),
     );
     assert.equal(
       responses.filter((response) => response.status === 200).length,
@@ -2247,17 +2246,15 @@ export function registerVaultScenarios(context: VaultScenarioContext): void {
       }>();
     assert.ok(original);
     try {
-      const profiles = await Promise.all(
-        Array.from({ length: 8 }, (_, index) =>
-          request("/api/accounts/profile", {
-            method: "PUT",
-            headers: { ...auth, "content-type": "application/json" },
-            body: JSON.stringify({
-              name: `Concurrent profile ${index}`,
-              masterPasswordHint: `hint-${index}`,
-            }),
+      const profiles = await raceUpdates("users", (index) =>
+        request("/api/accounts/profile", {
+          method: "PUT",
+          headers: { ...auth, "content-type": "application/json" },
+          body: JSON.stringify({
+            name: `Concurrent profile ${index}`,
+            masterPasswordHint: `hint-${index}`,
           }),
-        ),
+        }),
       );
       assert.equal(
         profiles.filter((response) => response.status === 200).length,

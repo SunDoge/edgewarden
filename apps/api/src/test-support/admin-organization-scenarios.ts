@@ -14,6 +14,7 @@ import type {
   VaultResourceMessage,
 } from "../services/realtime";
 import type { WorkerBindings } from "../worker-bindings";
+import { raceUpdates } from "./concurrent-updates";
 
 export interface AdminOrganizationScenarioContext {
   readonly database: D1Database;
@@ -918,9 +919,7 @@ export function registerAdminOrganizationScenarios(
         },
         body: JSON.stringify({ name: `encrypted-org-update-${index}` }),
       });
-    const updates = await Promise.all(
-      Array.from({ length: 8 }, (_, index) => update(index)),
-    );
+    const updates = await raceUpdates("organizations", update);
     assert.equal(
       updates.filter((response) => response.status === 200).length,
       1,
@@ -3434,8 +3433,9 @@ export function registerAdminOrganizationScenarios(
         },
         body: JSON.stringify({ name: `encrypted-renamed-collection-${index}` }),
       });
-    const collectionUpdates = await Promise.all(
-      Array.from({ length: 8 }, (_, index) => updateCollection(index)),
+    const collectionUpdates = await raceUpdates(
+      "collections",
+      updateCollection,
     );
     assert.equal(
       collectionUpdates.filter((response) => response.status === 200).length,
@@ -3672,8 +3672,9 @@ export function registerAdminOrganizationScenarios(
           }),
         },
       );
-    const memberUpdates = await Promise.all(
-      Array.from({ length: 8 }, (_, index) => updateMemberPermissions(index)),
+    const memberUpdates = await raceUpdates(
+      "org_members",
+      updateMemberPermissions,
     );
     assert.equal(
       memberUpdates.filter((response) => response.status === 200).length,
