@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { syncVault } from "#lib/services/api-vault.ts";
 import vector from "#lib/services/vault-v2-crypto.fixture.json";
 import {
-  clearVaultSnapshot,
+  clearAllVaultSnapshots,
   loadVaultSnapshot,
 } from "#lib/services/vault-db.ts";
 import {
@@ -19,6 +19,9 @@ import {
 } from "./vault.svelte";
 import { unlockPasswordWrappedVaultKey } from "#lib/services/vault-v2-crypto.ts";
 
+vi.mock("#lib/services/web-accounts.ts", () => ({
+  currentAccountId: () => "test-account",
+}));
 vi.mock("#lib/services/api-vault.ts", () => ({ syncVault: vi.fn() }));
 
 const masterKey = Uint8Array.from(vector.masterKeyBytes).buffer;
@@ -72,7 +75,7 @@ const v2: SyncResponse = {
 describe("V2 vault sessions", () => {
   beforeEach(async () => {
     lock();
-    await clearVaultSnapshot();
+    await clearAllVaultSnapshots();
     vi.mocked(syncVault).mockReset();
   });
   afterEach(() => lock());
@@ -107,7 +110,7 @@ describe("V2 vault sessions", () => {
     expect(vault.folders[0].name).toBe("V2 migration folder");
     expect(vault.sends[0].name).toBe("V2 migration Send");
     expect(vault.sends[0].text?.text).toBe("V2 Send contents");
-    const saved = await loadVaultSnapshot();
+    const saved = await loadVaultSnapshot("test-account");
     expect(saved?.ciphers[0].data).toBe(vector.itemData);
     expect(saved?.folders[0].name).toBe(vector.folderName);
 
@@ -145,7 +148,9 @@ describe("V2 vault sessions", () => {
     await syncVaultData();
     expect(vault.usesV2Encryption).toBe(true);
     expect(vault.ciphers[0].name).toBe("V2 upgrade test");
-    expect((await loadVaultSnapshot())?.profile.key).toBe(vector.wrappedV2Key);
+    expect((await loadVaultSnapshot("test-account"))?.profile.key).toBe(
+      vector.wrappedV2Key,
+    );
   });
 
   it("rejects inconsistent V2 key metadata before unlocking or overwriting the cache", async () => {
@@ -156,6 +161,6 @@ describe("V2 vault sessions", () => {
     setMasterKey(masterKey);
     await expect(prepareVaultNavigation()).rejects.toThrow("key ID mismatch");
     expect(vault.isUnlocked).toBe(false);
-    expect(await loadVaultSnapshot()).toBeUndefined();
+    expect(await loadVaultSnapshot("test-account")).toBeUndefined();
   });
 });

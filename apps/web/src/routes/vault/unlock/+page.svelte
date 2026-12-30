@@ -1,11 +1,13 @@
 <script lang="ts">
   import * as m from "#lib/paraglide/messages.js";
 
+  import AccountMenu from "#lib/components/vault/AccountMenu.svelte";
   import { goto } from "$app/navigation";
   import { onMount } from "svelte";
   import { isLoggedIn } from "#lib/services/api-auth.ts";
   import { errorMessage } from "#lib/services/error-message.ts";
   import { prefillDemoLogin } from "#lib/services/demo-login.ts";
+  import { currentAccountId } from "#lib/services/web-accounts.ts";
   import { loadVaultSnapshot } from "#lib/services/vault-db.ts";
   import { vault, unlock, unlockWithDeviceApproval } from "#lib/stores/vault.svelte.ts";
   import {
@@ -57,7 +59,7 @@
   async function initializeUnlock(signal: AbortSignal) {
     // The cached profile identifies whose vault is being unlocked. Never apply
     // public Demo credentials to another account, including stale local caches.
-    const cached = await loadVaultSnapshot();
+    const cached = await loadVaultSnapshot(currentAccountId());
     if (signal.aborted || !cached) return;
     email = cached.profile.email;
     hasCache = true;
@@ -124,11 +126,12 @@
       if (deadline.aborted && !signal.aborted) error = m.unlock_device_unavailable();
     } catch (caught) {
       if (!signal.aborted) {
-        error = caught instanceof ApiError && caught.status === 401
-          ? m.unlock_device_session_expired()
-          : caught instanceof ApiError && caught.status === 404
-            ? m.unlock_device_unavailable()
-            : m.unlock_device_failed();
+        error =
+          caught instanceof ApiError && caught.status === 401
+            ? m.unlock_device_session_expired()
+            : caught instanceof ApiError && caught.status === 404
+              ? m.unlock_device_unavailable()
+              : m.unlock_device_failed();
       }
     } finally {
       if (request && !redeemed)
@@ -230,13 +233,8 @@
             {m.unlock_with_device()}
           </Button>
         {/if}
-
-        <div class="text-center">
-          <a href="/login" class="text-sm text-muted-foreground hover:text-primary hover:underline">
-            {m.ui_log_in_with_another_account()}
-          </a>
-        </div>
       {/if}
+      <AccountMenu mode="unlock" disabled={loading || deviceFinishing || devicePending} />
     </Card.Content>
   </Card.Root>
 </AuthPageShell>

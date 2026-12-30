@@ -12,7 +12,7 @@ describe("Hono RPC client", () => {
     vi.stubGlobal("window", {
       location: { origin: "https://vault.example.test" },
     });
-    vi.stubGlobal("localStorage", { removeItem: vi.fn() });
+    vi.stubGlobal("localStorage", { removeItem: vi.fn(), getItem: () => null });
     const pending = Promise.withResolvers<Response>();
     vi.stubGlobal(
       "fetch",
@@ -22,7 +22,12 @@ describe("Hono RPC client", () => {
       setMemoryAccessToken(null);
       const refreshing = restoreWebSession();
       setMemoryAccessToken(null);
-      pending.resolve(Response.json({ access_token: "revoked-token" }));
+      pending.resolve(
+        Response.json({
+          access_token: "revoked-token",
+          web_account: { id: "a", email: "a@example.com" },
+        }),
+      );
       await expect(refreshing).resolves.toBe(false);
       expect(getMemoryAccessToken()).toBeNull();
     } finally {

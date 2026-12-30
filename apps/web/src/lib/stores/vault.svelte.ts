@@ -1,3 +1,10 @@
+import {
+  accounts,
+  currentAccountId,
+  forgetAccount,
+  selectAccount,
+} from "#lib/services/web-accounts.ts";
+import { setMemoryAccessToken } from "#lib/services/rpc.ts";
 import * as m from "#lib/paraglide/messages.js";
 import type {
   CipherResponse,
@@ -21,6 +28,7 @@ import {
 } from "#lib/services/crypto.ts";
 import {
   clearVaultSnapshot,
+  clearAllVaultSnapshots,
   loadVaultSnapshot,
   saveValidatedVaultSnapshot,
   updateVaultSnapshotResource,
@@ -69,7 +77,12 @@ if (typeof window !== "undefined" && import.meta.env.DEV) {
   const mk = sessionStorage.getItem("dev_master_key");
   const sek = sessionStorage.getItem("dev_sym_enc_key");
   const smk = sessionStorage.getItem("dev_sym_mac_key");
-  if (mk && sek && smk) {
+  if (
+    mk &&
+    sek &&
+    smk &&
+    sessionStorage.getItem("dev_account") === currentAccountId()
+  ) {
     try {
       initialMasterKey = base64ToBytes(mk).buffer as ArrayBuffer;
       initialSymEncKey = base64ToBytes(sek);
@@ -101,6 +114,7 @@ const _organizationKeys = new Map<
 function persistDevKeys() {
   if (typeof window !== "undefined" && import.meta.env.DEV) {
     if (_masterKey && _userKey?.algorithm === "legacy") {
+      sessionStorage.setItem("dev_account", currentAccountId() ?? "");
       sessionStorage.setItem(
         "dev_master_key",
         bytesToBase64(new Uint8Array(_masterKey)),
@@ -108,6 +122,7 @@ function persistDevKeys() {
       sessionStorage.setItem("dev_sym_enc_key", bytesToBase64(_userKey.encKey));
       sessionStorage.setItem("dev_sym_mac_key", bytesToBase64(_userKey.macKey));
     } else {
+      sessionStorage.removeItem("dev_account");
       sessionStorage.removeItem("dev_master_key");
       sessionStorage.removeItem("dev_sym_enc_key");
       sessionStorage.removeItem("dev_sym_mac_key");
@@ -237,6 +252,8 @@ async function setupUserKeys(
   decryption?: SyncResponse["userDecryption"],
 ): Promise<void> {
   const generation = vaultGeneration;
+  if (profile.id !== currentAccountId())
+    throw new Error("Vault account mismatch");
   const isV2 = profile.privateKey?.startsWith("7.") ?? false;
   if (
     _userKey &&
@@ -405,7 +422,7 @@ async function performVaultSync(
     }
     console.error("Sync error:", error);
     // Network unavailable — try the local cache
-    const cached = await loadVaultSnapshot();
+    const cached = await loadVaultSnapshot(currentAccountId());
     assertVaultGeneration(generation);
     if (cached) {
       try {
@@ -624,7 +641,7 @@ export async function verifyVaultMasterPassword(
  */
 export async function unlock(password: string): Promise<void> {
   const generation = vaultGeneration;
-  const cached = await loadVaultSnapshot();
+  const cached = await loadVaultSnapshot(currentAccountId());
   assertVaultGeneration(generation);
   if (!cached) {
     throw new Error(
@@ -709,6 +726,7 @@ export function setVaultUnlockKey(key: VaultSymmetricKey): void {
  * IndexedDB cache is kept for the next offline unlock.
  */
 function clearVaultMemory(): void {
+  rejectUnlock?.(new Error("Vault session changed"));
   vaultGeneration++;
   fullSyncRevision = null;
   syncPromise = null;
@@ -735,32 +753,55 @@ function clearVaultMemory(): void {
 
 export function lock(): void {
   clearVaultMemory();
-  broadcastVaultEvent({ type: "locked" });
+  const accountId = currentAccountId();
+  if (accountId) broadcastVaultEvent({ type: "locked", accountId });
 }
 
-/**
- * Full logout: lock vault, clear IndexedDB cache, clear auth token.
- */
-export async function logout(): Promise<void> {
+// Switching only locks this tab. A fresh document also drops component state,
+// pending forms and realtime subscriptions tied to the previous account.
+export function leaveVault() {
   clearVaultMemory();
-  const revokeSession = apiLogout();
-  try {
-    await clearVaultSnapshot();
-  } finally {
-    broadcastVaultEvent({ type: "logged-out" });
-    await revokeSession;
-  }
+  setMemoryAccessToken(null);
+}
+
+export function switchAccount(id?: string) {
+  leaveVault();
+  if (id) selectAccount(id);
+  window.location.replace(id ? "/vault/unlock" : "/login?add=1");
+}
+
+export async function logout(all = false): Promise<void> {
+  const current = currentAccountId();
+  const ids = new Set(all ? accounts().map(({ id }) => id) : []);
+  if (current) ids.add(current);
+  leaveVault();
+  const revocations = Array.from(ids, (accountId) => {
+    forgetAccount(accountId);
+    broadcastVaultEvent({ type: "logged-out", accountId });
+    return apiLogout(accountId);
+  });
+  // A direct visit to /login can leave a pre-upgrade cookie unmigrated.
+  if (all) revocations.push(apiLogout("legacy"));
+  await Promise.all([
+    ...revocations,
+    all
+      ? clearAllVaultSnapshots()
+      : current
+        ? clearVaultSnapshot(current)
+        : undefined,
+  ]);
 }
 
 async function applyRemoteVaultEvent(event: VaultEvent): Promise<void> {
+  if (!event.accountId || event.accountId !== currentAccountId()) return;
   if (event.type === "locked") {
     clearVaultMemory();
     window.location.replace("/vault/unlock?reason=remote");
     return;
   }
   if (event.type === "logged-out") {
-    clearVaultMemory();
-    void apiLogout();
+    leaveVault();
+    forgetAccount(event.accountId);
     window.location.replace("/login?reason=remote");
     return;
   }
@@ -770,8 +811,14 @@ async function applyRemoteVaultEvent(event: VaultEvent): Promise<void> {
     _vault.profile?.id !== event.accountId
   )
     return;
-  const cached = await loadVaultSnapshot();
-  if (!cached || cached.accountId !== event.accountId) return;
+  const generation = vaultGeneration;
+  const cached = await loadVaultSnapshot(event.accountId);
+  if (
+    generation !== vaultGeneration ||
+    !cached ||
+    cached.accountId !== event.accountId
+  )
+    return;
   if (cached.profile.key !== currentWrappedKey) {
     await reconcileVaultData();
     return;

@@ -11,9 +11,7 @@ import * as usersDb from "./db/users";
 import type { LoginDeviceSession } from "./identity-session";
 
 export type RefreshIdentitySessionFailure =
-  | "invalid_refresh_token"
-  | "inactive_account"
-  | "invalid_device_session";
+  "invalid_refresh_token" | "inactive_account" | "invalid_device_session";
 
 export type RefreshIdentitySessionResult =
   | {
@@ -66,6 +64,7 @@ export async function refreshIdentitySession(args: {
   db: Kysely<DB>;
   dialect: D1Dialect;
   rawToken: string;
+  accountId?: string;
   jwtSecret: string;
   clientId?: string;
 }): Promise<RefreshIdentitySessionResult> {
@@ -73,7 +72,8 @@ export async function refreshIdentitySession(args: {
     args.db,
     args.rawToken,
   );
-  if (!record) return { ok: false, reason: "invalid_refresh_token" };
+  if (!record || (args.accountId && record.userId !== args.accountId))
+    return { ok: false, reason: "invalid_refresh_token" };
 
   const user = await usersDb.getUserById(args.db, record.userId);
   if (user?.status !== "active") {

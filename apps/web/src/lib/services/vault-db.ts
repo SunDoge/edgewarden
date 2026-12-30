@@ -84,10 +84,7 @@ export async function saveVaultSnapshot(
   data: Omit<VaultSnapshot, "accountId" | "syncedAt">,
 ): Promise<void> {
   const accountId = data.profile.id;
-  await db.transaction("rw", db.vaultByAccount, db.meta, async () => {
-    await db.vaultByAccount.put({ accountId, ...data, syncedAt: Date.now() });
-    await db.meta.put({ key: "activeAccountId", value: accountId });
-  });
+  await db.vaultByAccount.put({ accountId, ...data, syncedAt: Date.now() });
 }
 
 export async function saveValidatedVaultSnapshot(
@@ -132,12 +129,17 @@ export async function updateVaultSnapshotResource(
   });
 }
 
-export async function loadVaultSnapshot(): Promise<VaultSnapshot | undefined> {
-  const active = await db.meta.get("activeAccountId");
-  return active ? db.vaultByAccount.get(active.value) : undefined;
+export async function loadVaultSnapshot(
+  accountId: string | undefined,
+): Promise<VaultSnapshot | undefined> {
+  return accountId ? db.vaultByAccount.get(accountId) : undefined;
 }
 
-export async function clearVaultSnapshot(): Promise<void> {
+export async function clearVaultSnapshot(accountId: string): Promise<void> {
+  await db.vaultByAccount.delete(accountId);
+}
+
+export async function clearAllVaultSnapshots(): Promise<void> {
   const legacyVault = db.table("vault");
   await db.transaction(
     "rw",
