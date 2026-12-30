@@ -29,6 +29,13 @@ import { errorResponse } from "../../utils/response";
 import { now } from "../../utils/time";
 import { loadCipherResponse } from "./response";
 
+// Both lists contain unique IDs after resolving the member's grants.
+function assignmentsChanged(current: string[], next: string[]) {
+  if (current.length !== next.length) return true;
+  const existing = new Set(current);
+  return next.some((id) => !existing.has(id));
+}
+
 async function updateCollections(
   c: Context<HonoEnv, string, { out: { json: CipherCollectionsInput } }>,
   v2: boolean,
@@ -51,6 +58,10 @@ async function updateCollections(
       access.error,
       access.error.includes("not found") ? 404 : 403,
     );
+  // Replaying an assignment must not invalidate an open Bitwarden editor.
+  if (!assignmentsChanged(current, access.collectionIds))
+    return collectionResponse(c, cipher.id, v2);
+
   const previousRecipients = await readCipherAudience(db, cipher.id, {
     organizationId: cipher.org_id,
   })
@@ -112,9 +123,17 @@ async function updateCollections(
   if (updated.numAffectedRows !== 1n)
     return errorResponse("Cipher changed during collection update", 409);
   c.set("previousCipherRecipients", previousRecipients);
+  return collectionResponse(c, cipher.id, v2);
+}
+
+async function collectionResponse(
+  c: Context<HonoEnv>,
+  cipherId: string,
+  v2: boolean,
+) {
   const response = await loadCipherResponse(
     c,
-    cipher.id,
+    cipherId,
     undefined,
     "cipherMiniDetails",
   );
@@ -218,8 +237,13 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
       });
     }
 
-    const firstCipher = ciphers.at(0);
-    if (!firstCipher) return errorResponse("Cipher not found", 404);
+    if (!ciphers.length) return errorResponse("Cipher not found", 404);
+    const changes = updates.filter(({ current, collectionIds }) =>
+      assignmentsChanged(current, collectionIds),
+    );
+    const firstCipher = changes.at(0);
+    if (!firstCipher) return new Response(null, { status: 200 });
+    const changedIds = changes.map(({ id }) => id);
     const timestamp = now();
     const mutationToken = crypto.randomUUID();
     const session = sessionIdentityQuery(db, c.get("payload")).select("id");
@@ -230,14 +254,14 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
       .where("org_id", "=", body.organizationId)
       .where("mutation_token", "=", mutationToken);
     const assignments = JSON.stringify(
-      updates.map(({ id, collectionIds }) => ({ id, collectionIds })),
+      changes.map(({ id, collectionIds }) => ({ id, collectionIds })),
     );
-    // Claim the complete snapshot before changing any links. The shared token
-    // fences every follow-up statement in the same transactional D1 batch.
+    // Validate the complete snapshot, but only claim and rewrite changed items.
     const [claimed, active] = await c.get("dbDialect").batch([
       bulkCipherMutationClaimQuery(db, ciphers, mutationToken, {
         organizationId: body.organizationId,
       })
+        .where(textColumnInJson("id", changedIds))
         .set({ updated_at: sql<number>`MAX(updated_at + 1, ${timestamp})` })
         .where(({ exists }) => exists(session))
         .where(access.writeGuard)
@@ -267,7 +291,7 @@ export const updateCipherCollectionsBulk = factory.createHandlers(
     ]);
     if (!active.rows.length)
       return errorResponse("Invalid or expired session", 401);
-    if (claimed.numAffectedRows !== BigInt(ciphers.length))
+    if (claimed.numAffectedRows !== BigInt(changes.length))
       return errorResponse("Ciphers changed during collection update", 409);
     c.set("organizationVaultMutation", body.organizationId);
     return new Response(null, { status: 200 });

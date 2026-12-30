@@ -2123,6 +2123,17 @@ export function registerAdminOrganizationScenarios(
 
       deliveries.clear();
       const previousRevision = await ownerRevision();
+      const replay = await send(`${path}/collections_v2`, "PUT", {
+        collectionIds: [hidden, visible],
+      });
+      assert.equal(replay.status, 200);
+      assert.equal(
+        (await replay.json<{ cipher: { revisionDate: string } }>()).cipher
+          .revisionDate,
+        cipher.revisionDate,
+      );
+      assert.equal(await ownerRevision(), previousRevision);
+      assert.equal(deliveries.size, 0);
       assert.equal(
         (
           await send(
@@ -2163,6 +2174,28 @@ export function registerAdminOrganizationScenarios(
         (await send(path, "GET", undefined, context.memberAccessToken)).status,
         404,
       );
+
+      deliveries.clear();
+      const latestRevision = await ownerRevision();
+      const stale = await send(path, "PUT", {
+        type: 2,
+        name: "stale-note",
+        organizationId: orgId,
+        lastKnownRevisionDate: cipher.revisionDate,
+      });
+      assert.equal(stale.status, 409);
+      assert.equal(await ownerRevision(), latestRevision);
+      assert.equal(deliveries.size, 1);
+      const retry = deliveries.get(owner.id);
+      assert.ok(retry?.type === "vault-resource");
+      assert.equal(retry.id, cipher.id);
+      assert.equal(retry.contextId, null);
+      const current = await (await send(path, "GET")).json<{
+        name: string;
+        revisionDate: string;
+      }>();
+      assert.equal(current.name, "encrypted-note");
+      assert.equal(retry.resourceRevisionDate, current.revisionDate);
 
       deliveries.clear();
       assert.equal(
@@ -2309,6 +2342,35 @@ export function registerAdminOrganizationScenarios(
           })
         ).status,
         200,
+      );
+      assert.equal(deliveries.size, 0);
+
+      // A mixed batch should advance only the item that gains a collection.
+      const second = await send("/api/ciphers/create", "POST", {
+        cipher: { type: 2, name: "second-note", organizationId: orgId },
+        collectionIds: [visible],
+      });
+      const other = await second.json<{ id: string; revisionDate: string }>();
+      const revision = async (url: string) =>
+        (await (await send(url, "GET")).json<{ revisionDate: string }>())
+          .revisionDate;
+      const before = await revision(path);
+      deliveries.clear();
+      assert.equal(
+        (
+          await send("/api/ciphers/bulk-collections", "POST", {
+            organizationId: orgId,
+            cipherIds: [cipher.id, other.id],
+            collectionIds: [hidden],
+            removeCollections: false,
+          })
+        ).status,
+        200,
+      );
+      assert.equal(await revision(path), before);
+      assert.notEqual(
+        await revision(`/api/ciphers/${other.id}`),
+        other.revisionDate,
       );
       assert.equal(deliveries.size, 3);
       assert.ok(

@@ -578,6 +578,12 @@ export async function verifyBrowserExtension(
         await page
           .getByTestId("custom-hidden-field")
           .fill("test-only-recovery");
+        // Another client re-submits the same collections while the editor is open.
+        const reassigned = await fetch(
+          new URL(`/api/ciphers/${originalCipher.id}/collections_v2`, server),
+          { method: "PUT", headers, body: JSON.stringify({ collectionIds }) },
+        );
+        assert.equal(reassigned.status, 200);
         await page.getByRole("button", { name: "Save", exact: true }).click();
         await page.waitForURL(/#\/view-cipher\?/);
         // Reopen the saved item without a manual sync to exercise the revision returned by PUT.

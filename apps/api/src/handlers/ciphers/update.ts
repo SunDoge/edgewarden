@@ -24,8 +24,9 @@ import * as attachmentsDb from "../../services/db/attachments";
 import * as ciphersDb from "../../services/db/ciphers";
 import type { EdgewardenBatchQuery } from "../../services/db/d1-dialect";
 import * as foldersDb from "../../services/db/folders";
+import { publishVaultChange } from "../../services/realtime";
 import { errorResponse } from "../../utils/response";
-import { now, optionalIsoToUnix } from "../../utils/time";
+import { now, optionalIsoToUnix, toIso } from "../../utils/time";
 import { prepareCipherAttachmentMutations } from "../../services/ciphers/attachment-mutation";
 import { loadCipherResponse } from "./response";
 
@@ -64,6 +65,45 @@ export const getCipherAdmin = factory.createHandlers(async (c) => {
   );
   return response ? c.json(response) : errorResponse("Not found", 404);
 });
+
+function updateConflict(c: Context<HonoEnv>, revisionDeltaSeconds?: number) {
+  const cipher = c.get("cipher");
+  console.warn(
+    JSON.stringify({
+      event: "cipher.update.conflict",
+      requestId: c.req.header("cf-ray") ?? crypto.randomUUID(),
+      scope: cipher.org_id ? "organization" : "personal",
+      reason:
+        revisionDeltaSeconds === undefined
+          ? "write_guard"
+          : "revision_mismatch",
+      revisionDeltaSeconds,
+    }),
+  );
+  // Re-send the current item revision only to the stale user's devices.
+  // A null context includes the submitting extension if it missed the update.
+  if (
+    revisionDeltaSeconds !== undefined &&
+    revisionDeltaSeconds > 0 &&
+    !c.get("organizationCipherAdminGuard")
+  ) {
+    c.executionCtx.waitUntil(
+      publishVaultChange(c.env, [c.get("user").id], cipher.updated_at, {
+        resource: "cipher",
+        id: cipher.id,
+        action: "upsert",
+        operation: "update",
+        organizationId: cipher.org_id,
+        resourceRevisionDate: toIso(cipher.updated_at),
+        contextId: null,
+      }),
+    );
+  }
+  return errorResponse(
+    "Cipher has been modified since it was last retrieved. Sync your vault and reopen the item before trying again.",
+    409,
+  );
+}
 
 // PUT /api/ciphers/:id
 const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
@@ -122,10 +162,7 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
       Date.parse(body.lastKnownRevisionDate) / 1000,
     );
     if (expectedRevision !== cipher.updated_at) {
-      return errorResponse(
-        "Cipher has been modified since it was last retrieved",
-        409,
-      );
+      return updateConflict(c, cipher.updated_at - expectedRevision);
     }
   }
 
@@ -218,10 +255,7 @@ const updateCipherFromBody = async (c: Context<HonoEnv>, body: CipherInput) => {
   if (!active.rows.length)
     return errorResponse("Invalid or expired session", 401);
   if (updateResult.numAffectedRows === 0n) {
-    return errorResponse(
-      "Cipher has been modified since it was last retrieved",
-      409,
-    );
+    return updateConflict(c);
   }
   const updated = await ciphersDb.getCipherById(db, cipher.id, user.id);
   if (!updated) {
