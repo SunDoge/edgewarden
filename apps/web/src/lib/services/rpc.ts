@@ -1,3 +1,10 @@
+import {
+  accountHeader,
+  accountToRestore,
+  forgetAccount,
+  rememberAccount,
+  type WebAccount,
+} from "./web-accounts";
 import type { AppType } from "@edgewarden/api/contract";
 import { hc } from "hono/client";
 import { getOrCreateDeviceIdentifier } from "./client-device";
@@ -32,13 +39,18 @@ async function refreshWebAccessToken(
 ): Promise<string | null> {
   if (typeof window === "undefined") return null;
   if (!refreshInFlight) {
+    const id = accountToRestore();
+    if (id === "") return null;
     const generation = sessionGeneration;
     const pending = (async () => {
       const response = await fetchImpl(
         new URL("/identity/connect/token", requestUrl),
         {
           method: "POST",
-          headers: { "content-type": "application/x-www-form-urlencoded" },
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            [accountHeader]: id ?? "legacy",
+          },
           credentials: "include",
           body: new URLSearchParams({
             grant_type: "refresh_token",
@@ -47,12 +59,28 @@ async function refreshWebAccessToken(
         },
       );
       if (!response.ok) {
-        if (generation === sessionGeneration) accessTokenInMemory = null;
+        if (generation === sessionGeneration) {
+          // A rejected restore is terminal for this cookie. Transport errors
+          // and rate limits leave the saved account available for retry.
+          if (id && !accessTokenInMemory && response.status === 400)
+            forgetAccount(id);
+          accessTokenInMemory = null;
+        }
         return null;
       }
-      const body = (await response.json()) as { access_token?: string };
+      const body = (await response.json()) as {
+        access_token?: string;
+        web_account?: WebAccount;
+      };
       if (generation !== sessionGeneration) return null;
-      accessTokenInMemory = body.access_token ?? null;
+      if (
+        !body.web_account ||
+        !body.access_token ||
+        (id && body.web_account.id !== id)
+      )
+        return null;
+      rememberAccount(body.web_account);
+      accessTokenInMemory = body.access_token;
       return accessTokenInMemory;
     })().finally(() => {
       if (refreshInFlight === pending) refreshInFlight = null;
@@ -112,11 +140,14 @@ async function authenticatedFetch(
   if (typeof window !== "undefined" && !headers.has("X-Device-Identifier"))
     headers.set("X-Device-Identifier", getOrCreateDeviceIdentifier());
 
+  if (String(input).endsWith("/identity/connect/token"))
+    headers.set(accountHeader, "new");
   const response = await fetchImpl(input, {
     ...init,
     headers,
     credentials: "same-origin",
   });
+  if (generation !== sessionGeneration) throw new Error("Session changed");
   if (response.ok) return response;
   const requestUrl = new URL(
     typeof input === "string"
@@ -127,14 +158,21 @@ async function authenticatedFetch(
     typeof window === "undefined" ? "http://localhost" : window.location.origin,
   );
   if (
+    token &&
     response.status === 401 &&
     generation === sessionGeneration &&
     !requestUrl.pathname.endsWith("/identity/connect/token")
   ) {
     const refreshed = await refreshWebAccessToken(fetchImpl, requestUrl);
-    if (refreshed) {
+    if (refreshed && generation === sessionGeneration) {
       headers.set("authorization", `Bearer ${refreshed}`);
-      return fetchImpl(input, { ...init, headers, credentials: "same-origin" });
+      const retry = await fetchImpl(input, {
+        ...init,
+        headers,
+        credentials: "same-origin",
+      });
+      if (generation !== sessionGeneration) throw new Error("Session changed");
+      return retry;
     }
   }
 
@@ -179,3 +217,11 @@ export async function rpcJson<T>(response: { json(): Promise<T> }): Promise<T> {
 
 /** Await a successful RPC whose response deliberately has no body (for example 204). */
 export function rpcVoid(_response: Response): void {}
+
+export async function readLoginToken<T>(response: {
+  json(): Promise<unknown>;
+}): Promise<T> {
+  const token = (await response.json()) as T & { web_account: WebAccount };
+  rememberAccount(token.web_account);
+  return token;
+}

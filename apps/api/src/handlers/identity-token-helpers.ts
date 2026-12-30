@@ -1,4 +1,4 @@
-import { getCookie, setCookie } from "hono/cookie";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { Kysely, Selectable } from "kysely";
 import { LIMITS } from "../config";
 import { decryptCredential } from "../services/credential-protection";
@@ -110,6 +110,9 @@ export function buildTokenResponse(
 ) {
   return {
     access_token: accessToken,
+    ...(!exposeRefreshToken
+      ? { web_account: { id: user.id, email: user.email } }
+      : {}),
     expires_in: LIMITS.auth.accessTokenTtlSeconds,
     token_type: "Bearer",
     ...(exposeRefreshToken && refreshToken
@@ -133,10 +136,26 @@ export function buildTokenResponse(
   };
 }
 
-export function webRefreshCookieName(requestUrl: string): string {
-  return new URL(requestUrl).protocol === "https:"
-    ? "__Host-edgewarden_refresh"
-    : "edgewarden_refresh";
+export const accountHeader = "X-Edgewarden-Account";
+
+export function webRefreshCookieName(
+  requestUrl: string,
+  accountId?: string,
+): string {
+  const base =
+    new URL(requestUrl).protocol === "https:"
+      ? "__Host-edgewarden_refresh"
+      : "edgewarden_refresh";
+  return accountId ? `${base}_${accountId}` : base;
+}
+
+// Old web clients omit the header. Only an explicit upgrade may read their
+// cookie on behalf of a new client. Never fall back from a missing named cookie.
+export function selectedCookieAccount(selector?: string) {
+  if (selector === undefined || selector === "legacy") return undefined;
+  return /^[a-zA-Z0-9_-]{1,128}$/.test(selector) && selector !== "new"
+    ? selector
+    : null;
 }
 
 export function usesVaultCookies(body: {
@@ -156,14 +175,30 @@ export function usesVaultCookies(body: {
 export function setWebRefreshCookie(
   c: Parameters<typeof setCookie>[0],
   token: string,
+  userId: string,
 ): void {
-  setCookie(c, webRefreshCookieName(c.req.url), token, {
-    httpOnly: true,
-    secure: new URL(c.req.url).protocol === "https:",
-    sameSite: "Strict",
-    path: "/",
-    maxAge: LIMITS.auth.refreshTokenTtlSeconds,
-  });
+  const selector = c.req.header(accountHeader);
+  if (selector === "legacy") {
+    deleteCookie(c, webRefreshCookieName(c.req.url), {
+      path: "/",
+      secure: new URL(c.req.url).protocol === "https:",
+    });
+  }
+  setCookie(
+    c,
+    webRefreshCookieName(
+      c.req.url,
+      selector === undefined ? undefined : userId,
+    ),
+    token,
+    {
+      httpOnly: true,
+      secure: new URL(c.req.url).protocol === "https:",
+      sameSite: "Strict",
+      path: "/",
+      maxAge: LIMITS.auth.refreshTokenTtlSeconds,
+    },
+  );
 }
 
 function rememberedDeviceCookieName(requestUrl: string, userId: string) {

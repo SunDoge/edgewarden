@@ -1,15 +1,7 @@
 <script lang="ts">
-  import {
-    LogOut,
-    Menu,
-    MoreVertical,
-    RefreshCw,
-    ShieldCheck,
-    TriangleAlert,
-    WifiOff,
-  } from "@lucide/svelte";
+  import { Menu, RefreshCw, ShieldCheck, TriangleAlert, WifiOff } from "@lucide/svelte";
   import { Button } from "#lib/components/ui/button/index.js";
-  import * as DropdownMenu from "#lib/components/ui/dropdown-menu/index.js";
+  import AccountMenu from "#lib/components/vault/AccountMenu.svelte";
   import * as Alert from "#lib/components/ui/alert/index.js";
   import { Badge } from "#lib/components/ui/badge/index.js";
   import { Spinner } from "#lib/components/ui/spinner/index.js";
@@ -22,10 +14,8 @@
 
   let {
     onOpenNavigation,
-    onLogout,
   }: {
     onOpenNavigation: () => void;
-    onLogout: () => void | Promise<void>;
   } = $props();
 
   let syncStatus = $derived.by(() => {
@@ -71,9 +61,9 @@
         <WifiOff data-icon="inline-start" />{m.vault_offline_cache()}
       </Badge>
     {:else}
-      <Badge class="hidden md:inline-flex" variant="secondary"
-        >{m.vault_zero_knowledge_protected()}</Badge
-      >
+      <Badge class="hidden md:inline-flex" variant="secondary">
+        {m.vault_zero_knowledge_protected()}
+      </Badge>
     {/if}
   </div>
   <div class="flex items-center gap-2">
@@ -101,38 +91,7 @@
       {#if vault.isSyncing}<Spinner />{:else}<RefreshCw />{/if}
     </Button>
     <LanguageSwitcher /><ThemeToggle />
-    <Button
-      variant="ghost"
-      size="sm"
-      onclick={onLogout}
-      class="hidden text-muted-foreground sm:inline-flex"
-      aria-label={m.vault_lock_and_logout()}
-    >
-      <LogOut data-icon="inline-start" /><span>{m.vault_lock_and_logout()}</span>
-    </Button>
-    <DropdownMenu.Root>
-      <DropdownMenu.Trigger>
-        {#snippet child({ props })}<Button
-            {...props}
-            variant="ghost"
-            size="icon"
-            class="sm:hidden"
-            aria-label={m.vault_more_actions()}
-          >
-            <MoreVertical />
-          </Button>{/snippet}
-      </DropdownMenu.Trigger>
-      <DropdownMenu.Content align="end">
-        <DropdownMenu.Group>
-          <DropdownMenu.Item onclick={() => syncVaultData()} disabled={vault.isSyncing}>
-            <RefreshCw />{m.vault_sync_now()}
-          </DropdownMenu.Item>
-          <DropdownMenu.Item onclick={onLogout} variant="destructive">
-            <LogOut />{m.vault_lock_and_logout()}
-          </DropdownMenu.Item>
-        </DropdownMenu.Group>
-      </DropdownMenu.Content>
-    </DropdownMenu.Root>
+    <AccountMenu mode="header" />
   </div>
 </header>
 

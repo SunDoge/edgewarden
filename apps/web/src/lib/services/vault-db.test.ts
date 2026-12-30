@@ -2,6 +2,7 @@ import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   clearVaultSnapshot,
+  clearAllVaultSnapshots,
   db,
   loadVaultSnapshot,
   saveVaultSnapshot,
@@ -58,7 +59,11 @@ describe("encrypted vault cache", () => {
     await saveVaultSnapshot(snapshot("first"));
     await saveVaultSnapshot(snapshot("second"));
     expect(await db.vaultByAccount.count()).toBe(2);
-    const active = await loadVaultSnapshot();
+    expect(await loadVaultSnapshot(undefined)).toBeUndefined();
+    expect((await loadVaultSnapshot("first"))?.accountId).toBe("first");
+    await clearVaultSnapshot("first");
+    expect(await loadVaultSnapshot("first")).toBeUndefined();
+    const active = await loadVaultSnapshot("second");
     expect(active?.accountId).toBe("second");
     expect(active?.ciphers[0]?.name).toBe("2.encrypted-cipher-name");
     expect(active?.sends[0]?.name).toBe("2.encrypted-send-name");
@@ -68,10 +73,10 @@ describe("encrypted vault cache", () => {
     await saveVaultSnapshot(snapshot("first"));
     await saveVaultSnapshot(snapshot("second"));
     await db.table("vault").put({ id: 1, ...snapshot("legacy"), syncedAt: 1 });
-    await clearVaultSnapshot();
+    await clearAllVaultSnapshots();
     expect(await db.vaultByAccount.count()).toBe(0);
     expect(await db.table("vault").count()).toBe(0);
-    expect(await loadVaultSnapshot()).toBeUndefined();
+    expect(await loadVaultSnapshot("account")).toBeUndefined();
   });
 
   it("does not overwrite the last good snapshot after validation fails", async () => {
@@ -80,7 +85,7 @@ describe("encrypted vault cache", () => {
     invalid.ciphers[0].name = "corrupted-ciphertext";
 
     expect(await saveValidatedVaultSnapshot(invalid, false)).toBe(false);
-    expect((await loadVaultSnapshot())?.ciphers[0]?.name).toBe(
+    expect((await loadVaultSnapshot("account"))?.ciphers[0]?.name).toBe(
       "2.encrypted-cipher-name",
     );
   });
@@ -96,10 +101,10 @@ describe("encrypted vault cache", () => {
         { id: "account-cipher", name: "2.updated-name" } as any,
       ),
     ).toBe(true);
-    expect((await loadVaultSnapshot())?.ciphers[0]?.name).toBe(
+    expect((await loadVaultSnapshot("account"))?.ciphers[0]?.name).toBe(
       "2.updated-name",
     );
-    expect((await loadVaultSnapshot())?.folders).toHaveLength(1);
+    expect((await loadVaultSnapshot("account"))?.folders).toHaveLength(1);
 
     expect(
       await updateVaultSnapshotResource(
@@ -109,6 +114,6 @@ describe("encrypted vault cache", () => {
         "account-send",
       ),
     ).toBe(true);
-    expect((await loadVaultSnapshot())?.sends).toEqual([]);
+    expect((await loadVaultSnapshot("account"))?.sends).toEqual([]);
   });
 });

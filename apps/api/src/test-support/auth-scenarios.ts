@@ -756,6 +756,65 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
     }
   });
 
+  test("selects and revokes only the requested web account in a shared cookie jar", async () => {
+    const post = (
+      selector: string,
+      cookie: string,
+      form: Record<string, string>,
+      endpoint = "token",
+    ) =>
+      request(`/identity/connect/${endpoint}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "X-Edgewarden-Account": selector,
+          cookie,
+        },
+        body: new URLSearchParams(form),
+      });
+    async function login(username: string) {
+      const result = await post("new", "", {
+        grant_type: "password",
+        client_id: "web",
+        username,
+        password: MASTER_PASSWORD_HASH,
+        deviceIdentifier: "shared-web-device",
+        deviceType: "14",
+      });
+      assert.equal(result.status, 200, await result.clone().text());
+      const { web_account } = await result.json<{
+        web_account: { id: string; email: string };
+      }>();
+      assert.equal(web_account.email, username);
+      const cookie = result.headers.get("set-cookie")?.split(";")[0] ?? "";
+      assert.ok(cookie.includes(`edgewarden_refresh_${web_account.id}=`));
+      return { id: web_account.id, cookie };
+    }
+    const a = await login(EMAIL);
+    const b = await login(MEMBER_EMAIL);
+    const jar = `${a.cookie}; ${b.cookie}`;
+    const refresh = (id: string, cookie = jar) =>
+      post(id, cookie, { grant_type: "refresh_token", client_id: "web" });
+    for (const { id } of [a, b]) {
+      const result = await refresh(id);
+      assert.equal(result.status, 200);
+      assert.equal(
+        (await result.json<{ web_account: { id: string } }>()).web_account.id,
+        id,
+      );
+    }
+    assert.equal(
+      (await refresh(a.id, b.cookie.replace(b.id, a.id))).status,
+      400,
+    );
+    assert.equal((await refresh(a.id, b.cookie)).status, 400);
+    const revoked = await post(a.id, jar, { token: "" }, "revocation");
+    assert.equal(revoked.status, 200);
+    assert.ok(revoked.headers.get("set-cookie")?.includes(`refresh_${a.id}=`));
+    assert.equal((await refresh(a.id)).status, 400);
+    assert.equal((await refresh(b.id)).status, 200);
+  });
+
   test("keeps web refresh tokens out of JavaScript-readable responses", async () => {
     const login = await request("/identity/connect/token", {
       method: "POST",
@@ -794,6 +853,25 @@ export function registerAuthScenarios(context: AuthScenarioContext): void {
     const refreshedCookie =
       (refreshed.headers.get("set-cookie") ?? "").split(";")[0] ||
       cookie.split(";")[0];
+    const migrated = await request("/identity/connect/token", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "X-Edgewarden-Account": "legacy",
+        cookie: refreshedCookie,
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: "web",
+      }),
+    });
+    assert.equal(migrated.status, 200);
+    const { web_account } = await migrated.json<{
+      web_account: { id: string };
+    }>();
+    const updated = migrated.headers.get("set-cookie") ?? "";
+    assert.ok(updated.includes(`edgewarden_refresh_${web_account.id}=`));
+    assert.match(updated, /edgewarden_refresh=;[^,]*Max-Age=0/i);
     const revoked = await request("/identity/connect/revocation", {
       method: "POST",
       headers: {

@@ -3,6 +3,7 @@
   import { goto, preloadCode } from "$app/navigation";
   import { page } from "$app/state";
   import { createRealtimeTicketApi, fetchRevisionDateApi } from "#lib/services/api-vault.ts";
+  import { currentAccountId } from "#lib/services/web-accounts.ts";
   import { isLoggedIn } from "#lib/services/api-auth.ts";
   import { getCurrentDeviceIdentifier } from "#lib/services/client-device.ts";
   import {
@@ -34,11 +35,6 @@
   let mobileNavigationOpen = $state(false);
   let authRequestRefreshVersion = $state(0);
 
-  async function handleLogout() {
-    await logout();
-    await goto("/login");
-  }
-
   onMount(() => {
     let disposed = false;
     const preferencesChanged = () => {
@@ -50,7 +46,8 @@
     window.addEventListener(CLIENT_PREFERENCES_CHANGED_EVENT, preferencesChanged);
     window.addEventListener("storage", storageChanged);
     void (async () => {
-      await restoreWebSession();
+      await restoreWebSession().catch(() => false);
+      if (disposed) return;
       if (!isLoggedIn()) {
         await goto("/login");
         return;
@@ -88,6 +85,7 @@
 
   $effect(() => {
     if (!ready || !isLoggedIn()) return;
+    const accountId = currentAccountId();
     const unlocked = vault.isUnlocked;
     let realtimeCaughtUp = false;
     const watcher = new VaultRevisionWatcher({
@@ -107,6 +105,7 @@
       getTicket: async () => (await createRealtimeTicketApi()).token,
       deviceIdentifier: getCurrentDeviceIdentifier(),
       onLogout: async () => {
+        if (accountId !== currentAccountId()) return;
         watcher.stop();
         try {
           await logout();
@@ -140,7 +139,7 @@
         showBrowserNotification(m.ui_new_device_login_request(), {
           body: m.ui_verify_the_fingerprint_phrase_and_device_information_before_approving(),
           icon: "/edgewarden-icon.svg",
-          tag: "edgewarden-auth-request",
+          tag: `edgewarden-auth-request-${accountId}`,
           targetUrl: "/vault/settings?tab=security#device-login-requests",
         });
       },
@@ -201,7 +200,7 @@
     <div class="min-h-screen">{@render children()}</div>
   {:else}
     <div class="flex h-screen flex-col overflow-hidden bg-muted/30">
-      <VaultHeader onOpenNavigation={() => (mobileNavigationOpen = true)} onLogout={handleLogout} />
+      <VaultHeader onOpenNavigation={() => (mobileNavigationOpen = true)} />
       <AuthRequestBanner
         email={vault.profile?.email ?? ""}
         refreshVersion={authRequestRefreshVersion}

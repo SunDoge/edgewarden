@@ -45,12 +45,13 @@ export async function verifyWebVault({
   });
   try {
     const primary = await browser.newPage();
-    const other = await browser.newPage();
+    const other = await (await browser.newContext()).newPage();
     await primary.clock.install();
     async function signIn(page: typeof primary, account = email) {
       page.setDefaultTimeout(15_000);
       page.setDefaultNavigationTimeout(15_000);
-      await page.goto(`${server}/login`);
+      if (new URL(page.url()).pathname !== "/login")
+        await page.goto(`${server}/login`);
       await page.getByLabel("Email address", { exact: true }).fill(account);
       await page.getByLabel("Master password", { exact: true }).fill(password);
       await page
@@ -186,7 +187,9 @@ export async function verifyWebVault({
     await sendOwner.locator('a[href="/vault/sends"]').click();
     await sendOwner.locator('button[aria-label="New Send"]').click();
     const sendName = sendOwner.getByLabel("Send name", { exact: true });
-    const sendExpiration = sendOwner.getByLabel("Expiration date", { exact: true });
+    const sendExpiration = sendOwner.getByLabel("Expiration date", {
+      exact: true,
+    });
     const sendDeletion = sendOwner.getByLabel("Deletion date", { exact: true });
     const sendTitle = "Send with an expiration date";
     const expiresAt = Math.floor(Date.now() / 60_000) * 60_000 + 86_400_000;
@@ -417,6 +420,58 @@ export async function verifyWebVault({
     await item(other, serverWinner).waitFor();
     console.log(
       "[web vault] Approved a locked browser from a second device and decrypted its existing vault",
+    );
+
+    async function accountAction(page: typeof primary, name: string) {
+      await page.getByRole("button", { name: "Switch account" }).click();
+      await page.getByRole("menuitem", { name, exact: true }).click();
+    }
+    await accountAction(other, "Add account");
+    await other.waitForURL(`${server}/login?add=1`);
+    await signIn(other, recipientEmail);
+    const secondTab = await other.context().newPage();
+    await secondTab.goto(`${server}/vault/unlock`);
+    await secondTab.getByText(recipientEmail, { exact: true }).waitFor();
+    await accountAction(other, email);
+    await other.getByText(email, { exact: true }).waitFor();
+    await other.getByLabel("Master password", { exact: true }).fill(password);
+    await other
+      .getByRole("button", { name: "Unlock vault", exact: true })
+      .click();
+    await item(other, serverWinner).waitFor();
+    await secondTab.reload();
+    await secondTab.getByText(recipientEmail, { exact: true }).waitFor();
+    await secondTab
+      .getByLabel("Master password", { exact: true })
+      .fill(password);
+    await secondTab
+      .getByRole("button", { name: "Unlock vault", exact: true })
+      .click();
+    await secondTab.waitForURL(`${server}/vault`);
+    await accountAction(other, "Lock vault");
+    await other.waitForURL(`${server}/vault/unlock`);
+    await secondTab
+      .getByRole("button", { name: "New item", exact: true })
+      .waitFor();
+    await accountAction(secondTab, "Sign out of this account");
+    await secondTab.waitForURL(`${server}/login`);
+    await other.reload();
+    await other.getByText(email, { exact: true }).waitFor();
+    await signIn(secondTab, recipientEmail);
+    secondTab.once("dialog", (dialog: { accept(): Promise<void> }) =>
+      dialog.accept(),
+    );
+    await accountAction(secondTab, "Sign out of all accounts");
+    await secondTab.waitForURL(`${server}/login`);
+    await other.waitForURL(`${server}/login?reason=remote`);
+    assert.equal(
+      (await other.context().cookies()).some(({ name }: { name: string }) =>
+        name.includes("edgewarden_refresh"),
+      ),
+      false,
+    );
+    console.log(
+      "[web vault] Switched accounts and verified isolated tabs, single and all-account sign out",
     );
   } finally {
     await browser.close();

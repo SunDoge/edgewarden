@@ -7,7 +7,7 @@ import {
   getOrCreateDeviceIdentifier,
   WEB_DEVICE_TYPE,
 } from "./client-device";
-import { rpc, rpcJson, rpcVoid } from "./rpc";
+import { rpc, rpcJson, rpcVoid, readLoginToken } from "./rpc";
 import {
   decodeAccountUserKey,
   decryptAccountKeyEnvelope,
@@ -183,8 +183,7 @@ export type DeviceUnlockRequest = {
 };
 
 export type DeviceUnlockKey =
-  | { vaultKey: VaultSymmetricKey }
-  | { masterKey: ArrayBuffer };
+  { vaultKey: VaultSymmetricKey } | { masterKey: ArrayBuffer };
 
 export async function createDeviceUnlockRequestApi(
   email: string,
@@ -286,7 +285,7 @@ export async function exchangeApprovedDeviceLogin(
   vaultKey: VaultSymmetricKey;
 }> {
   const { request } = approved;
-  const token = (await rpcJson(
+  const token = await readLoginToken<TokenResponse>(
     await rpc.identity.connect.token.$post({
       form: {
         grant_type: "password",
@@ -300,7 +299,7 @@ export async function exchangeApprovedDeviceLogin(
         ...loginSecondFactorForm(twoFactor),
       },
     }),
-  )) as TokenResponse;
+  );
   const vaultKey =
     "vaultKey" in approved
       ? approved.vaultKey

@@ -1,6 +1,6 @@
 export type VaultEvent =
-  | { type: "locked" }
-  | { type: "logged-out" }
+  | { type: "locked"; accountId: string }
+  | { type: "logged-out"; accountId: string }
   | { type: "snapshot-updated"; accountId: string };
 
 type VaultEventEnvelope = { sourceId: string; event: VaultEvent };

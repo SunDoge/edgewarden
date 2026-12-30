@@ -24,12 +24,15 @@ describe("vault cross-tab events", () => {
     const received = vi.fn();
     bus.subscribe(received);
 
-    bus.broadcast({ type: "locked" });
+    bus.broadcast({ type: "locked", accountId: "account-id" });
     expect(fake.channel.postMessage).toHaveBeenCalledWith({
       sourceId: "current-tab",
-      event: { type: "locked" },
+      event: { type: "locked", accountId: "account-id" },
     });
-    fake.deliver("current-tab", { type: "logged-out" });
+    fake.deliver("current-tab", {
+      type: "logged-out",
+      accountId: "account-id",
+    });
     expect(received).not.toHaveBeenCalled();
     fake.deliver("another-tab", {
       type: "snapshot-updated",

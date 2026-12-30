@@ -35,8 +35,10 @@ import {
 } from "./account-passkeys";
 import { handlePasswordGrant } from "./identity-password-grant";
 import {
+  accountHeader,
   buildTokenResponse,
   readDeviceInfo,
+  selectedCookieAccount,
   setWebRefreshCookie,
   usesVaultCookies,
   webRefreshCookieName,
@@ -296,7 +298,7 @@ export const connectToken = factory.createHandlers(async (c) => {
     });
 
     const vaultCookies = usesVaultCookies(body);
-    if (vaultCookies) setWebRefreshCookie(c, refreshToken);
+    if (vaultCookies) setWebRefreshCookie(c, refreshToken, user.id);
     return c.json(
       buildTokenResponse(
         accessToken,
@@ -313,12 +315,21 @@ export const connectToken = factory.createHandlers(async (c) => {
     const startedAt = Date.now();
     const requestId = c.req.header("cf-ray") ?? crypto.randomUUID();
     const vaultCookies = usesVaultCookies(body);
-    const clientId = String(body.client_id ?? (vaultCookies ? "web" : "unknown"))
+    const clientId = String(
+      body.client_id ?? (vaultCookies ? "web" : "unknown"),
+    )
       .trim()
       .slice(0, 64);
+    const accountId = vaultCookies
+      ? selectedCookieAccount(c.req.header(accountHeader))
+      : undefined;
+    if (accountId === null)
+      return identityErrorResponse("Invalid account", "invalid_grant", 400);
     const rawToken =
       body.refresh_token ||
-      (vaultCookies ? getCookie(c, webRefreshCookieName(c.req.url)) : undefined);
+      (vaultCookies
+        ? getCookie(c, webRefreshCookieName(c.req.url, accountId))
+        : undefined);
     if (!rawToken) {
       console.warn(
         JSON.stringify({
@@ -344,6 +355,7 @@ export const connectToken = factory.createHandlers(async (c) => {
         db,
         dialect: c.get("dbDialect"),
         rawToken,
+        accountId,
         jwtSecret: secret,
         clientId: body.client_id,
       });
@@ -393,7 +405,8 @@ export const connectToken = factory.createHandlers(async (c) => {
         durationMs: Date.now() - startedAt,
       }),
     );
-    if (vaultCookies) setWebRefreshCookie(c, refreshed.refreshToken);
+    if (vaultCookies)
+      setWebRefreshCookie(c, refreshed.refreshToken, refreshed.user.id);
     return c.json(
       buildTokenResponse(
         refreshed.accessToken,
@@ -458,5 +471,6 @@ export const connectToken = factory.createHandlers(async (c) => {
     400,
   );
 });
+
 import { safeParseJsonWithSchema } from "@edgewarden/shared";
 import * as v from "valibot";

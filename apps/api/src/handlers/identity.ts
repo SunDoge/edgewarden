@@ -6,7 +6,11 @@ import { PreloginSchema } from "../schemas/identity";
 import * as refreshTokensDb from "../services/db/refresh-tokens";
 import * as usersDb from "../services/db/users";
 import { handleGetAccountPasskeyAssertionOptions } from "./account-passkeys";
-import { webRefreshCookieName } from "./identity-token-helpers";
+import {
+  accountHeader,
+  selectedCookieAccount,
+  webRefreshCookieName,
+} from "./identity-token-helpers";
 
 // POST /identity/accounts/prelogin
 export const prelogin = factory.createHandlers(
@@ -42,10 +46,12 @@ export { connectToken } from "./identity-token";
 // POST /identity/connect/revocation
 export const revokeToken = factory.createHandlers(async (c) => {
   const db = c.get("db");
-  const token =
-    c.get("revocationToken") || getCookie(c, webRefreshCookieName(c.req.url));
+  const accountId = selectedCookieAccount(c.req.header(accountHeader));
+  if (accountId === null) return c.body(null, 400);
+  const cookieName = webRefreshCookieName(c.req.url, accountId);
+  const token = c.get("revocationToken") || getCookie(c, cookieName);
   if (token) await refreshTokensDb.deleteRefreshToken(db, token);
-  deleteCookie(c, webRefreshCookieName(c.req.url), {
+  deleteCookie(c, cookieName, {
     path: "/",
     secure: new URL(c.req.url).protocol === "https:",
   });

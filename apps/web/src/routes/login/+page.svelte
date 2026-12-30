@@ -1,5 +1,7 @@
 <script lang="ts">
   import { m } from "#lib/paraglide/messages.js";
+  import { detachAccount } from "#lib/services/web-accounts.ts";
+  import AccountMenu from "#lib/components/vault/AccountMenu.svelte";
   import { goto, preloadCode } from "$app/navigation";
   import { onDestroy, onMount } from "svelte";
   import { deriveMasterKey, type MasterPasswordKdf } from "#lib/services/crypto.ts";
@@ -22,6 +24,7 @@
   } from "#lib/services/organization-invitation.ts";
   import { errorMessage } from "#lib/services/error-message.ts";
   import {
+    leaveVault,
     prepareVaultNavigation,
     setMasterKey,
     setVaultUnlockKey,
@@ -93,6 +96,8 @@
   let credentialsTouched = false;
 
   onMount(() => {
+    leaveVault();
+    detachAccount();
     const reason = new URLSearchParams(location.search).get("reason");
     emailChanged = reason === "email-changed";
     passkeyChanged = reason === "passkey-changed";
@@ -141,7 +146,7 @@
     }
 
     const credentials = import.meta.env.DEV ? readDevLoginCredentials(true, import.meta.env) : null;
-    if (credentials && !turnstileEnabled) {
+    if (credentials && !turnstileEnabled && !new URLSearchParams(location.search).has("add")) {
       email = credentials.email;
       password = credentials.password;
       await submitPasswordLogin();
@@ -640,6 +645,7 @@
     </Card.Content>
 
     <Card.Footer class="flex flex-col items-center gap-2 border-t py-4">
+      <AccountMenu mode="login" disabled={loading || !!deviceLoginRequest} />
       <div class="flex flex-wrap justify-center gap-x-4 gap-y-2 text-sm font-medium text-primary">
         <a href="/recover-2fa" class="hover:underline">{m.login_recover()}</a>
         <a href="/recover-delete" class="hover:underline">{m.ui_account_delete_by_email()}</a>

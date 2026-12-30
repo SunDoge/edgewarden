@@ -1,3 +1,4 @@
+import { accountHeader } from "./web-accounts";
 import * as m from "#lib/paraglide/messages.js";
 import {
   KdfType,
@@ -24,6 +25,7 @@ import {
   getMemoryAccessToken,
   rpc,
   rpcJson,
+  readLoginToken,
   rpcVoid,
   setMemoryAccessToken,
 } from "./rpc";
@@ -67,12 +69,14 @@ export function loginSecondFactorForm(secondFactor?: LoginSecondFactor) {
     : {};
 }
 
-export async function logout(): Promise<void> {
+export async function logout(accountId: string): Promise<void> {
   if (typeof window === "undefined") return;
-  setMemoryAccessToken(null);
   sessionStorage.removeItem("master_key");
   try {
-    await rpc.identity.connect.revocation.$post({ form: { token: "" } });
+    await rpc.identity.connect.revocation.$post(
+      { form: { token: "" } },
+      { headers: { [accountHeader]: accountId } },
+    );
   } catch {
     // Local logout must still complete while offline.
   }
@@ -204,7 +208,7 @@ export async function login(
       ...loginSecondFactorForm(twoFactor),
     },
   });
-  const tokenResponse = (await rpcJson(response)) as TokenResponse;
+  const tokenResponse = await readLoginToken<TokenResponse>(response);
 
   setMemoryAccessToken(tokenResponse.access_token);
 
@@ -327,7 +331,7 @@ export async function loginWithPasskeyApi(): Promise<{
       deviceResponse: JSON.stringify(assertion.deviceResponse),
     },
   });
-  const token = (await rpcJson(response)) as unknown as PasskeyLoginToken;
+  const token = await readLoginToken<PasskeyLoginToken>(response);
   if (!token.access_token)
     throw new Error(m.ui_passkey_login_did_not_return_an_access_token());
   const decryption =

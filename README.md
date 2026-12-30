@@ -140,6 +140,19 @@ The KV deployment derives a temporary KV variant from `wrangler.jsonc`, resolves
 
 On an R2 deployment, the backup center can use the existing `ATTACHMENTS_R2` binding directly. Native backups are stored under the reserved `backups/` prefix; no additional bucket or R2 API credentials are required. See [Backup and restore](docs/operations.md#backup-and-restore) for the archive layout and isolation tradeoffs.
 
+## Using multiple accounts in the Web Vault
+
+Open the account menu in the top right and choose **Add account** to sign in
+to another account on the same Edgewarden instance. Choose an email address
+to switch. The current tab drops its decrypted vault and prompts you to unlock
+the selected account with its master password or approval from another device.
+You can keep different accounts open in separate tabs.
+
+**Lock vault** and **Sign out of this account** apply to tabs using that account
+in the same browser profile. **Sign out of all accounts** also removes the other
+saved accounts and their encrypted local snapshots. The account menu can show
+saved email addresses even while locked. Sign out on a shared computer.
+
 ## Manual deployment
 
 The repository selects Node.js 26 and a pnpm launcher through `mise.toml`; `package.json` pins the pnpm version used by the workspace. For local development, install the toolchain and dependencies, create `.dev.vars` from `.dev.vars.example`, then run:

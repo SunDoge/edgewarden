@@ -511,7 +511,7 @@ export async function handlePasswordGrant(
     );
   }
   if (vaultCookies) {
-    setWebRefreshCookie(c, refreshToken);
+    setWebRefreshCookie(c, refreshToken, user.id);
     if (newRememberedToken)
       setWebRememberedDeviceToken(c, user.id, newRememberedToken);
   }
