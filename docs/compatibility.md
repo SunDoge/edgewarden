@@ -212,6 +212,11 @@ verify that the old master password hint was cleared. It also works with
 Both the CLI and Chromium probes also check that archive and unarchive
 update the client's local vault immediately after the mutation.
 
+Use `--browser-extension-organization` to edit a shared login as its organization
+owner. The extension adds a hidden recovery code, reopens the item without a
+manual sync, and edits its notes. The test reads the saved item back from the
+local Worker and checks the decrypted code, password, notes, and collection links.
+
 Use `--browser-extension-legacy-attachment` with the same extension and
 Playwright paths to test **Fix encryption** on a V1 account. The local fixture
 uses a file encrypted directly with the account key and no per-file key. The

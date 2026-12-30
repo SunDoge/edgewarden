@@ -196,6 +196,7 @@ export async function verifyBrowserExtension(
   }: LocalAccountFixture & { certificatePath: string },
   account: LocalAccount,
   {
+    organization,
     verifyNewDevice = false,
     verifyDeviceLogin = false,
     verifyWebsitePasskey = false,
@@ -203,6 +204,7 @@ export async function verifyBrowserExtension(
     verifyLegacyAttachment = false,
     verifyPasswordChange = false,
   }: {
+    organization?: { id: string; key: Uint8Array };
     verifyNewDevice?: boolean;
     verifyDeviceLogin?: boolean;
     verifyWebsitePasskey?: boolean;
@@ -277,20 +279,43 @@ export async function verifyBrowserExtension(
   const login = await passwordLogin(approverDevice);
   assert.equal(login.status, 200, "Cannot sign in to populate the fixture");
   const { access_token: token } = await login.json();
+  const fixtureKey: VaultSymmetricKey = organization
+    ? {
+        algorithm: "legacy",
+        encKey: organization.key.slice(0, 32),
+        macKey: organization.key.slice(32),
+      }
+    : vaultKey;
+  const fixture = await encryptedLogin(
+    fixtureName,
+    fixtureUsername,
+    fixturePassword,
+    verifyWebsitePasskey ? passkeySite.href : fixtureUrl,
+    fixtureKey,
+  );
+  const headers = {
+    authorization: `Bearer ${token}`,
+    "content-type": "application/json",
+  };
+  let collectionIds: string[] = [];
+  if (organization) {
+    const response = await fetch(
+      new URL(`/api/organizations/${organization.id}/collections`, server),
+      { headers },
+    );
+    assert.equal(response.status, 200);
+    collectionIds = (await response.json()).data.map(
+      (c: { id: string }) => c.id,
+    );
+    assert.equal(collectionIds.length, 1);
+  }
   const created = await fetch(new URL("/api/ciphers", server), {
     method: "POST",
-    headers: {
-      authorization: `Bearer ${token}`,
-      "content-type": "application/json",
-    },
+    headers,
     body: JSON.stringify(
-      await encryptedLogin(
-        fixtureName,
-        fixtureUsername,
-        fixturePassword,
-        verifyWebsitePasskey ? passkeySite.href : fixtureUrl,
-        vaultKey,
-      ),
+      organization
+        ? { ...fixture, organizationId: organization.id, collectionIds }
+        : fixture,
     ),
   });
   assert.equal(
@@ -537,6 +562,64 @@ export async function verifyBrowserExtension(
       console.log(
         `[bw extension] ${manifest.version} signed in ${verifyDeviceLogin ? "with device" : "with password"} and decrypted the synced ${vaultKey.algorithm === "legacy" ? "V1" : "V2"} item`,
       );
+      if (organization) {
+        await page.goto(`${popup}#/view-cipher?cipherId=${originalCipher.id}`);
+        await page.getByRole("button", { name: "Edit", exact: true }).click();
+        await page.waitForURL(/#\/edit-cipher\?/);
+        await page
+          .getByRole("button", { name: "Add field", exact: true })
+          .click();
+        await page
+          .locator("bit-select[formcontrolname=type] ng-select")
+          .click();
+        await page.getByRole("option", { name: /Hidden/i }).click();
+        await page.locator("#fieldLabel").fill("Recovery code");
+        await page.getByRole("button", { name: "Add", exact: true }).click();
+        await page
+          .getByTestId("custom-hidden-field")
+          .fill("test-only-recovery");
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+        await page.waitForURL(/#\/view-cipher\?/);
+        // Reopen the saved item without a manual sync to exercise the revision returned by PUT.
+        await page.getByRole("button", { name: "Edit", exact: true }).click();
+        await page.waitForURL(/#\/edit-cipher\?/);
+        assert.equal(
+          await page.getByTestId("custom-hidden-field").inputValue(),
+          "test-only-recovery",
+        );
+        const notes = "one\ntwo";
+        await page.locator('textarea[formcontrolname="notes"]').fill(notes);
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+        await page.waitForURL(/#\/view-cipher\?/);
+        const response = await fetch(
+          new URL(`/api/ciphers/${originalCipher.id}`, server),
+          { headers },
+        );
+        assert.equal(response.status, 200);
+        const saved = await response.json();
+        assert.equal(saved.organizationId, organization.id);
+        assert.deepEqual(saved.collectionIds, collectionIds);
+        assert.equal(saved.fields?.[0]?.type, 1);
+        const itemKey = saved.key
+          ? await unwrapVaultKey(saved.key, fixtureKey)
+          : fixtureKey;
+        assert(itemKey.algorithm === "legacy");
+        const decrypt = async (value: string) =>
+          new TextDecoder().decode(
+            await decryptBw(value, itemKey.encKey, itemKey.macKey),
+          );
+        assert.equal(await decrypt(saved.fields[0].name), "Recovery code");
+        assert.equal(
+          await decrypt(saved.fields[0].value),
+          "test-only-recovery",
+        );
+        assert.equal(await decrypt(saved.notes), notes);
+        assert.equal(await decrypt(saved.login.password), fixturePassword);
+        console.log(
+          "[bw extension] Verified consecutive shared login edits, hidden recovery field and notes",
+        );
+        return;
+      }
       if (verifyDeviceLogin) return;
       if (legacyAttachment) {
         type Attachment = { id: string; key: string | null };

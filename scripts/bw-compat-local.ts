@@ -62,7 +62,13 @@ const browserExtensionPasswordChange = process.argv.includes(
 );
 if (browserExtensionLegacyAttachment && browserExtensionV2)
   throw new Error("--browser-extension-legacy-attachment requires a V1 account");
+const browserExtensionOrganization = process.argv.includes(
+  "--browser-extension-organization",
+);
+if (browserExtensionOrganization && process.argv.slice(2).length !== 1)
+  throw new Error("--browser-extension-organization uses its own writable local fixture");
 const browserExtensionTest =
+  browserExtensionOrganization ||
   browserExtensionV2 ||
   browserExtensionDeviceLogin ||
   browserExtensionNewDevice ||
@@ -427,13 +433,13 @@ async function fixtureToken(owner: Awaited<ReturnType<typeof register>>) {
 async function prepareOrganization(
   owner: Awaited<ReturnType<typeof register>>,
   memberEmail: string,
+  orgKey = crypto.getRandomValues(new Uint8Array(64)),
 ) {
   const member = await register(memberEmail);
   const headers = {
     authorization: `Bearer ${await fixtureToken(owner)}`,
     "content-type": "application/json",
   };
-  const orgKey = crypto.getRandomValues(new Uint8Array(64));
   const wrapOrgKey = async (publicKey: CryptoKey) =>
     `4.${bytesToBase64(new Uint8Array(await crypto.subtle.encrypt("RSA-OAEP", publicKey, orgKey)))}`;
   const created = await fetch(`${server}/api/organizations`, {
@@ -539,6 +545,7 @@ config.assets.directory = resolve(
 );
 if (
   organizationTest ||
+  browserExtensionOrganization ||
   accountPasskeyTest ||
   emergencyTakeoverTest ||
   webVaultTest ||
@@ -799,10 +806,21 @@ try {
     await verifyAccountPasskey(server, certificatePath, rotatePasskeyAccount);
   } else if (browserExtensionTest) {
     const { verifyBrowserExtension } = await import("./bw-browser-extension-smoke.ts");
+    let organization: { id: string; key: Uint8Array } | undefined;
+    if (browserExtensionOrganization && owner) {
+      const key = crypto.getRandomValues(new Uint8Array(64));
+      const id = await prepareOrganization(
+        owner,
+        `member-${crypto.randomUUID()}@example.com`,
+        key,
+      );
+      organization = { id, key };
+    }
     await verifyBrowserExtension(
       { server, certificatePath, email, password },
       owner ?? { bootstrapSecret },
       {
+        organization,
         verifyNewDevice: browserExtensionNewDevice,
         verifyDeviceLogin: browserExtensionDeviceLogin,
         verifyWebsitePasskey: browserExtensionWebsitePasskey,
