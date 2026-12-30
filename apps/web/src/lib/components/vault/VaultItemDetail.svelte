@@ -251,7 +251,7 @@
             </div>
           {:else if field.type === 1 || field.type === "1"}
             <div class="flex items-center justify-between rounded-lg border bg-background p-2">
-              <span class="text-sm font-mono truncate pr-2 select-all">
+              <span class="min-w-0 text-sm font-mono whitespace-pre-wrap break-all pr-2 select-all">
                 {#if !item.hidePasswords && hiddenFieldsMap[idx]}{field.value}{:else}••••••••••••{/if}
               </span>
               {#if !item.hidePasswords}
@@ -260,6 +260,7 @@
                     variant="ghost"
                     size="icon"
                     class="size-8"
+                    aria-label={hiddenFieldsMap[idx] ? m.ui_hide_field() : m.ui_show_field()}
                     onclick={() => (hiddenFieldsMap[idx] = !hiddenFieldsMap[idx])}
                   >
                     {#if hiddenFieldsMap[idx]}
@@ -282,7 +283,11 @@
             </div>
           {:else}
             <div class="flex items-center justify-between rounded-lg border bg-background p-2">
-              <span class="text-sm font-medium truncate pr-2 select-all">{field.value || ""}</span>
+              <span
+                class="min-w-0 text-sm font-medium whitespace-pre-wrap break-all pr-2 select-all"
+              >
+                {field.value || ""}
+              </span>
               <Button
                 variant="ghost"
                 size="icon"

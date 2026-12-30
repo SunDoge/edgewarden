@@ -955,6 +955,8 @@
   "ui_each_string_in_this_object_is_encrypted_individually_before_being_sent": "Each string in this object is encrypted individually before being sent.",
   "ui_custom_fields": "Custom fields",
   "ui_field_name": "Field name",
+  "ui_show_field": "Show field value",
+  "ui_hide_field": "Hide field value",
   "ui_field_value": "Field value",
   "ui_delete_field": "Delete field",
   "ui_hidden_2": "Hidden",

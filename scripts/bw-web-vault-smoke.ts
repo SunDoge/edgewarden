@@ -336,22 +336,24 @@ export async function verifyWebVault({
         })
         .waitFor();
       await sharingOwner.getByTitle("Edit", { exact: true }).click();
-      await sharingOwner
-        .locator('[data-slot="field"]')
-        .filter({ has: sharingOwner.getByText("Owner", { exact: true }) })
-        .locator('[data-slot="select-trigger"]')
-        .click();
-      await sharingOwner
-        .getByRole("option", { name: "Edgewarden CLI organization" })
-        .click();
-      await sharingOwner
-        .locator('[data-slot="field"]')
-        .filter({
-          has: sharingOwner.getByText("Initial collection", { exact: true }),
-        })
-        .getByRole("checkbox")
-        .click();
-
+      async function chooseOrganization() {
+        await sharingOwner
+          .locator('[data-slot="field"]')
+          .filter({ has: sharingOwner.getByText("Owner", { exact: true }) })
+          .locator('[data-slot="select-trigger"]')
+          .click();
+        await sharingOwner
+          .getByRole("option", { name: "Edgewarden CLI organization" })
+          .click();
+        await sharingOwner
+          .locator('[data-slot="field"]')
+          .filter({
+            has: sharingOwner.getByText("Initial collection", { exact: true }),
+          })
+          .getByRole("checkbox")
+          .click();
+      }
+      await chooseOrganization();
       const shared = sharingOwner.waitForResponse(
         (response: any) =>
           new URL(response.url()).pathname ===
@@ -368,8 +370,67 @@ export async function verifyWebVault({
       assert.notEqual(replacement.id, legacy.attachmentId);
       assert(replacement.key);
 
+      const loginName = "Shared recovery test";
+      await nameInput(sharingOwner).waitFor({ state: "detached" });
+      await sharingOwner
+        .getByRole("button", { name: "New item", exact: true })
+        .click();
+      await nameInput(sharingOwner).fill(loginName);
+      await chooseOrganization();
+      await save(sharingOwner);
+      await item(sharingOwner, loginName).click();
+      await sharingOwner.getByTitle("Edit", { exact: true }).click();
+      await sharingOwner
+        .getByRole("button", { name: "Recovery code", exact: true })
+        .click();
+      const field = sharingOwner.getByPlaceholder("Field value").last();
+      assert.equal(await field.getAttribute("type"), "password");
+      const codes = "test-only-first\ntest-only-second";
+      await field.evaluate((input: HTMLInputElement, text: string) => {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData("text/plain", text);
+        input.dispatchEvent(
+          new ClipboardEvent("paste", {
+            clipboardData,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      }, codes);
+      const edited = sharingOwner.waitForResponse(
+        (response: any) =>
+          new URL(response.url()).pathname.startsWith("/api/ciphers/") &&
+          response.request().method() === "PUT",
+      );
+      await save(sharingOwner);
+      const editResult = await edited;
+      assert.equal(editResult.status(), 200, await editResult.text());
+      assert.ok(!editResult.request().postData().includes("test-only-"));
+      const savedLogin = await editResult.json();
+      assert.equal(savedLogin.organizationId, legacy.organizationId);
+      assert.deepEqual(savedLogin.collectionIds, transferred.collectionIds);
+      assert.equal(savedLogin.fields[0].type, 1);
       const member = await browser.newPage();
       await signIn(member, legacy.memberEmail);
+      await item(member, loginName).click();
+      await member.getByText("Recovery code", { exact: true }).waitFor();
+      assert.equal(await member.getByTitle("Edit", { exact: true }).count(), 0);
+      assert.equal(
+        await member.getByText("test-only-first", { exact: false }).count(),
+        0,
+      );
+      await member.getByRole("button", { name: "Show field value" }).click();
+      assert.equal(
+        (
+          await member
+            .getByText("test-only-first", { exact: false })
+            .innerText()
+        ).trim(),
+        codes,
+      );
+      console.log(
+        "[web vault] Verified hidden multiline recovery codes on a shared login",
+      );
       await item(member, noteName).click();
       const memberDownload = member.waitForEvent("download");
       await member

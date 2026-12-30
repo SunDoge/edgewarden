@@ -71,13 +71,17 @@ describe("cipher draft payload", () => {
         type: CipherType.SecureNote,
         customFields: [
           { name: " token ", value: "x", type: 1 },
-          { name: "", value: "drop", type: 0 },
+          { name: "", value: "", type: 0 },
+          { name: "", value: "first\nsecond", type: 1 },
         ],
       }),
       { secureNote: { type: 0, unknown: true } },
       true,
     );
     expect(payload.secureNote).toEqual({ type: 0, unknown: true });
-    expect(payload.fields).toEqual([{ name: "token", value: "x", type: 1 }]);
+    expect(payload.fields).toEqual([
+      { name: "token", value: "x", type: 1 },
+      { name: "", value: "first\nsecond", type: 1 },
+    ]);
   });
 });

@@ -114,7 +114,7 @@ export function buildCipherPayload(
       payload[key] = { ...(selectedItem?.[key] ?? {}), ...parsed };
     });
   payload.fields = draft.customFields
-    .filter((field) => field.name.trim())
+    .filter((field) => field.name.trim() || field.value.length > 0)
     .map((field) => ({
       name: field.name.trim(),
       value: field.value,

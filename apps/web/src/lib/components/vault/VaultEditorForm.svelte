@@ -1,6 +1,7 @@
 <script lang="ts">
   import * as m from "#lib/paraglide/messages.js";
 
+  import CustomFieldValue from "./CustomFieldValue.svelte";
   import { CipherType } from "@edgewarden/shared";
   import { Plus, ScanLine, Trash2 } from "@lucide/svelte";
   import { match } from "ts-pattern";
@@ -357,50 +358,71 @@
     {/if}
 
     {#if !restrictFields}
-    <div class="flex flex-col gap-3 border-t pt-4">
-      <div class="flex items-center justify-between">
-        <Field.Label>{m.ui_custom_fields()}</Field.Label><Button
-          type="button"
-          size="xs"
-          variant="ghost"
-          onclick={() =>
-            (form.customFields = [...form.customFields, { name: "", value: "", type: 0 }])}
-          ><Plus data-icon="inline-start" />{m.ui_add()}</Button
-        >
-      </div>
-      {#each form.customFields as field, index}
-        <div class="grid grid-cols-[1fr_1fr_auto] gap-2">
-          <Input bind:value={field.name} placeholder={m.ui_field_name()} /><Input
-            bind:value={field.value}
-            type={field.type === 1 ? "password" : "text"}
-            placeholder={m.ui_field_value()}
-          /><Button
+      <div class="flex flex-col gap-3 border-t pt-4">
+        <div class="flex flex-wrap items-center gap-1">
+          <Field.Label class="mr-auto">{m.ui_custom_fields()}</Field.Label>
+          <Button
             type="button"
-            variant="ghost"
-            size="icon-sm"
+            size="xs"
+            variant="outline"
             onclick={() =>
-              (form.customFields = form.customFields.filter((_, itemIndex) => itemIndex !== index))}
-            aria-label={m.ui_delete_field()}><Trash2 data-icon /></Button
+              form.customFields.push({ name: m.login_recovery_code(), value: "", type: 1 })}
           >
-          <div class="col-span-2">
-            <Select.Root
-              type="single"
-              value={String(field.type)}
-              onValueChange={(value) => (field.type = Number(value))}
-              ><Select.Trigger class="w-full">{customFieldTypeLabel(field.type)}</Select.Trigger
-              ><Select.Content
-                ><Select.Group
-                  ><Select.Item value="0">{m.ui_text()}</Select.Item><Select.Item value="1"
-                    >{m.ui_hidden_2()}</Select.Item
-                  ><Select.Item value="2">{m.ui_boolean()}</Select.Item></Select.Group
-                ></Select.Content
-              ></Select.Root
-            >
-          </div>
+            <Plus data-icon="inline-start" />{m.login_recovery_code()}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            onclick={() => form.customFields.push({ name: "", value: "", type: 0 })}
+          >
+            <Plus data-icon="inline-start" />{m.ui_add()}
+          </Button>
         </div>
-      {/each}
-    </div>
-
+        {#each form.customFields as field, index (field)}
+          <div class="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+            <Input
+              bind:value={field.name}
+              placeholder={m.ui_field_name()}
+              aria-label={m.ui_field_name()}
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              onclick={() =>
+                (form.customFields = form.customFields.filter(
+                  (_, itemIndex) => itemIndex !== index,
+                ))}
+              aria-label={m.ui_delete_field()}
+            >
+              <Trash2 data-icon />
+            </Button>
+            <div class="col-span-2 flex items-start gap-2">
+              <div class="min-w-0 flex-1">
+                {#key field.type}
+                  <CustomFieldValue bind:value={field.value} hidden={field.type === 1} />
+                {/key}
+              </div>
+              <Select.Root
+                type="single"
+                value={String(field.type)}
+                onValueChange={(value) => (field.type = Number(value))}
+              >
+                <Select.Trigger class="w-28">
+                  {customFieldTypeLabel(field.type)}
+                </Select.Trigger><Select.Content>
+                  <Select.Group>
+                    <Select.Item value="0">{m.ui_text()}</Select.Item><Select.Item value="1">
+                      {m.ui_hidden_2()}
+                    </Select.Item><Select.Item value="2">{m.ui_boolean()}</Select.Item>
+                  </Select.Group>
+                </Select.Content>
+              </Select.Root>
+            </div>
+          </div>
+        {/each}
+      </div>
     {/if}
 
     {#if !restrictFields && form.type === CipherType.Identity}
