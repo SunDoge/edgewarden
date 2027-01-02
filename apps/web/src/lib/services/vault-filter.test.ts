@@ -235,3 +235,24 @@ describe("vault filtering", () => {
     );
   });
 });
+
+it("filters active logins with saved passkeys", () => {
+  const login = { fido2Credentials: [{ credentialId: "id" }] };
+  const saved = cipher({ login });
+  const items = [
+    saved,
+    cipher({}),
+    cipher({ login: { fido2Credentials: [null, {}] } }),
+    cipher({ login, archivedDate: "2026-02-01" }),
+    cipher({ login, deletedDate: "2026-02-01" }),
+    cipher({ login, type: CipherType.Card }),
+  ];
+  expect(
+    filterAndSortVaultItems(items, {
+      category: "passkeys",
+      folderId: null,
+      query: "",
+      sort: "name",
+    }),
+  ).toEqual([saved]);
+});

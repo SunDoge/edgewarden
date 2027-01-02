@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { hasLoginPasskey } from "#lib/services/vault-passkeys.ts";
   import * as m from "#lib/paraglide/messages.js";
 
   import type { FolderResponse } from "@edgewarden/shared";
   import {
     Archive,
+    Fingerprint,
     Combine,
     Copy,
     CreditCard,
@@ -65,6 +67,14 @@
       icon: Star,
       count: vault.ciphers.filter(
         (item) => item.favorite && !item.deletedDate && !item.archivedDate,
+      ).length,
+    },
+    {
+      id: "passkeys" as const,
+      label: m.ui_passkeys(),
+      icon: Fingerprint,
+      count: vault.ciphers.filter(
+        (item) => !item.deletedDate && !item.archivedDate && hasLoginPasskey(item),
       ).length,
     },
     {

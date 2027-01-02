@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { hasLoginPasskey } from "#lib/services/vault-passkeys.ts";
   import {
     Archive,
+    Fingerprint,
     ArchiveRestore,
     ListFilter,
     Folder,
@@ -12,6 +14,7 @@
     TriangleAlert,
   } from "@lucide/svelte";
   import * as Alert from "#lib/components/ui/alert/index.js";
+  import { Badge } from "#lib/components/ui/badge/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import { Checkbox } from "#lib/components/ui/checkbox/index.js";
   import * as Empty from "#lib/components/ui/empty/index.js";
@@ -277,6 +280,11 @@
               <div class="min-w-0 flex-1">
                 <div class="flex items-center gap-1.5">
                   <h4 class="truncate text-sm font-semibold text-foreground">{item.name}</h4>
+                  {#if hasLoginPasskey(item)}
+                    <Badge variant="secondary">
+                      <Fingerprint data-icon="inline-start" />{m.vault_passkey()}
+                    </Badge>
+                  {/if}
                   {#if item.favorite}<Star class="size-3 shrink-0 fill-current text-warning" />{/if}
                 </div>
                 <p class="mt-0.5 truncate text-xs text-muted-foreground">

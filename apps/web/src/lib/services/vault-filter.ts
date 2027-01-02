@@ -1,4 +1,5 @@
 import { type CipherResponse, CipherType } from "@edgewarden/shared";
+import { hasLoginPasskey } from "./vault-passkeys";
 import { match } from "ts-pattern";
 import { cipherContentFingerprint } from "./vault-deduplication";
 import type { VaultCipher, VaultLoginData } from "./vault-types";
@@ -6,6 +7,7 @@ import type { VaultCipher, VaultLoginData } from "./vault-types";
 export type VaultCategory =
   | "all"
   | "favorites"
+  | "passkeys"
   | "login"
   | "securenote"
   | "card"
@@ -186,6 +188,7 @@ export function filterAndSortVaultItems<T extends CipherResponse>(
       const categoryMatch = match(options.category)
         .with("all", () => true)
         .with("favorites", () => item.favorite)
+        .with("passkeys", () => hasLoginPasskey(item))
         .with("login", () => item.type === CipherType.Login)
         .with("securenote", () => item.type === CipherType.SecureNote)
         .with("card", () => item.type === CipherType.Card)
