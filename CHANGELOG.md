@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.13.0](https://github.com/SunDoge/edgewarden/compare/v0.12.0...v0.13.0) (2027-01-02)
+
+
+### Features
+
+* **web:** show and filter saved passkeys in the vault ([188349e](https://github.com/SunDoge/edgewarden/commit/188349e1f8b66e4f7e08b5a17e13f0a2866798b3))
+* **web:** support multiple vault accounts and independent tabs ([3621200](https://github.com/SunDoge/edgewarden/commit/36212009b2792192ecc0bcb9bf837e1393fffd56))
+* **web:** support multiple vault accounts and independent tabs ([35f1dd0](https://github.com/SunDoge/edgewarden/commit/35f1dd08fffb4929ca9cd334d598884f2db7cd69))
+
+
+### Bug Fixes
+
+* **ci:** bring synchronized D1 update tests into PR 129 ([5ba3b75](https://github.com/SunDoge/edgewarden/commit/5ba3b759eedc8e8a280d5062f6bc36ef80e04cc0))
+* **ci:** synchronize competing updates before writing to D1 ([1096473](https://github.com/SunDoge/edgewarden/commit/10964733831126daea3e789740e381ee3c7ffe55))
+* **deps:** use the patched selector parser for Tailwind typography ([d0fa721](https://github.com/SunDoge/edgewarden/commit/d0fa72180e8731b7492ce253573874cced2173b1))
+
 ## [0.12.0](https://github.com/SunDoge/edgewarden/compare/v0.11.0...v0.12.0) (2026-12-14)
 
 
